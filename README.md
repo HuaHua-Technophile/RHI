@@ -6,12 +6,25 @@
   </a>
 </p>
 
-RHI 是 [RankFTW](https://github.com/RankFTW) 开发的 Windows 单人游戏图形组件管理工具。选中一款游戏后，可以在同一张详情页看它的 ReShade、RenoDX、帧率限制器等组件和各自的状态。这个仓库是 HuaHua-Technophile 的源码 fork，安装包和版本记录由原项目维护。
-
-[看项目介绍](https://huahua-technophile.github.io/RHI/) · [上游发行版](https://github.com/RankFTW/RHI/releases/latest) · [界面预览](#先看界面) · [源码导航](#源码导航)
+**在 Windows 上按游戏查看图形组件。** RHI 由 [RankFTW](https://github.com/RankFTW) 开发。打开一款游戏的详情，可以在同一处查看 ReShade、RenoDX、帧率限制器等组件的安装状态和版本。
 
 > [!IMPORTANT]
 > 仅用于单人游戏。ReShade 加载项、帧生成或其他图形修改可能触发反作弊，也可能违反游戏规则。请勿在多人或反作弊环境中使用这些修改。
+
+<p align="center">
+  <a href="#先看界面">🖼️&nbsp;界面</a>
+  · <a href="#一款游戏怎么开始">🎮&nbsp;单人</a>
+  · <a href="#获取官方发行版">⬇️&nbsp;发行</a>
+</p>
+
+<p align="center">
+  <a href="https://huahua-technophile.github.io/RHI/">项目图文介绍</a>
+  · <a href="#源码导航">🧰&nbsp;C# 源码</a>
+</p>
+
+**先认一张详情页。** 核对游戏名称和安装路径，再从组件列表读出目前安装了什么、各自是什么版本。你可以先看下方的历史截图熟悉面板，再回到自己的单人游戏记录实际状态。
+
+这里是 HuaHua-Technophile 的源码 fork。安装包、发行说明和目前支持的游戏由原项目维护。
 
 ## 从哪里读起
 

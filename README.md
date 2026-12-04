@@ -1,4 +1,6 @@
-# RHI · ReShade HDR Installer
+<a name="rhi--reshade-hdr-installer"></a>
+
+# 🖥️ RHI · ReShade HDR Installer
 
 <p align="center">
   <a href="https://huahua-technophile.github.io/RHI/">
@@ -22,11 +24,31 @@
   · <a href="#源码导航">🧰&nbsp;C# 源码</a>
 </p>
 
-**先认一张详情页。** 核对游戏名称和安装路径，再从组件列表读出目前安装了什么、各自是什么版本。你可以先看下方的历史截图熟悉面板，再回到自己的单人游戏记录实际状态。
-
 这里是 HuaHua-Technophile 的源码 fork。安装包、发行说明和目前支持的游戏由原项目维护。
 
-## 从哪里读起
+<a name="先看界面"></a>
+
+## 🖼️ 先看界面
+
+**先认一张详情页。** 核对游戏名称和安装路径，再看组件列表里的名称、安装状态与版本。截图可点击放大。
+
+<p align="center">
+  <a href="https://github.com/RankFTW/RHI/blob/2801216d44e93146a315b0eae3989cd8c9a2b68b/screenshots/game_view.png">
+    <img src="docs/showcase/workbench.png" width="706" alt="RHI 历史版本的组件列表，可按行查看组件名称、状态和版本">
+  </a>
+</p>
+
+*组件列表截取自 RankFTW 的 RHI v2.0.0 历史界面。操作与适用范围请以你安装的版本为准。* [查看上游发行记录](https://github.com/RankFTW/RHI/releases)
+
+**怎么看这张图**
+
+- **名称**帮助定位 ReShade、RenoDX 等组件。
+- **状态**用来判断这一项在对应游戏里的安装情况。
+- **版本**便于与上游发行说明或自己记录的配置对照。
+
+<a name="从哪里读起"></a>
+
+## 🧭 从哪里读起
 
 | 你想做什么 | 建议先看 |
 | --- | --- |
@@ -35,29 +57,21 @@
 | 读这个 fork 的 C# 源码 | [源码导航](#源码导航)，从检测、游戏卡片或组件服务切入。 |
 | 查原版参数与排错说明 | [原英文参考](#原英文参考)和[详细指南](docs/DETAILED_GUIDE.md)。使用新版时，也可从[上游 README](https://github.com/RankFTW/RHI/blob/main/README.md)找对应入口。 |
 
-## 先看界面
+<a name="一款游戏怎么开始"></a>
 
-<p align="center">
-  <a href="https://github.com/RankFTW/RHI/blob/2801216d44e93146a315b0eae3989cd8c9a2b68b/screenshots/game_view.png">
-    <img src="docs/showcase/workbench.png" width="706" alt="RHI 历史版本的组件列表，可按行查看组件名称、状态和版本">
-  </a>
-</p>
+## 🎮 一款游戏怎么开始
 
-组件列表截取自 RankFTW 的 RHI v2.0.0 历史界面。界面会把组件名称、安装状态和版本排在一起。图中状态为截图当时的记录，判断所用版本的操作与适用范围时，请对照[上游发行记录](https://github.com/RankFTW/RHI/releases)。
-
-## 一款游戏怎么开始
+[![RHI 单人游戏图形设置流程示意：核对游戏、查看组件、记录更改](docs/showcase/component-flow.png)](docs/showcase/component-flow.png)
 
 1. **从游戏库确认目标。** 先找一款你只在单人环境游玩的游戏，核对名称和安装路径。库中找不到时，先查[原版排错表](https://github.com/HuaHua-Technophile/RHI/blob/2801216d44e93146a315b0eae3989cd8c9a2b68b/README.md#troubleshooting)的 Game not detected 项。
 2. **打开这款游戏的详情。** ReShade 提供着色器与加载项框架，RenoDX 为有对应适配的游戏提供 HDR 模组。帧率限制器每款游戏选一项。想比较 ReLimiter 和 Display Commander，可先查[上游帧率控制说明](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md#frame-limiters)，再看这款游戏的组件详情。
 3. **先看清已有配置，再改动一项。** 如果游戏目录已有图形组件、自定义预设或先前手动安装的文件，先记下你要保留的配置。一次只检查和更改一项，更容易判断变化来自哪里。画面异常时，先回到所选游戏的详情查看这项组件的状态，再查[上游指南](https://github.com/RankFTW/RHI/blob/main/README.md)或[发布说明](https://github.com/RankFTW/RHI/releases)。
 
-![RHI 单人游戏图形设置流程示意：核对游戏、查看组件、记录更改](docs/showcase/component-flow.png)
-
-*流程图按核对游戏、查看组件、记录更改的顺序归纳了上面的操作。*
-
 组件是否适用取决于具体游戏、图形 API、硬件、驱动和模块版本。游戏库找到游戏后，先对照[所用版本的发行说明](https://github.com/RankFTW/RHI/releases)，再看该游戏详情页里每项组件的说明。
 
-## 获取官方发行版
+<a name="获取官方发行版"></a>
+
+## ⬇️ 获取官方发行版
 
 | 项目 | 说明 |
 | --- | --- |
@@ -65,18 +79,24 @@
 | 系统 | 上游文档列出 64 位 Windows 10 或 11，以及 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)。如果程序提示缺少 Windows App Runtime 2.5，按所选版本的上游说明补齐运行时。 |
 | 源码 | [HuaHua-Technophile/RHI](https://github.com/HuaHua-Technophile/RHI) 是源码 fork。它的 C# 工程和原英文参考对应这个分支，和上游最新发行版可能不同。 |
 
-## 源码导航
+<a name="源码导航"></a>
+
+## 🛠️ 源码导航
 
 - **识别游戏。** [游戏检测服务](RenoDXCommander/Services/GameDetectionService.cs)收集检测结果，[游戏库服务](RenoDXCommander/Services/GameLibraryService.cs)维护游戏库记录。
 - **从详情页找到状态。** [详情页构建](RenoDXCommander/DetailPanelBuilder.cs)组织各组件的界面，[游戏卡片 ViewModel](RenoDXCommander/ViewModels/GameCardViewModel.cs)管理显示的安装状态。
 - **追踪配置数据。** 找游戏与组件条目，从 [manifest.json](manifest.json) 和[字段参考](docs/manifest-field-reference.md)开始。找保存的着色器配置，从[着色器配置服务](RenoDXCommander/Services/ShaderProfileService.cs)开始。
 - **读工程与已有测试。** [解决方案](RenoDXCommander.sln)列出项目，[WinUI 工程](RenoDXCommander/RenoDXCommander.csproj)定义应用目标，[核心逻辑测试](RenoDXCommander.Tests/CoreLogicTests.cs)给出多个检测和配置相关的用例。
 
-## 作者与授权
+<a name="作者与授权"></a>
+
+## 📜 作者与授权
 
 原项目由 [RankFTW](https://github.com/RankFTW/RHI) 及贡献者维护，源码授权见本仓库的 [GPL-3.0 LICENSE](LICENSE)。ReShade、RenoDX 等组件各有自己的作者与授权，具体可查[原英文文档的第三方组件表](https://github.com/HuaHua-Technophile/RHI/blob/2801216d44e93146a315b0eae3989cd8c9a2b68b/README.md#third-party-components)。
 
-## 原英文参考
+<a name="原英文参考"></a>
+
+## 📚 原英文参考
 
 原文保留了功能列表、排错说明与致谢。旧截图、组件数量、适用范围和操作说明记录了此 fork 当时的状态。正在使用当前发行版时，请先查[上游当前文档](https://github.com/RankFTW/RHI/blob/main/README.md)。
 

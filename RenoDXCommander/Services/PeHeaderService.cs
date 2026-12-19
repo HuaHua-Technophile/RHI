@@ -83,9 +83,25 @@ public class PeHeaderService : IPeHeaderService
     }
 
     /// <summary>
+    /// Helper exes RHI itself puts in game folders. They're never the game: counting them made a
+    /// folder look like another API (GITC Uplift's DX12 helper turned OpenMW, an OpenGL game,
+    /// into "DX12") or picked them as the game exe in small folders.
+    /// </summary>
+    private static readonly HashSet<string> RhiToolExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "gitc-uplift-helper64.exe",  // GITC Uplift (Neural Rendering)
+        "dlss5-feed-host64.exe",     // DLSS5 Feeder's 64-bit host (host64\)
+        "renodx-batmanac-dlaa-host64.exe", // Batman: Arkham City RenoDX mod's DLAA / FSR helper (BatmanAcSetup)
+    };
+
+    public static bool IsRhiToolExe(string fileName) => RhiToolExes.Contains(Path.GetFileName(fileName));
+
+    /// <summary>
     /// Searches the given directory (non-recursive) for .exe files and returns
-    /// the path of the largest one by file size. Returns null if none found or
-    /// the directory is inaccessible.
+    /// the path of the largest one by file size. RHI's own helper exes and uninstallers / crash handlers /
+    /// redists don't count: GOG's 32-bit unins000.exe (~3 MB) is bigger than a Unity game's exe (~650 KB),
+    /// which flagged 64-bit Unity games such as Ghost Song as 32-bit. Returns null if none found or the
+    /// directory is inaccessible.
     /// </summary>
     public string? FindGameExe(string installPath)
     {
@@ -98,21 +114,41 @@ public class PeHeaderService : IPeHeaderService
                 return null;
             }
 
-            var exeFiles = dir.GetFiles("*.exe", SearchOption.TopDirectoryOnly);
+            var exeFiles = dir.GetFiles("*.exe", SearchOption.TopDirectoryOnly)
+                .Where(f => !CustomGameExeScorer.IsNeverGameExe(f.Name)).ToArray();
             if (exeFiles.Length == 0)
             {
-                CrashReporter.Log($"[PeHeaderService] No .exe files found in '{installPath}'");
+                CrashReporter.Log($"[PeHeaderService] No game .exe files found in '{installPath}'");
                 return null;
             }
 
-            var largest = exeFiles[0];
-            for (int i = 1; i < exeFiles.Length; i++)
+            if (exeFiles.Length == 1)
+                return exeFiles[0].FullName;
+
+            // Multiple exes: score with CustomGameExeScorer so graphics-importing / Unity / Shipping
+            // game binaries beat launchers, configs, and console helpers regardless of file size.
+            bool hasUnityPlayer = File.Exists(Path.Combine(installPath, "UnityPlayer.dll"));
+            FileInfo best = exeFiles[0];
+            int bestScore = int.MinValue;
+            foreach (var f in exeFiles)
             {
-                if (exeFiles[i].Length > largest.Length)
-                    largest = exeFiles[i];
+                var probe = CustomGameExeScorer.ProbeExe(f.FullName);
+                var (score, _) = CustomGameExeScorer.Score(new ExeFacts(
+                    FileName: f.Name,
+                    RelativePath: f.Name,
+                    SizeBytes: f.Length,
+                    NextToUnityPlayer: hasUnityPlayer,
+                    HasGraphicsImports: probe.HasGraphicsImports,
+                    IsConsole: probe.IsConsole,
+                    FolderName: dir.Name));
+                if (score > bestScore || (score == bestScore && f.Length > best.Length))
+                {
+                    bestScore = score;
+                    best = f;
+                }
             }
 
-            return largest.FullName;
+            return best.FullName;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
         {

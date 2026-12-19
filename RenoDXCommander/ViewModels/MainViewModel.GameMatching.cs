@@ -1,7 +1,8 @@
-﻿// MainViewModel.GameMatching.cs -- Manifest application, engine/API detection, game matching, and card overrides.
+// MainViewModel.GameMatching.cs -- Manifest application, engine/API detection, game matching, and card overrides.
 
 using System.Collections.Concurrent;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
 
@@ -12,8 +13,7 @@ public partial class MainViewModel
     // ── Game-level graphics API cache ──────────────────────────────────────────
     private static readonly ConcurrentDictionary<string, (GraphicsApiType Primary, HashSet<GraphicsApiType> All)> _gameApiCache = new(StringComparer.OrdinalIgnoreCase);
 
-    private static string GameApiCachePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RHI", "game_api_cache.json");
+    private static string GameApiCachePath => RhiPaths.Combine("game_api_cache.json");
 
     internal static void LoadGameApiCache()
     {
@@ -32,8 +32,10 @@ public partial class MainViewModel
                 _gameApiCache[key] = (primary, all);
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[MainViewModel.LoadGameApiCache] Failed to load API cache — {ex.Message}"); }
     }
+
+    private static readonly JsonSerializerOptions s_compactJson = new() { WriteIndented = false };
 
     internal static void SaveGameApiCache()
     {
@@ -44,7 +46,7 @@ public partial class MainViewModel
             var dict = new Dictionary<string, GameApiCacheEntry>(_gameApiCache.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var (key, val) in _gameApiCache)
                 dict[key] = new GameApiCacheEntry { Primary = val.Primary.ToString(), All = val.All.Select(a => a.ToString()).ToList() };
-            File.WriteAllText(GameApiCachePath, JsonSerializer.Serialize(dict, new JsonSerializerOptions { WriteIndented = false }));
+            File.WriteAllText(GameApiCachePath, JsonSerializer.Serialize(dict, s_compactJson));
         }
         catch (Exception ex) { CrashReporter.Log($"[MainViewModel.SaveGameApiCache] Failed — {ex.Message}"); }
     }
@@ -63,11 +65,11 @@ public partial class MainViewModel
     /// Only runs for games that do NOT already have a user-set DLL override, since user
     /// overrides take priority and their filenames are already correct.
     /// </summary>
-    private void ApplyManifestDllRenames()
+    private void ApplyManifestDllRenames(IReadOnlyList<GameCardViewModel>? only = null)
     {
         if (_manifestDllNameOverrides.Count == 0) return;
 
-        foreach (var card in _allCards)
+        foreach (var card in only ?? _allCards)
         {
             if (card.DllOverrideEnabled) continue;             // user override takes priority
             if (_manifestDllOverrideOptOuts.Contains(card.GameName)) continue; // user opted out
@@ -80,6 +82,7 @@ public partial class MainViewModel
             var effectiveRs = !string.IsNullOrEmpty(manifestNames.ReShade)
                 ? manifestNames.ReShade
                 : (card.RsRecord?.InstalledAs ?? AuxInstallService.RsNormalName);
+            if (ReservedDllNames.IsReserved(card.GameName, effectiveRs)) continue; // CET / RED4ext in Cyberpunk 2077
 
             // ── Inject into _dllOverrides so the UI toggle turns on and filenames appear ──
             SetDllOverride(card.GameName, effectiveRs, "");
@@ -88,10 +91,18 @@ public partial class MainViewModel
 
             // ── ReShade rename (only if file exists under the old name) ────────────
             if (card.RsRecord != null
+                && !GetRsAsiMode(card.GameName, card.Source ?? "") // "Load ReShade as ASI" keeps its .asi name
+                && !LumaService.HasStandaloneLuma(card.InstallPath) // standalone Luma (dxgi.dll) loads ReShade64.dll / ReShade32.dll
                 && !card.RsRecord.InstalledAs.Equals(effectiveRs, StringComparison.OrdinalIgnoreCase))
             {
                 var oldPath = Path.Combine(card.InstallPath, card.RsRecord.InstalledAs);
                 var newPath = Path.Combine(card.InstallPath, effectiveRs);
+                // Never delete a custom DLL the user installed under that name
+                if (CustomDllService.IsCustomDllFile(card.InstallPath, effectiveRs))
+                {
+                    _crashReporter.Log($"[MainViewModel.ApplyManifestDllRenames] RS {card.GameName}: '{effectiveRs}' is a custom DLL — ReShade not renamed");
+                    continue;
+                }
                 try
                 {
                     if (File.Exists(oldPath))
@@ -117,14 +128,21 @@ public partial class MainViewModel
     /// </summary>
     ///
     /// <summary>
+    /// The name ReShade should have in a game with these APIs. Null when none are known (not scanned yet, or the folder
+    /// couldn't be read): dxgi.dll would only be a guess, and it's wrong for a DirectX 9 or OpenGL game.
+    /// </summary>
+    internal static string? DefaultReShadeNameFor(HashSet<GraphicsApiType> detectedApis)
+        => detectedApis.Count == 0 ? null : ResolveAutoReShadeFilename(detectedApis) ?? AuxInstallService.RsNormalName;
+
+    /// <summary>
     /// After <see cref="ApplyManifestDllRenames"/>, reconciles cards where both overrides are OFF
     /// and no manifest override exists. Ensures RS is deployed as <see cref="AuxInstallService.RsNormalName"/>
     /// and DC is deployed as the default addon name. Uses collision-safe logic: before renaming,
     /// checks if the default name is occupied and falls back if necessary.
     /// </summary>
-    private void ReconcileDefaultNaming()
+    private void ReconcileDefaultNaming(IReadOnlyList<GameCardViewModel>? only = null)
     {
-        foreach (var card in _allCards)
+        foreach (var card in only ?? _allCards)
         {
             if (card.DllOverrideEnabled) continue;
             if (string.IsNullOrEmpty(card.InstallPath)) continue;
@@ -133,13 +151,31 @@ public partial class MainViewModel
                 && !_manifestDllOverrideOptOuts.Contains(card.GameName)) continue;
 
             // ── RS reconciliation ──────────────────────────────────────────────
+            // Skip when ShortFuse is installed — it intentionally renames ReShade to
+            // Reshade64.asi; reconciling back to dxgi.dll would break the FrameGen setup.
+            bool _sfInstalled = !string.IsNullOrEmpty(card.InstallPath)
+                && App.Services.GetRequiredService<Renodx5AddonService>().IsSfInstalledIn(card.InstallPath);
+
             // Resolve the correct default ReShade filename for this game's API.
             // DX9 games should use d3d9.dll, OpenGL should use opengl32.dll, etc.
             // Only rename if the current filename doesn't match the API-correct default.
-            var rsDefaultName = ResolveAutoReShadeFilename(card.DetectedApis) ?? AuxInstallService.RsNormalName;
-            if (card.RsRecord != null
+            // Exception: DX9 games running DLSS5 Feeder have dgVoodoo2 installed as D3D9.dll,
+            // so ReShade must stay as dxgi.dll — skip reconciliation for that combination.
+            bool isDx9FeederGame = card.DetectedApis.Contains(GraphicsApiType.DirectX9)
+                && card.Is32Bit
+                && File.Exists(Path.Combine(card.InstallPath, "dgVoodoo.conf"));
+            if (isDx9FeederGame) continue;
+
+            var rsDefaultName = DefaultReShadeNameFor(card.DetectedApis);
+            if (!_sfInstalled
+                && rsDefaultName != null
+                && !GetRsAsiMode(card.GameName, card.Source ?? "") // "Load ReShade as ASI" keeps its .asi name
+                && !LumaService.HasStandaloneLuma(card.InstallPath) // standalone Luma (dxgi.dll) loads ReShade64.dll / ReShade32.dll
+                && card.RsRecord != null
                 && !string.IsNullOrEmpty(card.RsRecord.InstalledAs)
-                && !card.RsRecord.InstalledAs.Equals(rsDefaultName, StringComparison.OrdinalIgnoreCase))
+                && !card.RsRecord.InstalledAs.Equals(rsDefaultName, StringComparison.OrdinalIgnoreCase)
+                // A custom DLL holds the default name: ReShade stays under the name it has
+                && !CustomDllService.IsCustomDllFile(card.InstallPath, rsDefaultName))
             {
                 var rsOldPath = Path.Combine(card.InstallPath, card.RsRecord.InstalledAs);
                 var rsDefaultPath = Path.Combine(card.InstallPath, rsDefaultName);
@@ -343,9 +379,13 @@ public partial class MainViewModel
         }
 
         // Skip WindowsApps for filesystem scanning — always access-denied
-        if (installPath.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
-            || installPath.Contains(@"/WindowsApps/", StringComparison.OrdinalIgnoreCase))
+        if (XboxPaths.IsWindowsApps(installPath))
         {
+            // Trust PCGW if it lists a single definitive graphics API
+            var pcgwSingle = TryGetSinglePcgwApi(gameName);
+            if (pcgwSingle != GraphicsApiType.Unknown)
+                return pcgwSingle;
+
             // For Unreal Engine games, check if the manifest specifies a UE5+ version.
             // UE5+ defaults to DX12 on Windows — UE4 and unknown versions stay DX11.
             if (engine == EngineType.Unreal && gameName != null)
@@ -368,14 +408,38 @@ public partial class MainViewModel
             };
         }
 
+        // Unity: boot.config is the most reliable source — check before cache since cache
+        // may contain stale values from before Unity detection was added.
+        var unityEarlyResult = GraphicsApiDetector.DetectUnityFromBootConfig(installPath);
+        if (unityEarlyResult != GraphicsApiType.Unknown)
+        {
+            // Update the cache so subsequent hits return the correct value
+            CacheGameApi(installPath, unityEarlyResult, new System.Collections.Generic.HashSet<GraphicsApiType> { unityEarlyResult });
+            return unityEarlyResult;
+        }
+
+        // PCGW lists exactly one API: trust it over the exe scan (before the cache, so an old scan result
+        // is replaced). The scan can pick up a helper exe or DLL (Enshrouded scanned as DX12, runs Vulkan).
+        var pcgwOnly = TryGetSinglePcgwApi(gameName);
+        if (pcgwOnly != GraphicsApiType.Unknown)
+            return pcgwOnly;
+
         // ── Game-level cache: skip all filesystem scanning if cached ──────────
         if (_gameApiCache.TryGetValue(installPath, out var cached))
             return cached.Primary;
 
-        // Unity: boot.config is the most reliable source (PE imports are misleading)
-        var unityResult = GraphicsApiDetector.DetectUnityFromBootConfig(installPath);
-        if (unityResult != GraphicsApiType.Unknown)
-            return unityResult;
+        // Check for D3D12Core.dll (Agility SDK) before PE scanning — this is a definitive
+        // DX12 signal even when the PE imports only show d3d11.dll (e.g. RE Engine games
+        // that load D3D12 dynamically via LoadLibrary).
+        try
+        {
+            foreach (var dir in Directory.GetDirectories(installPath))
+            {
+                if (File.Exists(Path.Combine(dir, "D3D12Core.dll")))
+                    return GraphicsApiType.DirectX12;
+            }
+        }
+        catch (Exception ex) { _crashReporter.Log($"[DetectGraphicsApi] D3D12Core pre-scan failed for '{installPath}' — {ex.Message}"); }
 
         // Track best detected API across all file-based checks.
         // We don't return OpenGL immediately because Unity and Unreal statically
@@ -461,10 +525,15 @@ public partial class MainViewModel
             if (bestDetected == GraphicsApiType.DirectX11
                 && engine == EngineType.Unreal
                 && gameName != null
-                && IsUe5OrHigher(gameName))
+                && IsUe5OrHigher(gameName, installPath))
                 return GraphicsApiType.DirectX12;
             return bestDetected;
         }
+
+        // If PE scanning couldn't determine the API, trust PCGW when it lists a single API
+        var pcgwFallback = TryGetSinglePcgwApi(gameName);
+        if (pcgwFallback != GraphicsApiType.Unknown)
+            return pcgwFallback;
 
         // Last resort: infer from engine type (covers access-denied scenarios
         // like WindowsApps/Xbox Game Pass installs)
@@ -489,6 +558,30 @@ public partial class MainViewModel
             EngineType.REEngine     => GraphicsApiType.DirectX12,
             _                       => GraphicsApiType.Unknown,
         };
+    }
+
+    /// <summary>
+    /// Returns the single graphics API reported by PCGW for <paramref name="gameName"/> when PCGW
+    /// lists exactly one API and it is Vulkan or OpenGL; returns <see cref="GraphicsApiType.Unknown"/> otherwise.
+    /// </summary>
+    private GraphicsApiType TryGetSinglePcgwApi(string? gameName)
+    {
+        if (string.IsNullOrWhiteSpace(gameName)) return GraphicsApiType.Unknown;
+        var info = _pcgwService.GetCachedApiInfo(gameName);
+        if (info == null) return GraphicsApiType.Unknown;
+
+        var apis = new List<GraphicsApiType>(2);
+        if (info.HasDirectX12) apis.Add(GraphicsApiType.DirectX12);
+        if (info.HasDirectX11) apis.Add(GraphicsApiType.DirectX11);
+        if (info.HasDirectX10) apis.Add(GraphicsApiType.DirectX10);
+        if (info.HasDirectX9)  apis.Add(GraphicsApiType.DirectX9);
+        if (info.HasVulkan)    apis.Add(GraphicsApiType.Vulkan);
+        if (info.HasOpenGL)    apis.Add(GraphicsApiType.OpenGL);
+        if (apis.Count != 1) return GraphicsApiType.Unknown;
+        // Only Vulkan / OpenGL overrule the scan. PCGW often lists just DirectX 12 for Unreal games that
+        // also run DX11 (BLACKTAIL): trusting that dropped DX11 and with it the generic Unreal Luma mod.
+        // DirectX listings only fill gaps (DX11 / Unknown -> DX12 etc.), as before.
+        return apis[0] is GraphicsApiType.Vulkan or GraphicsApiType.OpenGL ? apis[0] : GraphicsApiType.Unknown;
     }
 
     /// <summary>
@@ -528,16 +621,33 @@ public partial class MainViewModel
                 return manifestApis;
         }
 
+        // PCGW lists exactly one API: same as DetectGraphicsApi (Unity's boot.config still wins there)
+        var pcgwOnlyApi = TryGetSinglePcgwApi(gameName);
+        if (pcgwOnlyApi != GraphicsApiType.Unknown
+            && (XboxPaths.IsWindowsApps(installPath) || GraphicsApiDetector.DetectUnityFromBootConfig(installPath) == GraphicsApiType.Unknown))
+            return new HashSet<GraphicsApiType> { pcgwOnlyApi };
+
         // Skip WindowsApps for filesystem scanning — always access-denied
-        if (installPath.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
-            || installPath.Contains(@"/WindowsApps/", StringComparison.OrdinalIgnoreCase))
+        if (XboxPaths.IsWindowsApps(installPath))
             return new HashSet<GraphicsApiType>();
 
         var result = new HashSet<GraphicsApiType>();
 
         // ── Game-level cache: skip filesystem scanning if cached ──────────
+        // Return a defensive copy so concurrent card mutations in Parallel.ForEach never race on cached.All.
         if (_gameApiCache.TryGetValue(installPath, out var cached))
-            return cached.All;
+            return new HashSet<GraphicsApiType>(cached.All);
+
+        // Check for D3D12Core.dll (Agility SDK) — definitive DX12 signal
+        try
+        {
+            foreach (var dir in Directory.GetDirectories(installPath))
+            {
+                if (File.Exists(Path.Combine(dir, "D3D12Core.dll")))
+                    return new HashSet<GraphicsApiType> { GraphicsApiType.DirectX12 };
+            }
+        }
+        catch (Exception) { /* probe, runs per game each scan; inaccessible folder falls through to exe scan */ }
 
         // Scan all exes in the install directory
         ScanAllExesInDir(installPath, result);
@@ -552,33 +662,33 @@ public partial class MainViewModel
         }
 
         // UE5+ games default to DX12 — remove DX11 unless user/manifest overrides (checked above)
-        if (gameName != null && result.Contains(GraphicsApiType.DirectX11) && IsUe5OrHigher(gameName))
+        if (gameName != null && result.Contains(GraphicsApiType.DirectX11) && IsUe5OrHigher(gameName, installPath))
             result.Remove(GraphicsApiType.DirectX11);
 
         return result;
     }
 
     /// <summary>
+    /// True when the card's engine hint says Unreal Engine 4. UE4 always ships its DirectX 11 renderer,
+    /// so the generic Unreal Luma mod counts these games as DX11 whatever the scan or PCGW report
+    /// (BLACKTAIL: PCGW lists only DX12, the scan found DX12).
+    /// </summary>
+    internal static bool IsUe4Hint(string? engineHint)
+        => engineHint?.Contains("Unreal Engine 4", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>
     /// Returns true if the game is known to be running Unreal Engine 5 or higher,
-    /// based on the manifest engineHintOverrides or the auto-detected engine hint.
+    /// based on the manifest engineHintOverrides or the engine files in <paramref name="installPath"/> (null = manifest only).
     /// UE5 games default to DX12 and should never show DX11 unless explicitly overridden.
     /// </summary>
-    private bool IsUe5OrHigher(string gameName)
+    private bool IsUe5OrHigher(string gameName, string? installPath)
     {
         string? hint = null;
         _manifest?.EngineHintOverrides?.TryGetValue(gameName, out hint);
         if (hint != null)
-            return System.Text.RegularExpressions.Regex.IsMatch(hint, @"Unreal Engine 5\.");
-        // Also check engine type cache — if the auto-detected UE version starts with 5
-        var rootKey = _allCards.FirstOrDefault(c =>
-            c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase))?.InstallPath;
-        if (rootKey != null)
-        {
-            var engineHint = GameDetectionService.DetectUeVersion(rootKey);
-            if (engineHint != null && engineHint.StartsWith("5.", StringComparison.Ordinal))
-                return true;
-        }
-        return false;
+            return hint.Contains("Unreal Engine 5.", StringComparison.Ordinal);
+        return installPath != null
+            && GameDetectionService.DetectUeVersion(installPath)?.StartsWith("5.", StringComparison.Ordinal) == true;
     }
 
     /// <summary>
@@ -590,6 +700,9 @@ public partial class MainViewModel
         _gameApiCache[installPath] = (primary, all);
     }
 
+    /// <summary>Drops a game's cached API result so the next detection scans its folder again.</summary>
+    internal static void ForgetGameApi(string installPath) => _gameApiCache.TryRemove(installPath, out _);
+
     /// <summary>
     /// Scans all .exe files in a directory and adds their detected APIs to the result set.
     /// </summary>
@@ -598,12 +711,12 @@ public partial class MainViewModel
         try
         {
             // Skip WindowsApps — always access-denied, wastes time on retries
-            if (dirPath.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase)
-                || dirPath.Contains(@"/WindowsApps/", StringComparison.OrdinalIgnoreCase))
+            if (XboxPaths.IsWindowsApps(dirPath))
                 return;
 
             foreach (var exeFile in Directory.GetFiles(dirPath, "*.exe"))
             {
+                if (PeHeaderService.IsRhiToolExe(exeFile)) continue; // RHI's own helpers (Uplift's is DX12)
                 var apis = GraphicsApiDetector.DetectAllApis(exeFile);
                 result.UnionWith(apis);
             }
@@ -654,7 +767,34 @@ public partial class MainViewModel
             || name.StartsWith("nvlowlatency"))
             return true;
 
+        // General-purpose libraries that delay-load D3D11/D3D12 for video decoding, UI or windowing
+        // whatever the game renders with: FFmpeg, Qt, SDL, Chromium/CEF and ANGLE. OpenMW (OpenGL)
+        // ships avutil, Qt6Gui and SDL2 and was detected as DX12 through them.
+        if (name.StartsWith("avutil") || name.StartsWith("avcodec") || name.StartsWith("avformat")
+            || name.StartsWith("avfilter") || name.StartsWith("avdevice") || name.StartsWith("swscale")
+            || name.StartsWith("swresample") || name.StartsWith("postproc")
+            || name.StartsWith("qt5") || name.StartsWith("qt6")
+            || name.StartsWith("sdl2") || name.StartsWith("sdl3") || name == "sdl.dll"
+            || name.StartsWith("libcef") || name.StartsWith("libegl") || name.StartsWith("libglesv2")
+            || name.StartsWith("d3dcompiler"))
+            return true;
+
         return false;
+    }
+
+    /// <summary>
+    /// True when RHI's own data says the game is UE4/UE5 (used when the file scan said Unknown or UE3):
+    /// it has an entry in RenoDXdb-unreal.json, or its manifest engine hint is
+    /// "Unreal Engine 4…"/"Unreal Engine 5…". Used so the engine tag and the generic UE mod
+    /// can't disagree (e.g. a game first scanned while still downloading).
+    /// </summary>
+    private bool KnownUnrealFromData(string gameName, RemoteManifest? manifest)
+    {
+        if (GetDbUnrealEntry(gameName) != null) return true;
+        string? hint = null;
+        manifest?.EngineHintOverrides?.TryGetValue(gameName, out hint);
+        return hint != null
+            && System.Text.RegularExpressions.Regex.IsMatch(hint, @"^Unreal Engine [45](\.|$)");
     }
 
     /// <summary>
@@ -715,6 +855,53 @@ public partial class MainViewModel
         }
         return null;
     }
+
+    // Manifest rtxEncoreDllNames (game → recommended RTX Encore DLL name). Swapped whole, read on the UI thread.
+    private Dictionary<string, string> _rtxEncoreDllNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Takes the manifest's RTX Encore name recommendations. Called from ApplyManifest and the cache phase.</summary>
+    private void SetRtxEncoreDllNames(RemoteManifest? manifest)
+    {
+        if (manifest == null) return; // keep what we have when the fetch failed
+        _rtxEncoreDllNames = manifest.RtxEncoreDllNames != null
+            ? new Dictionary<string, string>(manifest.RtxEncoreDllNames, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The DLL name RTX Encore's picker recommends for a game: the manifest's rtxEncoreDllNames entry when it's
+    /// a known RTX Encore name, else version.dll. Same name lookup as <see cref="GetManifestDllNames"/>.
+    /// </summary>
+    internal string GetRtxEncoreRecommendedDll(string gameName)
+    {
+        const string fallback = "version.dll";
+        var map = _rtxEncoreDllNames;
+        if (map.Count == 0 || string.IsNullOrEmpty(gameName)) return fallback;
+        if (!map.TryGetValue(gameName, out var value))
+        {
+            var stripped = gameName.Replace("™", "").Replace("®", "").Replace("©", "").Trim();
+            if (stripped == gameName || !map.TryGetValue(stripped, out value))
+            {
+                var norm = NormalizeForLookup(gameName);
+                value = map.FirstOrDefault(kv => NormalizeForLookup(kv.Key) == norm).Value;
+            }
+        }
+        var known = RtxEncoreService.ToKnownProxyName(value);
+        if (value != null && known == null)
+            _crashReporter.Log($"[MainViewModel.GetRtxEncoreRecommendedDll] Ignoring unknown name '{value}' for '{gameName}'");
+        return known ?? fallback;
+    }
+
+    /// <summary>The in-memory ReShade record of a GAC symlink install (not saved by the install itself).</summary>
+    private static AuxInstalledRecord NewGacReShadeRecord(string gameName, string installPath, string? store, string dllName) => new()
+    {
+        GameName    = gameName,
+        InstallPath = installPath,
+        Store       = store ?? "",
+        AddonType   = AuxInstallService.TypeReShade,
+        InstalledAs = dllName,
+        InstalledAt = File.GetLastWriteTimeUtc(Path.Combine(installPath, dllName)),
+    };
 
     /// <summary>
     /// Returns the GAC symlink directory for a game if it requires GAC symlink installation
@@ -798,6 +985,8 @@ public partial class MainViewModel
             _installPathOverrides,
             NormalizeForLookup,
             _manifestUeExtendedCompat);
+        NoteInstallPathMigrations(manifest?.InstallPathMigrations);
+        SetRtxEncoreDllNames(manifest);
     }
 
     /// <summary>

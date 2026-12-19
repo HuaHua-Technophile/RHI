@@ -9,6 +9,7 @@ using RenoDXCommander.Services;
 using RenoDXCommander.ViewModels;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander;
 
@@ -26,6 +27,10 @@ public sealed partial class MainWindow
                     var loading = ViewModel.IsLoading;
                     // After initial boot, keep the game view visible during refreshes
                     bool silent = ViewModel.HasInitialized;
+                    // A refresh replaces all card objects. Clear _lastBuiltCard so the
+                    // post-refresh debounce always triggers a fresh panel build regardless
+                    // of which game was selected before the refresh started.
+                    if (loading) _lastBuiltCard = null;
                     if (!loading && !silent && ViewModel.CurrentPage == AppPage.GameView)
                     {
                         RemoveSkeletons();
@@ -38,39 +43,89 @@ public sealed partial class MainWindow
                     if (!silent) SettingsBtn.IsEnabled = !loading;
                     // Lock Back button during refresh from Settings page
                     SettingsBackBtn.IsEnabled = !loading;
-                    if (!silent) StatusDot.Fill = new SolidColorBrush(loading
-                        ? ((SolidColorBrush)Application.Current.Resources[ResourceKeys.AccentAmberBrush]).Color
-                        : ((SolidColorBrush)Application.Current.Resources[ResourceKeys.AccentGreenBrush]).Color);
+                    RefreshStatusBar();
+                    if (!silent) StatusDot.Fill = UIFactory.Brush(loading ? ResourceKeys.AccentAmberBrush : ResourceKeys.AccentGreenBrush);
+                    if (!silent) ToolTipService.SetToolTip(StatusDot, loading
+                        ? L("Scanning your game library…")
+                        : L("Game library up to date."));
                     if (!loading)
                     {
                         if (!silent) ViewModel.MarkInitialized();
                         TryRestoreSelection();
                         RefreshFilterButtonStyles();
                         RebuildCustomFilterChips();
+
+                        // Show one-line notice in status bar if this session was auto-restarted after a freeze
+                        if (ViewModel.WasAutoRestarted)
+                        {
+                            ShowStatusBarMessage(L("⚠ RHI restarted after a UI freeze — check Settings → session log for details"),
+                                TimeSpan.FromSeconds(12));
+                        }
+
+                        // Show one-line notice if the GitHub token was found to be expired/revoked at startup
+                        if (App._gitHubTokenExpiredOnStartup)
+                        {
+                            ShowStatusBarMessage(L("⚠ GitHub sign-in expired — add a token in Settings → Accounts & Data to restore the download rate limit"),
+                                TimeSpan.FromSeconds(15));
+                        }
+                        else if (RenoDXCommander.Services.GitHubTokenHandler.TokenRejected)
+                        {
+                            ShowStatusBarMessage(L("⚠ GitHub rejected your token (expired or revoked) — add a new one in Settings → Accounts & Data"),
+                                TimeSpan.FromSeconds(15));
+                        }
+                        // On Refresh (silent=true), the ListView still has its old item selected
+                        // so SelectionChanged never fires and PopulateDetailPanel never runs.
+                        // Force a panel rebuild for the currently displayed card.
+                        if (silent)
+                        {
+                            var selected = GameList.SelectedItem as GameCardViewModel
+                                ?? ViewModel.SelectedGame;
+                            if (selected != null)
+                                DispatcherQueue.TryEnqueue(() =>
+                                {
+                                    // Re-find the card in the new list (same game, new object)
+                                    var refreshed = ViewModel.DisplayedGames.FirstOrDefault(c =>
+                                        c.GameName.Equals(selected.GameName, StringComparison.OrdinalIgnoreCase)
+                                        && (string.IsNullOrEmpty(selected.Source) || c.Source == selected.Source));
+                                    if (refreshed != null)
+                                    {
+                                        bool preserveShelf = _savedShelfOffset.HasValue;
+                                        _suppressShelfScrollIntoView = preserveShelf;
+                                        try { GameList.SelectedItem = refreshed; }
+                                        finally { _suppressShelfScrollIntoView = false; }
+                                        if (preserveShelf) RestoreSpotlightShelfScroll();
+                                        ViewModel.SelectedGame = refreshed;
+                                        PopulateDetailPanel(refreshed);
+                                        DetailPanel.Visibility = Visibility.Visible;
+                                        BuildOverridesPanel(refreshed);
+                                        if (NeuralRenderingContainer.Visibility != Visibility.Visible)     NeuralRenderingContainer.Visibility = Visibility.Visible;
+                                        if (NvidiaProfileDlssContainer.Visibility != Visibility.Visible)   NvidiaProfileDlssContainer.Visibility = Visibility.Visible;
+                                        if (NvidiaProfileDriverContainer.Visibility != Visibility.Visible) NvidiaProfileDriverContainer.Visibility = Visibility.Visible;
+                                        if (ManagementContainer.Visibility != Visibility.Visible)          ManagementContainer.Visibility = Visibility.Visible;
+                                        _detailPanelBuilder?.ApplySectionOrder();
+                                    }
+                                });
+                        }
                     }
                     break;
                 case nameof(ViewModel.StatusText):
                 case nameof(ViewModel.SubStatusText):
                     LoadingTitle.Text    = ViewModel.StatusText;
                     LoadingSubtitle.Text = ViewModel.SubStatusText;
-                    StatusBarText.Text   = ViewModel.StatusText
-                        + (string.IsNullOrEmpty(ViewModel.SubStatusText) ? "" : $"  —  {ViewModel.SubStatusText}");
+                    RefreshStatusBar();
+                    break;
+                case nameof(ViewModel.CurrentActivityText):
+                    RefreshStatusBar();
                     break;
                 case nameof(ViewModel.InstalledCount):
-                    InstalledCountText.Text = $"{ViewModel.InstalledCount} installed";
+                    InstalledCountText.Text = L("{0} ReShade", ViewModel.InstalledCount);
                     break;
                 case nameof(ViewModel.TotalGames):
-                    GameCountText.Text = $"{ViewModel.TotalGames} shown";
-                    if (ViewModel.CurrentViewLayout == ViewLayout.Compact
-                        && ViewModel.SelectedGame is { } compactCard)
-                    {
-                        _compactViewBuilder?.RebuildCurrentPage(
-                            compactCard, ViewModel.CompactPageIndex);
-                    }
+                    GameCountText.Text = L("{0} shown", ViewModel.TotalGames);
                     break;
                 case nameof(ViewModel.HiddenCount):
                     HiddenCountText.Text = ViewModel.HiddenCount > 0
-                        ? $"· {ViewModel.HiddenCount} hidden" : "";
+                        ? L("· {0} hidden", ViewModel.HiddenCount) : "";
                     break;
                 case nameof(ViewModel.FilterMode):
                     RefreshFilterButtonStyles();
@@ -79,9 +134,16 @@ public sealed partial class MainWindow
                     UpdateBtn.Background  = UIFactory.GetBrush(ViewModel.UpdateAllBtnBackground);
                     UpdateBtn.Foreground  = UIFactory.GetBrush(ViewModel.UpdateAllBtnForeground);
                     UpdateBtn.BorderBrush = UIFactory.GetBrush(ViewModel.UpdateAllBtnBorder);
+                    ToolTipService.SetToolTip(UpdateBtn, ViewModel.UpdateButtonTooltip);
                     // Force WinUI to re-evaluate the Normal visual state so it picks up
                     // the new brushes immediately instead of waiting for pointer interaction.
                     Microsoft.UI.Xaml.VisualStateManager.GoToState(UpdateBtn, "Normal", false);
+                    break;
+                case nameof(ViewModel.IsBackgroundScanning):
+                    HdrModsListBtn.IsEnabled = !ViewModel.IsBackgroundScanning;
+                    ToolTipService.SetToolTip(HdrModsListBtn, ViewModel.IsBackgroundScanning
+                        ? L("Loading mod data, please wait...")
+                        : L("Browse all games with available HDR mods"));
                     break;
                 case nameof(ViewModel.CurrentPage):
                     UpdatePageVisibility();
@@ -92,6 +154,8 @@ public sealed partial class MainWindow
 
     // ── Page visibility management ──────────────────────────────────────────────
 
+    private bool _aboutCreditsBuilt;
+
     private void UpdatePageVisibility()
     {
         // Show the correct panel based on current page and loading state.
@@ -100,6 +164,20 @@ public sealed partial class MainWindow
         SettingsPanel.Visibility = ViewModel.CurrentPage == AppPage.Settings ? Visibility.Visible : Visibility.Collapsed;
         AboutPanel.Visibility    = ViewModel.CurrentPage == AppPage.About    ? Visibility.Visible : Visibility.Collapsed;
         FaqPanel.Visibility      = ViewModel.CurrentPage == AppPage.Faq      ? Visibility.Visible : Visibility.Collapsed;
+
+        // Defer translator credits card until the About page is actually opened (avoids startup language-file reads)
+        if (ViewModel.CurrentPage == AppPage.About && !_aboutCreditsBuilt)
+        {
+            _aboutCreditsBuilt = true;
+            LocalizationXaml.AddTranslatorCredits(AboutPanel);
+        }
+
+        // A layout change made on the Settings page rebuilds the game page now it's visible again
+        if (_layoutRebuildPending && ViewModel.CurrentPage == AppPage.GameView)
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_layoutRebuildPending && ViewModel.CurrentPage == AppPage.GameView) RebuildForLayout();
+            });
 
         // Auto-select first game if nothing is selected
         if (GameList.SelectedItem == null && ViewModel.DisplayedGames.Count > 0)
@@ -114,17 +192,19 @@ public sealed partial class MainWindow
     /// </summary>
     private void RefreshFilterButtonStyles()
     {
-        var active   = ((SolidColorBrush)Application.Current.Resources[ResourceKeys.ChipActiveBrush]).Color;
-        var inactive = ((SolidColorBrush)Application.Current.Resources[ResourceKeys.ChipDefaultBrush]).Color;
-        var activeFg   = ((SolidColorBrush)Application.Current.Resources[ResourceKeys.TextPrimaryBrush]).Color;
-        var inactiveFg = ((SolidColorBrush)Application.Current.Resources[ResourceKeys.ChipTextBrush]).Color;
+        // Shared theme brushes (they follow the colour theme)
+        var active     = UIFactory.Brush(ResourceKeys.ChipActiveBrush);
+        var inactive   = UIFactory.Brush(ResourceKeys.ChipDefaultBrush);
+        var activeFg   = UIFactory.Brush(ResourceKeys.TextPrimaryBrush);
+        var inactiveFg = UIFactory.Brush(ResourceKeys.ChipTextBrush);
 
         foreach (var b in new[] { FilterFavourites, FilterInstalled, FilterDetected, FilterUnreal, FilterUnity, FilterOther, FilterRenoDX, FilterLuma, FilterHidden })
         {
             bool isActive = ViewModel.ActiveFilters.Contains(b.Tag as string ?? "");
-            b.Background  = new SolidColorBrush(isActive ? active   : inactive);
-            b.Foreground  = new SolidColorBrush(isActive ? activeFg : inactiveFg);
+            b.Background  = isActive ? active   : inactive;
+            b.Foreground  = isActive ? activeFg : inactiveFg;
         }
+        if (_tabsChromeBuilt) RefreshTabsChromeSoon(); // segmented filter + Filters count
     }
 
     private void TryRestoreSelection()
@@ -132,15 +212,28 @@ public sealed partial class MainWindow
         if (_pendingReselect != null)
         {
             var name = _pendingReselect;
-            var match = ViewModel.DisplayedGames.FirstOrDefault(c =>
-                c.GameName.Equals(name, StringComparison.OrdinalIgnoreCase));
+            var card = _pendingReselectCard;
+            var match = card != null && ViewModel.DisplayedGames.Contains(card)
+                ? card
+                : ViewModel.DisplayedGames.FirstOrDefault(c =>
+                    c.GameName.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (match != null)
             {
-                GameList.SelectedItem = match;
-                GameList.ScrollIntoView(match);
+                bool preserveShelf = _savedShelfOffset.HasValue;
+                _suppressShelfScrollIntoView = preserveShelf;
+                try { GameList.SelectedItem = match; }
+                finally { _suppressShelfScrollIntoView = false; }
+                if (preserveShelf) RestoreSpotlightShelfScroll();
+                else GameList.ScrollIntoView(match);
                 _pendingReselect = null;
+                _pendingReselectCard = null;
                 return;
             }
+            // Pending game is no longer in DisplayedGames — clear stale panels if we deferred clearing
+            _pendingReselect = null;
+            _pendingReselectCard = null;
+            if (GameList.SelectedItem == null && _lastBuiltCard != null)
+                ClearDetailPanels();
         }
 
         // Restore last selected game from previous session (composite key format: "GameName|Store")
@@ -176,57 +269,95 @@ public sealed partial class MainWindow
 
     // ── Detail panel delegation ───────────────────────────────────────────────────
 
-    internal void PopulateDetailPanel(GameCardViewModel card) => _detailPanelBuilder.PopulateDetailPanel(card);
-
-    private void UpdateDetailComponentRows(GameCardViewModel card) => _detailPanelBuilder.UpdateDetailComponentRows(card);
+    internal void PopulateDetailPanel(GameCardViewModel card)
+    {
+        ViewModel.SetLastUiAction($"PopulateDetailPanel({card.GameName})");
+        _detailPanelBuilder.PopulateDetailPanel(card);
+    }
 
     private void DetailCard_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => _detailPanelBuilder.DetailCard_PropertyChanged(sender, e);
 
-    internal void BuildOverridesPanel(GameCardViewModel card) => _detailPanelBuilder.BuildOverridesPanel(card);
-
-    internal void UpdateLumaToggleStyle(bool isLumaMode)
+    internal void BuildOverridesPanel(GameCardViewModel card)
     {
-        DetailLumaToggleText.Text = isLumaMode ? "Luma ON" : "Luma OFF";
-        if (isLumaMode)
+        ViewModel.SetLastUiAction($"BuildOverridesPanel({card.GameName})");
+        _lastBuiltCard = card;
+        _detailPanelBuilder.BuildOverridesPanel(card);
+    }
+
+    /// <summary>
+    /// Re-lays out the game page after the layout changes (top bar switch). Rebuilds the shown
+    /// game once, because sections are built expanded or collapsed for the layout they're in.
+    /// </summary>
+    internal void ApplyMainLayout()
+    {
+        CrashReporter.Log($"[MainWindow.ApplyMainLayout] Layout = {ViewModel.Settings.MainLayout}");
+        UpdateDetailPanelWidth();
+        ApplyTabsChrome();
+
+        // The top bar switch can be used from Settings (or About / FAQ), where DLSS, Driver Settings and
+        // Neural Rendering skip their background build (freeze guard). Rebuilding now would leave
+        // them empty, so rebuild once the game page is showing again.
+        if (ViewModel.CurrentPage != AppPage.GameView)
         {
-            DetailLumaToggle.Background = Brush(ResourceKeys.AccentGreenBgBrush);
-            DetailLumaToggle.Foreground = Brush(ResourceKeys.AccentGreenBrush);
-            DetailLumaToggle.BorderBrush = Brush(ResourceKeys.AccentGreenBorderBrush);
+            _layoutRebuildPending = true;
+            return;
         }
-        else
+        RebuildForLayout();
+    }
+
+    private bool _layoutRebuildPending;
+
+    private void RebuildForLayout()
+    {
+        _layoutRebuildPending = false;
+        if (ViewModel.SelectedGame is { } card && DetailPanel.Visibility == Visibility.Visible)
         {
-            DetailLumaToggle.Background = Brush(ResourceKeys.SurfaceOverlayBrush);
-            DetailLumaToggle.Foreground = Brush(ResourceKeys.TextTertiaryBrush);
-            DetailLumaToggle.BorderBrush = Brush(ResourceKeys.BorderStrongBrush);
+            PopulateDetailPanel(card);
+            BuildOverridesPanel(card);
+
+            // Classic's Extras rows size their columns from the container's width, which is still
+            // the wide Tabs width at this point. Rebuild them once the narrower layout has happened.
+            if (!_detailPanelBuilder.Layout.IsTabs)
+            {
+                void OnResized(object s, SizeChangedEventArgs e)
+                {
+                    ExtrasContainer.SizeChanged -= OnResized;
+                    if (ReferenceEquals(ViewModel.SelectedGame, card))
+                        _detailPanelBuilder.RequestExtrasRebuild(card);
+                }
+                ExtrasContainer.SizeChanged += OnResized;
+                // Experimental's rows are the same shape
+                void OnExperimentalResized(object s, SizeChangedEventArgs e)
+                {
+                    ExperimentalContainer.SizeChanged -= OnExperimentalResized;
+                    if (ReferenceEquals(ViewModel.SelectedGame, card))
+                        _detailPanelBuilder.RequestExperimentalRebuild(card);
+                }
+                ExperimentalContainer.SizeChanged += OnExperimentalResized;
+            }
         }
+        _detailPanelBuilder.ApplySectionOrder();
     }
 
     /// <summary>Allows DetailPanelBuilder to trigger a pending reselect after overrides save.</summary>
-    internal void RequestReselect(string? name)
+    /// <param name="card">The exact card, when another store's copy can have the same name.</param>
+    internal void RequestReselect(string? name, GameCardViewModel? card = null)
     {
         _pendingReselect = name;
+        _pendingReselectCard = card;
         DispatcherQueue.TryEnqueue(TryRestoreSelection);
     }
 
     // ── Dialog delegation ─────────────────────────────────────────────────────────
 
-    private async Task<bool> ShowForeignDxgiConfirmDialogAsync(GameCardViewModel card, string dxgiPath)
-        => await _dialogService.ShowForeignDxgiConfirmDialogAsync(card, dxgiPath);
-
     private async Task CheckForAppUpdateAsync()
         => await _dialogService.CheckForAppUpdateAsync();
 
-    private async Task ShowUpdateDialogAsync(UpdateInfo updateInfo)
-        => await _dialogService.ShowUpdateDialogAsync(updateInfo);
+    /// <summary>Settings › Get beta updates turned on: look for an update (beta included) now.</summary>
+    internal Task CheckForAppUpdateNowAsync() => _dialogService.CheckForAppUpdateAsync();
 
-    private async Task DownloadAndInstallUpdateAsync(UpdateInfo updateInfo)
-        => await _dialogService.DownloadAndInstallUpdateAsync(updateInfo);
-
-    private async Task ShowPatchNotesIfNewVersionAsync()
-        => await _dialogService.ShowPatchNotesIfNewVersionAsync();
-
-    private async Task ShowMotdIfNewAsync()
-        => await _dialogService.ShowMotdIfNewAsync();
+    /// <summary>Settings › Back to stable: fetch the latest release (beta excluded) and install it.</summary>
+    internal Task BackToStableAsync() => _dialogService.BackToStableAsync();
 
     private async Task ShowPatchNotesDialogAsync()
         => await _dialogService.ShowPatchNotesDialogAsync();
@@ -249,11 +380,11 @@ public sealed partial class MainWindow
     /// Builds the effective screenshot save path for a game based on current settings.
     /// Returns null if no screenshot path is configured.
     /// </summary>
-    internal string? BuildScreenshotSavePath(string gameName)
+    internal string? BuildScreenshotSavePath(string? gameName)
     {
         var basePath = ViewModel.Settings.ScreenshotPath;
         if (string.IsNullOrEmpty(basePath)) return null;
-        if (!ViewModel.Settings.PerGameScreenshotFolders) return basePath;
+        if (!ViewModel.Settings.PerGameScreenshotFolders || string.IsNullOrEmpty(gameName)) return basePath;
         var sanitized = AuxInstallService.SanitizeDirectoryName(gameName);
         if (string.IsNullOrEmpty(sanitized)) return basePath;
         return basePath + @"\" + sanitized;
@@ -266,7 +397,7 @@ public sealed partial class MainWindow
         _ => null
     };
 
-    private async Task<string?> PickFolderAsync(string? suggestedPath = null)
+    internal async Task<string?> PickFolderAsync(string? suggestedPath = null)
     {
         // WinUI 3 unpackaged FolderPicker ignores SuggestedStartLocation for arbitrary paths.
         // Use IFileOpenDialog via COM directly so we can call SetFolder() with the game directory.

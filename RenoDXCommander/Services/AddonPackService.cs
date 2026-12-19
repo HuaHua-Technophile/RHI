@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using RenoDXCommander.Models;
 using SharpCompress.Archives;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -15,23 +16,19 @@ public class AddonPackService : IAddonPackService
         "https://raw.githubusercontent.com/crosire/reshade-shaders/list/Addons.ini";
 
     private static readonly string StagingDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "addons");
+        RhiPaths.Combine("addons");
 
     private static readonly string CachePath =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "addons_cache.ini");
+        RhiPaths.Combine("addons_cache.ini");
 
     private static readonly string VersionsJsonPath =
         Path.Combine(StagingDir, "versions.json");
 
     private static readonly string DeploymentsJsonPath =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "addon_deployments.json");
+        RhiPaths.Combine("addon_deployments.json");
 
     private static readonly string CustomAddonsDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "Custom", "Addons");
+        RhiPaths.Combine("Custom", "Addons");
 
     private readonly HttpClient _http;
     private List<AddonEntry> _packs = new();
@@ -41,7 +38,7 @@ public class AddonPackService : IAddonPackService
     private static readonly AddonEntry RenoDxDevKitEntry = new(
         SectionId: "renodx-devkit",
         PackageName: "RenoDX DevKit",
-        PackageDescription: "RenoDX development tools addon for ReShade",
+        PackageDescription: N("RenoDX development tools addon for ReShade"),
         DownloadUrl: null,
         DownloadUrl32: "https://github.com/clshortfuse/renodx/releases/download/snapshot/renodx-devkit.addon32",
         DownloadUrl64: "https://github.com/clshortfuse/renodx/releases/download/snapshot/renodx-devkit.addon64",
@@ -52,31 +49,33 @@ public class AddonPackService : IAddonPackService
     private static readonly AddonEntry Renodx5Entry = new(
         SectionId: "renodx-dlss5",
         PackageName: "DLSS5 Tool",
-        PackageDescription: "Enables DLSS Neural Rendering in any DLSS-compatible game. Supports RTX 20, 30, 40 and 50 Series GPUs. RHI automatically deploys nvngx_dlssnr.dll to the game folder alongside this addon.",
+        PackageDescription: N("Enables DLSS Neural Rendering in any DLSS-compatible game. Supports RTX 20, 30, 40 and 50 Series GPUs. RHI automatically deploys nvngx_dlssnr.dll to the game folder alongside this addon."),
         DownloadUrl: null,
         DownloadUrl32: null,
         DownloadUrl64: null,
         RepositoryUrl: "https://discord.com/channels/1408098019194310818/1543802634991968366",
         EffectInstallPath: null,
-        DeployFileName: "renodx-dlss5");
+        DeployFileName: "renodx-dlss5",
+        HideFromPicker: true);
 
     // ShortFuse SF variant — DX12/DX11/DX9 support, co-deploys full DLSS+Streamline stack
     private static readonly AddonEntry Renodx5SfEntry = new(
         SectionId: "renodx-dlss-sf",
         PackageName: "DLSS Tool (ShortFuse)",
-        PackageDescription: "ShortFuse's DLSS5 addon. Supports DX12, DX11 and DX9. For non-DLSS games enable Load DLSS Libraries and set Hook Method to On Present. Supports RTX 20-50 Series. Still WIP — fall back to DLSS5 Tool if you have issues.",
+        PackageDescription: N("ShortFuse's DLSS5 addon. Supports DX12, DX11 and DX9. For non-DLSS games enable Load DLSS Libraries and set Hook Method to On Present. Supports RTX 20-50 Series. Still WIP — fall back to DLSS5 Tool if you have issues."),
         DownloadUrl: null,
         DownloadUrl32: null,
         DownloadUrl64: null,
         RepositoryUrl: "https://discord.com/channels/1408098019194310818/1543975158937821315",
         EffectInstallPath: null,
-        DeployFileName: "renodx-dlss");
+        DeployFileName: "renodx-dlss",
+        HideFromPicker: true);
 
     // DLSS Fix addon — fixes DLSS frame generation locking to 2× in Unreal Engine games
     private static readonly AddonEntry DlssFixEntry = new(
         SectionId: "renodx-dlssfix",
         PackageName: "DLSS Fix",
-        PackageDescription: "Makes ReShade draw on native game frames instead of frame gen frames. Also hides DLSS upscaling from ReShade.",
+        PackageDescription: N("Makes ReShade draw on native game frames instead of frame gen frames. Also hides DLSS upscaling from ReShade."),
         DownloadUrl: "https://github.com/clshortfuse/renodx/releases/download/snapshot/renodx-dlssfix.addon64",
         DownloadUrl32: null,
         DownloadUrl64: "https://github.com/clshortfuse/renodx/releases/download/snapshot/renodx-dlssfix.addon64",
@@ -84,10 +83,15 @@ public class AddonPackService : IAddonPackService
         EffectInstallPath: null,
         DeployFileName: "renodx-dlssfix");
 
-    public AddonPackService(HttpClient http)
+    /// <summary>Shared GitHub release client for release lookups (null only where none is supplied: plain requests).</summary>
+    private readonly IGitHubReleaseClient? _releases;
+
+    public AddonPackService(HttpClient http, IGitHubReleaseClient? releases = null)
     {
         _http = http;
-        try { Directory.CreateDirectory(CustomAddonsDir); } catch { }
+        _releases = releases;
+        try { Directory.CreateDirectory(StagingDir); } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.ctor] Failed to create staging folder — {ex.Message}"); }
+        try { Directory.CreateDirectory(CustomAddonsDir); } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.ctor] Failed to create custom addons folder — {ex.Message}"); }
 
         // One-time migration: eagerly remove stale "RenoDX DLSS5.addon64" at construction time
         // so it can't be deployed before EnsureLatestAsync runs.
@@ -98,7 +102,7 @@ public class AddonPackService : IAddonPackService
             var staleCustom = Path.Combine(CustomAddonsDir, "RenoDX DLSS5.addon64");
             if (File.Exists(staleCustom)) File.Delete(staleCustom);
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[AddonPackService.ctor] Stale 'RenoDX DLSS5.addon64' cleanup failed — {ex.Message}"); }
     }
 
     // ── Public properties ─────────────────────────────────────────────────────────
@@ -169,6 +173,13 @@ public class AddonPackService : IAddonPackService
             var v = rdx5Service.SfStagedVersion;
             return string.IsNullOrEmpty(v) ? null : $"v{v}";
         }
+        // Generic fallback: version stored in versions.json after first download (covers releaseApiUrl addons)
+        var pack = _packs.FirstOrDefault(e => e.SectionId.Equals(sectionId, StringComparison.OrdinalIgnoreCase));
+        if (pack != null)
+        {
+            var v = LoadAddonVersion(pack.PackageName);
+            return string.IsNullOrEmpty(v) ? null : (v.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? v : $"v{v}");
+        }
         return null;
     }
 
@@ -202,8 +213,11 @@ public class AddonPackService : IAddonPackService
     /// <inheritdoc />
     public async Task EnsureLatestAsync()
     {
-        // One-time migration: remove stale "RenoDX DLSS5.addon64" left over from the rename to "DLSS5 Tool".
-        // Deletes from staging AND from any game folders it was already deployed to.
+        // One-time migration: remove stale "RenoDX DLSS5.addon64" and spurious "renodx-dlss5.addon64"
+        // Guarded by a marker file so subsequent launches / refreshes skip parsing game_library.json & scanning folders.
+        var migrationMarker = Path.Combine(StagingDir, ".dlss5_cleanup_v1.done");
+        if (!File.Exists(migrationMarker))
+        {
         try
         {
             const string staleName = "RenoDX DLSS5.addon64";
@@ -223,7 +237,7 @@ public class AddonPackService : IAddonPackService
             {
                 if (!files.Contains(staleName)) continue;
                 var gameFile = Path.Combine(path, staleName);
-                try { if (File.Exists(gameFile)) { File.Delete(gameFile); CrashReporter.Log($"[AddonPackService] Removed stale '{staleName}' from '{path}'"); } } catch { }
+                try { if (File.Exists(gameFile)) { File.Delete(gameFile); CrashReporter.Log($"[AddonPackService] Removed stale '{staleName}' from '{path}'"); } } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.EnsureLatestAsync] Failed to remove stale '{staleName}' from '{path}' — {ex.Message}"); }
                 files.Remove(staleName);
                 deploymentsChanged = true;
             }
@@ -232,9 +246,7 @@ public class AddonPackService : IAddonPackService
             // Also scan the library for any game folders that have the stale file but weren't tracked
             try
             {
-                var libPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "RHI", "game_library.json");
+                var libPath = RhiPaths.Combine("game_library.json");
                 if (File.Exists(libPath))
                 {
                     var libJson = File.ReadAllText(libPath);
@@ -251,13 +263,47 @@ public class AddonPackService : IAddonPackService
                     foreach (var installPath in allPaths)
                     {
                         var staleGame = Path.Combine(installPath, staleName);
-                        try { if (File.Exists(staleGame)) { File.Delete(staleGame); CrashReporter.Log($"[AddonPackService] Removed stale '{staleName}' from game folder '{installPath}'"); } } catch { }
+                        try { if (File.Exists(staleGame)) { File.Delete(staleGame); CrashReporter.Log($"[AddonPackService] Removed stale '{staleName}' from game folder '{installPath}'"); } } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.EnsureLatestAsync] Failed to remove stale '{staleName}' from '{installPath}' — {ex.Message}"); }
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { CrashReporter.Log($"[AddonPackService.EnsureLatestAsync] Library scan for stale addon failed — {ex.Message}"); }
         }
-        catch (Exception ex) { CrashReporter.Log($"[AddonPackService] Stale file migration failed — {ex.Message}"); }        await _downloadLock.WaitAsync();
+        catch (Exception ex) { CrashReporter.Log($"[AddonPackService] Stale file migration failed — {ex.Message}"); }
+
+        // One-time migration: remove spurious renodx-dlss5.addon64 from game folders where
+        // NR is managed by ShortFuse or Feeder. These files were deployed globally via the
+        // addon picker (before it was removed) and are redundant alongside a real NR install.
+        // The guard in DeployAddonsForGame won't remove them because nvngx_dlssnr.dll is present.
+        try
+        {
+            const string dlss5Addon = "renodx-dlss5.addon64";
+            var deployments = LoadDeployments();
+            bool deploymentsChanged = false;
+            foreach (var (path, files) in deployments)
+            {
+                if (!files.Contains(dlss5Addon)) continue;
+                // Only remove if NR is managed by ShortFuse — SF has its own renodx-dlss.addon64
+                // and renodx-dlss5.addon64 is genuinely redundant there.
+                // For Feeder, renodx-dlss5.addon64 IS the neural consumer — do NOT remove it.
+                var manifest = Models.RhiInstallManifest.Read(path);
+                var nrMethod = manifest?.NrMethod;
+                bool nrSectionOwnsGame = string.Equals(nrMethod, "ShortFuse", StringComparison.OrdinalIgnoreCase);
+                if (!nrSectionOwnsGame) continue;
+                var gameFile = Path.Combine(path, dlss5Addon);
+                try { if (File.Exists(gameFile)) { File.Delete(gameFile); CrashReporter.Log($"[AddonPackService] Removed spurious '{dlss5Addon}' (NR={nrMethod}) from '{path}'"); } } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.EnsureLatestAsync] Failed to remove spurious '{dlss5Addon}' from '{path}' — {ex.Message}"); }
+                files.Remove(dlss5Addon);
+                deploymentsChanged = true;
+            }
+            if (deploymentsChanged) SaveDeployments(deployments);
+        }
+        catch (Exception ex) { CrashReporter.Log($"[AddonPackService] DLSS5 spurious addon cleanup failed — {ex.Message}"); }
+
+        try { Directory.CreateDirectory(StagingDir); File.WriteAllText(migrationMarker, "1"); }
+        catch (Exception ex) { CrashReporter.Log($"[AddonPackService] Failed to write migration marker — {ex.Message}"); }
+        }
+
+        await _downloadLock.WaitAsync();
         try
         {
         List<AddonEntry>? parsed = null;
@@ -370,6 +416,7 @@ public class AddonPackService : IAddonPackService
                     RepositoryUrl = entry.RepositoryUrl ?? existing.RepositoryUrl,
                     EffectInstallPath = entry.EffectInstallPath ?? existing.EffectInstallPath,
                     DeployFileName = entry.DeployFileName ?? existing.DeployFileName,
+                    ReleaseApiUrl = entry.ReleaseApiUrl ?? existing.ReleaseApiUrl,
                 };
             }
             else
@@ -377,7 +424,7 @@ public class AddonPackService : IAddonPackService
                 // New addon from manifest — requires at minimum a PackageName and at least one URL
                 if (string.IsNullOrEmpty(entry.PackageName))
                     continue;
-                if (string.IsNullOrEmpty(entry.DownloadUrl) && string.IsNullOrEmpty(entry.DownloadUrl32) && string.IsNullOrEmpty(entry.DownloadUrl64))
+                if (string.IsNullOrEmpty(entry.DownloadUrl) && string.IsNullOrEmpty(entry.DownloadUrl32) && string.IsNullOrEmpty(entry.DownloadUrl64) && string.IsNullOrEmpty(entry.ReleaseApiUrl))
                     continue;
 
                 merged.Insert(0, new AddonEntry(
@@ -389,12 +436,26 @@ public class AddonPackService : IAddonPackService
                     DownloadUrl64: entry.DownloadUrl64,
                     RepositoryUrl: entry.RepositoryUrl,
                     EffectInstallPath: entry.EffectInstallPath,
-                    DeployFileName: entry.DeployFileName
+                    DeployFileName: entry.DeployFileName,
+                    ReleaseApiUrl: entry.ReleaseApiUrl
                 ));
             }
         }
 
         _packs = merged;
+
+        // Mark NR-specific addons as hidden from the picker — they are installed via
+        // the Neural Rendering section and Extras section, not the addon picker.
+        var pickerHiddenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "renodx-dlss5", "renodx-dlss-sf", "mfgunlock", "dlss5-feed", "dlss5-dx11-bridge",
+            "bfi-presenter", // installed per game from Extras (BfiPresenterService), never as an add-on for every game
+        };
+        for (int i = 0; i < _packs.Count; i++)
+        {
+            if (pickerHiddenIds.Contains(_packs[i].SectionId) && !_packs[i].HideFromPicker)
+                _packs[i] = _packs[i] with { HideFromPicker = true };
+        }
 
         // Always keep renodx-dlss5 at the top of the list regardless of manifest insertion order
         var rdx5Idx = _packs.FindIndex(p => p.SectionId.Equals("renodx-dlss5", StringComparison.OrdinalIgnoreCase));
@@ -418,7 +479,7 @@ public class AddonPackService : IAddonPackService
         CrashReporter.Log($"[AddonPackService.ApplyManifestOverrides] Applied {manifest.AddonPacks.Count} override(s), {_packs.Count} addons active.");
     }
 
-    // ── Stub methods (implemented in subsequent tasks) ────────────────────────────
+    // ── Download, deploy and update ───────────────────────────────────────────────
 
     /// <inheritdoc />
     public async Task DownloadAddonAsync(AddonEntry entry, IProgress<(string msg, double pct)>? progress = null, string? versionOverride = null)
@@ -432,13 +493,13 @@ public class AddonPackService : IAddonPackService
             if (entry.SectionId.Equals("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
                 || entry.PackageName.Equals("DLSS5 Tool", StringComparison.OrdinalIgnoreCase))
             {
-                progress?.Report(("Downloading RenoDX DLSS5 addon...", 10));
+                progress?.Report((L("Downloading RenoDX DLSS5 addon..."), 10));
                 var rdx5Service = App.Services.GetRequiredService<Renodx5AddonService>();
                 await rdx5Service.EnsureStagingAsync(progress).ConfigureAwait(false);
                 if (!rdx5Service.IsStagingReady)
                 {
                     CrashReporter.Log("[AddonPackService.DownloadAddonAsync] RenoDX DLSS5 staging not ready after EnsureStaging");
-                    progress?.Report(("RenoDX DLSS5 download failed", 0));
+                    progress?.Report((L("RenoDX DLSS5 download failed"), 0));
                 }
                 return;
             }
@@ -446,13 +507,13 @@ public class AddonPackService : IAddonPackService
             // SF variant — route to Renodx5AddonService.EnsureSfStagingAsync
             if (entry.SectionId.Equals("renodx-dlss-sf", StringComparison.OrdinalIgnoreCase))
             {
-                progress?.Report(("Downloading DLSS Tool (ShortFuse)...", 10));
+                progress?.Report((L("Downloading DLSS Tool (ShortFuse)..."), 10));
                 var rdx5Service = App.Services.GetRequiredService<Renodx5AddonService>();
                 await rdx5Service.EnsureSfStagingAsync(progress).ConfigureAwait(false);
                 if (!rdx5Service.IsSfStagingReady)
                 {
                     CrashReporter.Log("[AddonPackService.DownloadAddonAsync] SF staging not ready after EnsureStaging");
-                    progress?.Report(("DLSS Tool (ShortFuse) download failed", 0));
+                    progress?.Report((L("DLSS Tool (ShortFuse) download failed"), 0));
                 }
                 return;
             }
@@ -460,7 +521,21 @@ public class AddonPackService : IAddonPackService
             // Collect URLs to download
             var downloads = new List<(string url, string extension)>();
 
-            if (!string.IsNullOrEmpty(entry.DownloadUrl32) && !string.IsNullOrEmpty(entry.DownloadUrl64))
+            // If releaseApiUrl is set, resolve the actual asset URL + version tag dynamically
+            if (!string.IsNullOrEmpty(entry.ReleaseApiUrl))
+            {
+                var (resolvedUrl64, resolvedUrl32, resolvedTag) = await ResolveDownloadUrlFromApiAsync(entry.ReleaseApiUrl).ConfigureAwait(false);
+                if (resolvedUrl64 == null && resolvedUrl32 == null)
+                {
+                    CrashReporter.Log($"[AddonPackService.DownloadAddonAsync] Could not resolve asset URL from API for '{entry.PackageName}'");
+                    progress?.Report((L("❌ Failed to resolve download URL for {0}", entry.PackageName), 0));
+                    return;
+                }
+                versionOverride ??= resolvedTag;
+                if (resolvedUrl64 != null) downloads.Add((resolvedUrl64, ClassifyUrlExtension(resolvedUrl64)));
+                if (resolvedUrl32 != null) downloads.Add((resolvedUrl32, ".addon32"));
+            }
+            else if (!string.IsNullOrEmpty(entry.DownloadUrl32) && !string.IsNullOrEmpty(entry.DownloadUrl64))
             {
                 // Both 32/64 variants provided
                 downloads.Add((entry.DownloadUrl32, ".addon32"));
@@ -497,7 +572,7 @@ public class AddonPackService : IAddonPackService
                 var pctBase = (double)i / downloads.Count * 100;
                 var pctRange = 100.0 / downloads.Count;
 
-                progress?.Report(($"Downloading {entry.PackageName}...", pctBase));
+                progress?.Report((L("Downloading {0}...", entry.PackageName), pctBase));
                 CrashReporter.Log($"[AddonPackService.DownloadAddonAsync] Downloading '{entry.PackageName}' from {url}");
 
                 try
@@ -514,6 +589,22 @@ public class AddonPackService : IAddonPackService
                         versionToken ??= await ResolveVersionToken(url);
                         var destPath = Path.Combine(StagingDir, safeName + ext);
                         await DownloadFileAsync(url, destPath, entry.PackageName, progress, pctBase, pctRange);
+
+                        // Persist OriginalName so the backfill check doesn't re-download every session
+                        var originalName = Path.GetFileNameWithoutExtension(
+                            Uri.UnescapeDataString(url.Split('/').Last().Split('?').First()));
+                        if (!string.IsNullOrEmpty(originalName))
+                        {
+                            var vData = LoadVersions();
+                            if (!vData.TryGetValue(entry.PackageName, out var vInfo))
+                                vInfo = new AddonVersionInfo();
+                            if (ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase))
+                                vInfo.OriginalName32 = originalName;
+                            else
+                                vInfo.OriginalName64 = originalName;
+                            vData[entry.PackageName] = vInfo;
+                            SaveVersions(vData);
+                        }
                     }
                     anySucceeded = true;
                 }
@@ -525,7 +616,7 @@ public class AddonPackService : IAddonPackService
 
             if (!anySucceeded)
             {
-                progress?.Report(($"❌ Download failed for {entry.PackageName}", 0));
+                progress?.Report((L("❌ Download failed for {0}", entry.PackageName), 0));
                 return;
             }
 
@@ -533,13 +624,13 @@ public class AddonPackService : IAddonPackService
             versionToken ??= "unknown";
             SaveAddonVersion(entry.PackageName, versionToken, safeName);
 
-            progress?.Report(($"{entry.PackageName} downloaded.", 100));
+            progress?.Report((L("{0} downloaded.", entry.PackageName), 100));
             CrashReporter.Log($"[AddonPackService.DownloadAddonAsync] '{entry.PackageName}' download complete. Version = {versionToken}");
         }
         catch (Exception ex)
         {
             CrashReporter.Log($"[AddonPackService.DownloadAddonAsync] Failed for '{entry.PackageName}' — {ex.Message}");
-            progress?.Report(($"❌ Download failed: {ex.Message}", 0));
+            progress?.Report((L("❌ Download failed: {0}", ex.Message), 0));
         }
     }
 
@@ -547,7 +638,30 @@ public class AddonPackService : IAddonPackService
     public async Task CheckAndUpdateAllAsync()
     {
         var versions = LoadVersions();
-        var downloadedNames = DownloadedAddonNames;
+        var downloadedNames = DownloadedAddonNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Also include addons that are deployed to game folders but whose staging file was
+        // deleted or never persisted (e.g. MFG Ada Unlock installed on a previous session).
+        // Match deployed filenames against OriginalName64/32 in versions.json.
+        var deployedOriginalNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var deploymentSnapshot = LoadDeployments();
+        foreach (var (_, trackedFiles) in deploymentSnapshot)
+        {
+            foreach (var trackedFile in trackedFiles)
+            {
+                var nameNoExt = Path.GetFileNameWithoutExtension(trackedFile);
+                deployedOriginalNames.Add(nameNoExt);
+            }
+        }
+        foreach (var (pkgName, info) in versions)
+        {
+            if (deployedOriginalNames.Contains(info.OriginalName64 ?? "")
+                || deployedOriginalNames.Contains(info.OriginalName32 ?? "")
+                || deployedOriginalNames.Contains(SanitizeFileName(pkgName)))
+            {
+                downloadedNames.Add(SanitizeFileName(pkgName));
+            }
+        }
 
         if (downloadedNames.Count == 0)
         {
@@ -556,6 +670,22 @@ public class AddonPackService : IAddonPackService
         }
 
         CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] Checking {downloadedNames.Count} addon(s) for updates...");
+
+        // Start every version lookup now so they run together; the loop below uses the results in order.
+        var apiTasks  = new Dictionary<string, Task<(string? downloadUrl64, string? downloadUrl32, string? versionTag)>>(StringComparer.OrdinalIgnoreCase);
+        var headTasks = new Dictionary<string, Task<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in downloadedNames)
+        {
+            var e = _packs.FirstOrDefault(p => SanitizeFileName(p.PackageName).Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (e == null) continue;
+            if (!string.IsNullOrEmpty(e.ReleaseApiUrl))
+                apiTasks[name] = ResolveDownloadUrlFromApiAsync(e.ReleaseApiUrl);
+            else
+            {
+                var url = e.DownloadUrl64 ?? e.DownloadUrl32 ?? e.DownloadUrl;
+                if (!string.IsNullOrEmpty(url)) headTasks[name] = ResolveVersionToken(url);
+            }
+        }
 
         foreach (var name in downloadedNames)
         {
@@ -572,17 +702,32 @@ public class AddonPackService : IAddonPackService
             try
             {
                 // Pick a representative URL for version resolution
-                var versionUrl = entry.DownloadUrl64
-                    ?? entry.DownloadUrl32
-                    ?? entry.DownloadUrl;
-
-                if (string.IsNullOrEmpty(versionUrl))
+                // For API-based addons, resolve the version tag from the GitHub API
+                string remoteVersion;
+                if (!string.IsNullOrEmpty(entry.ReleaseApiUrl))
                 {
-                    CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] No download URL for '{entry.PackageName}', skipping.");
-                    continue;
+                    var (_, _, tag) = await apiTasks[name].ConfigureAwait(false);
+                    if (tag == null)
+                    {
+                        CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] Could not resolve version from API for '{entry.PackageName}', skipping.");
+                        continue;
+                    }
+                    remoteVersion = tag;
                 }
+                else
+                {
+                    var versionUrl = entry.DownloadUrl64
+                        ?? entry.DownloadUrl32
+                        ?? entry.DownloadUrl;
 
-                var remoteVersion = await ResolveVersionToken(versionUrl);
+                    if (string.IsNullOrEmpty(versionUrl))
+                    {
+                        CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] No download URL for '{entry.PackageName}', skipping.");
+                        continue;
+                    }
+
+                    remoteVersion = await headTasks[name];
+                }
                 var storedVersion = versions.TryGetValue(entry.PackageName, out var info)
                     ? info.Version
                     : null;
@@ -590,11 +735,13 @@ public class AddonPackService : IAddonPackService
                 if (string.Equals(remoteVersion, storedVersion, StringComparison.Ordinal))
                 {
                     // Check if OriginalName is missing — if so, re-download to capture it
+                    // API-based addons always download a zip, so check them unconditionally
+                    bool isZipBased = !string.IsNullOrEmpty(entry.ReleaseApiUrl)
+                        || (entry.DownloadUrl64 ?? entry.DownloadUrl32 ?? entry.DownloadUrl ?? "").Contains(".zip", StringComparison.OrdinalIgnoreCase);
                     var needsNameBackfill = info != null
                         && string.IsNullOrEmpty(info.OriginalName64)
                         && string.IsNullOrEmpty(info.OriginalName32)
-                        && (versionUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
-                            || versionUrl.Contains(".zip", StringComparison.OrdinalIgnoreCase));
+                        && isZipBased;
 
                     if (needsNameBackfill)
                     {
@@ -610,11 +757,32 @@ public class AddonPackService : IAddonPackService
                     continue;
                 }
 
+                // If remote version resolved to "unknown" (HEAD failed), skip — don't overwrite a valid stored version with unknown
+                if (remoteVersion == "unknown")
+                {
+                    CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] '{entry.PackageName}' remote version resolved to 'unknown' — skipping update to avoid false update.");
+                    continue;
+                }
+                // If stored version is "unknown" and remote is now valid, allow re-download to establish a baseline
                 CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] Update available for '{entry.PackageName}': {storedVersion} → {remoteVersion}. Downloading...");
+
                 await _downloadLock.WaitAsync();
                 try { await DownloadAddonAsync(entry, versionOverride: remoteVersion); }
                 finally { _downloadLock.Release(); }
                 CrashReporter.Log($"[AddonPackService.CheckAndUpdateAllAsync] '{entry.PackageName}' updated to {remoteVersion}.");
+                App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+                {
+                    Timestamp     = DateTime.UtcNow,
+                    Category      = "Addon",
+                    ComponentName = entry.PackageName,
+                    OldVersion    = storedVersion,
+                    NewVersion    = remoteVersion,
+                });
+
+                // Auto-redeploy the updated file to all game folders that have it installed.
+                // Without this, the staged file is updated but game folders keep the old version
+                // until the user manually reinstalls (reported as "update shows as latest but wasn't").
+                RedeployToTrackedGames(entry, onlyIfStale: false);
             }
             catch (Exception ex)
             {
@@ -623,14 +791,116 @@ public class AddonPackService : IAddonPackService
             }
         }
 
+        // Catch-up pass: the redeploy above only runs in the session that downloads an update.
+        // If a copy failed then (game running, file locked), the game kept the old addon forever
+        // while RHI showed the new version. Refresh any tracked copy that differs from staging.
+        foreach (var name in downloadedNames)
+        {
+            var entry = _packs.FirstOrDefault(e =>
+                SanitizeFileName(e.PackageName).Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (entry != null) RedeployToTrackedGames(entry, onlyIfStale: true);
+        }
+
         CrashReporter.Log("[AddonPackService.CheckAndUpdateAllAsync] Update check complete.");
     }
 
+    /// <summary>
+    /// Copies the staged addon over every tracked copy of it in game folders.
+    /// Copies that no longer exist are skipped (the user removed them; never reinstall).
+    /// With <paramref name="onlyIfStale"/>, copies already matching staging are left alone.
+    /// A file RHI copied keeps the staged file's size and modified time, so comparing
+    /// those two is enough to spot an outdated copy without reading either file.
+    /// </summary>
+    private int RedeployToTrackedGames(AddonEntry entry, bool onlyIfStale)
+    {
+        int redeployed = 0;
+        try
+        {
+            var safeName = SanitizeFileName(entry.PackageName);
+            var staged64 = Path.Combine(StagingDir, safeName + ".addon64");
+            var staged32 = Path.Combine(StagingDir, safeName + ".addon32");
+
+            // Deployed filenames that belong to this addon
+            LoadVersions().TryGetValue(entry.PackageName, out var vInfo);
+            var knownNames = new[] { safeName, vInfo?.OriginalName64, vInfo?.OriginalName32 }
+                .Where(n => !string.IsNullOrEmpty(n))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var (gamePath, trackedFiles) in LoadDeployments())
+            {
+                foreach (var trackedFile in trackedFiles)
+                {
+                    if (!knownNames.Contains(Path.GetFileNameWithoutExtension(trackedFile))) continue;
+
+                    var ext = Path.GetExtension(trackedFile);
+                    string? staged = ext.Equals(".addon64", StringComparison.OrdinalIgnoreCase) ? staged64
+                                   : ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase) ? staged32
+                                   : null;
+                    if (staged == null || !File.Exists(staged)) continue;
+
+                    var dest = Path.Combine(gamePath, trackedFile);
+                    if (!File.Exists(dest)) continue;
+
+                    try
+                    {
+                        if (onlyIfStale)
+                        {
+                            var s = new FileInfo(staged);
+                            var d = new FileInfo(dest);
+                            if (s.Length == d.Length && s.LastWriteTimeUtc == d.LastWriteTimeUtc) continue;
+                        }
+                        File.Copy(staged, dest, overwrite: true);
+                        redeployed++;
+                        if (onlyIfStale)
+                            CrashReporter.Log($"[AddonPackService.RedeployToTrackedGames] Refreshed outdated '{trackedFile}' at '{gamePath}'");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        CrashReporter.Log($"[AddonPackService.RedeployToTrackedGames] Could not update '{trackedFile}' at '{gamePath}' (will retry next launch) — {ex.Message}");
+                    }
+                }
+            }
+            if (redeployed > 0)
+                CrashReporter.Log($"[AddonPackService.RedeployToTrackedGames] {(onlyIfStale ? "Caught up" : "Auto-redeployed")} '{entry.PackageName}' in {redeployed} game folder(s).");
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[AddonPackService.RedeployToTrackedGames] Pass failed for '{entry.PackageName}' — {ex.Message}");
+        }
+        return redeployed;
+    }
+
     /// <inheritdoc />
-    public void DeployAddonsForGame(string gameName, string installPath, bool is32Bit,
+    private bool IsPickerHiddenAddon(string packageName)
+    {
+        if (packageName.Equals("RenoDX DLSS5", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("DLSS5 Tool", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("DLSS Tool (ShortFuse)", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("renodx-dlss-sf", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("MFG Ada Unlock", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("mfgunlock", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("DLSS5 Feeder", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("dlss5-feed", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("DLSS5 DX11 Bridge", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("dlss5-dx11-bridge", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("BFI Presenter", StringComparison.OrdinalIgnoreCase)
+            || packageName.Equals("bfi-presenter", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var entry = _packs.FirstOrDefault(p =>
+            p.PackageName.Equals(packageName, StringComparison.OrdinalIgnoreCase)
+            || p.SectionId.Equals(packageName, StringComparison.OrdinalIgnoreCase));
+        return entry?.HideFromPicker == true;
+    }
+
+    public int DeployAddonsForGame(string gameName, string installPath, bool is32Bit,
         bool useGlobalSet, List<string>? perGameSelection)
     {
-        CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] gameName={gameName}, installPath={installPath}, is32Bit={is32Bit}, useGlobalSet={useGlobalSet}");
+        if (CrashReporter.VerboseLogging)
+            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] gameName={gameName}, installPath={installPath}, is32Bit={is32Bit}, useGlobalSet={useGlobalSet}");
+        if (SafeModeService.ShouldSkip(installPath, "Add-on deployment")) return 0;
+        int copied = 0;
 
         // 1. Determine active addon selection
         var activeSelection = useGlobalSet
@@ -640,31 +910,58 @@ public class AddonPackService : IAddonPackService
         // 2. Determine correct bitness extension
         var bitnessExt = is32Bit ? ".addon32" : ".addon64";
 
-        // 3. Create deploy directory if missing
+        // 3. Resolve where ReShade loads addons from (reshade.ini AddonPath, else the game folder)
+        //    and create it if missing. Game-root files (e.g. nvngx_dlssnr.dll) are still checked in installPath.
+        //    Never create the game folder itself: a game the user deleted (often a manually added one, whose
+        //    card and install record stay) had its folder re-made with add-ons in it on every sync.
+        if (!Directory.Exists(installPath))
+        {
+            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping '{gameName}' — game folder no longer exists: {installPath}");
+            return 0;
+        }
+        string deployDir;
         try
         {
-            Directory.CreateDirectory(installPath);
+            deployDir = ModInstallService.GetAddonDeployPath(installPath);
+            Directory.CreateDirectory(deployDir);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Failed to create deploy directory '{installPath}' — {ex.Message}");
-            return;
+            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Failed to create deploy directory for '{installPath}' — {ex.Message}");
+            return 0;
         }
+        bool usesAddonPath = !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(deployDir)),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(installPath)), StringComparison.OrdinalIgnoreCase);
+        if (usesAddonPath)
+            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] reshade.ini AddonPath in use — deploying to '{deployDir}'");
 
         // 4. Deploy each addon in the active selection
         var deployedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var packageName in activeSelection)
         {
+            // Never deploy addons that moved out of the addon picker into Neural Rendering / Extras
+            // (stale per-game selections from older versions would otherwise keep re-deploying an
+            // invisible addon the user can't turn off in the picker).
+            if (IsPickerHiddenAddon(packageName))
+            {
+                CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping '{packageName}' — managed outside the addon picker (Neural Rendering / Extras).");
+                continue;
+            }
+
             var safeName = SanitizeFileName(packageName);
-            var stagingFile = Path.Combine(StagingDir, safeName + bitnessExt);
+            // Per addon: the DLSS5 / ShortFuse tools switch to .addon64 for themselves only
+            // (changing the shared value made later addons in a 32-bit game deploy as .addon64)
+            var ext = bitnessExt;
+            var stagingFile = Path.Combine(StagingDir, safeName + ext);
             var isCustom = false;
 
             if (!File.Exists(stagingFile))
             {
                 // RenoDX DLSS5 is staged by Renodx5AddonService in its own directory
                 if (packageName.Equals("RenoDX DLSS5", StringComparison.OrdinalIgnoreCase)
-                    || packageName.Equals("DLSS5 Tool", StringComparison.OrdinalIgnoreCase))
+                    || packageName.Equals("DLSS5 Tool", StringComparison.OrdinalIgnoreCase)
+                    || packageName.Equals("renodx-dlss5", StringComparison.OrdinalIgnoreCase))
                 {
                     var rdx5Service = App.Services.GetRequiredService<Renodx5AddonService>();
                     stagingFile = rdx5Service.StagedFilePath;
@@ -673,9 +970,10 @@ public class AddonPackService : IAddonPackService
                         CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping '{packageName}' — rdx5 staging not ready.");
                         continue;
                     }
-                    bitnessExt = ".addon64"; // always deploy as .addon64 regardless of game bitness
+                    ext = ".addon64"; // always deploy as .addon64 regardless of game bitness
                 }
-                else if (packageName.Equals("DLSS Tool (ShortFuse)", StringComparison.OrdinalIgnoreCase))
+                else if (packageName.Equals("DLSS Tool (ShortFuse)", StringComparison.OrdinalIgnoreCase)
+                    || packageName.Equals("renodx-dlss-sf", StringComparison.OrdinalIgnoreCase))
                 {
                     var rdx5Service = App.Services.GetRequiredService<Renodx5AddonService>();
                     stagingFile = rdx5Service.SfStagedFilePath;
@@ -684,12 +982,12 @@ public class AddonPackService : IAddonPackService
                         CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping 'DLSS Tool (ShortFuse)' — SF staging not ready.");
                         continue;
                     }
-                    bitnessExt = ".addon64"; // always deploy as .addon64 regardless of game bitness
+                    ext = ".addon64"; // always deploy as .addon64 regardless of game bitness
                 }
                 else
                 {
                 // Check if this is a custom addon (deployed directly from Custom\Addons folder)
-                var customPath = Path.Combine(CustomAddonsDir, packageName + bitnessExt);
+                var customPath = Path.Combine(CustomAddonsDir, packageName + ext);
                 if (File.Exists(customPath))
                 {
                     stagingFile = customPath;
@@ -697,7 +995,7 @@ public class AddonPackService : IAddonPackService
                 }
                 else
                 {
-                    CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping '{packageName}' — no {bitnessExt} variant in staging or custom folder.");
+                    CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Skipping '{packageName}' — no {ext} variant in staging or custom folder.");
                     continue;
                 }
                 } // end else (non-rdx5 path)
@@ -753,34 +1051,53 @@ public class AddonPackService : IAddonPackService
                 deployName = packageName;
             }
 
-            var destFile = Path.Combine(installPath, deployName + bitnessExt);
+            var destFile = Path.Combine(deployDir, deployName + ext);
             try
             {
-                File.Copy(stagingFile, destFile, overwrite: true);
-                deployedFileNames.Add(deployName + bitnessExt);
-                CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Deployed '{deployName}{bitnessExt}' to '{installPath}'.");
+                // File.Copy keeps the source's modified time, so same size + time means this copy is already current.
+                var src = new FileInfo(stagingFile);
+                var dst = new FileInfo(destFile);
+                if (dst.Exists && dst.Length == src.Length && dst.LastWriteTimeUtc == src.LastWriteTimeUtc)
+                {
+                    deployedFileNames.Add(deployName + ext);
+                }
+                else
+                {
+                    File.Copy(stagingFile, destFile, overwrite: true);
+                    deployedFileNames.Add(deployName + ext);
+                    copied++;
+                    CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Deployed '{deployName}{ext}' to '{deployDir}'.");
+                }
             }
             catch (Exception ex)
             {
-                CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Failed to copy '{deployName}{bitnessExt}' — {ex.Message}");
+                CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Failed to copy '{deployName}{ext}' — {ex.Message}");
             }
         }
 
-        // Record deployed files in the tracker
+        // Record deployed files in the tracker (keyed by the folder the files are actually in)
         var deployments = LoadDeployments();
-        if (!deployments.TryGetValue(installPath, out var trackedFiles))
+        // Every entry as text, to tell at the end which ones this call changed
+        static string Sig(HashSet<string> files) => string.Join(",", files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
+        var before = deployments.ToDictionary(kv => kv.Key, kv => Sig(kv.Value), StringComparer.OrdinalIgnoreCase);
+        if (!deployments.TryGetValue(deployDir, out var trackedFiles))
         {
             trackedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            deployments[installPath] = trackedFiles;
+            deployments[deployDir] = trackedFiles;
         }
         foreach (var f in deployedFileNames)
             trackedFiles.Add(f);
+
+        // With AddonPath set, ReShade ignores addons in the game folder. Remove copies RHI
+        // put there earlier for addons that now live in the AddonPath folder.
+        if (usesAddonPath)
+            MoveOutOfGameRoot(deployments, installPath, deployDir, deployedFileNames);
 
         // 5. Remove stale addon files — only remove files that RHI previously deployed to this path
         //    and that are no longer in the active selection. User-placed files are never touched.
         try
         {
-            foreach (var file in Directory.EnumerateFiles(installPath))
+            foreach (var file in Directory.EnumerateFiles(deployDir))
             {
                 var ext = Path.GetExtension(file);
                 if (!ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase) &&
@@ -797,18 +1114,62 @@ public class AddonPackService : IAddonPackService
                 if (deployedFileNames.Contains(fileName))
                     continue;
 
+                // Don't remove the opposite-bitness twin of an addon we just deployed.
+                // Example: we deployed renodx-unityengine.addon32 (because Is32Bit is currently true),
+                // but renodx-unityengine.addon64 is still tracked from a previous 64-bit install.
+                // If Is32Bit was mis-detected this session, removing the .addon64 would permanently
+                // destroy the user's correct 64-bit installation. Keep both and let the user sort it out.
+                var fileBase = Path.GetFileNameWithoutExtension(fileName);
+                var fileExt  = Path.GetExtension(fileName);
+                var twinExt  = fileExt.Equals(".addon64", StringComparison.OrdinalIgnoreCase) ? ".addon32" : ".addon64";
+                if (deployedFileNames.Contains(fileBase + twinExt, StringComparer.OrdinalIgnoreCase))
+                    continue;
+
+                // Don't remove renodx-dlss5 addon if the Neural Rendering section owns it
+                // (detected by presence of nvngx_dlssnr.dll or its sentinel in the same folder)
+                if (fileName.Equals("renodx-dlss5.addon64", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals("renodx-dlss5.addon32", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (File.Exists(Path.Combine(installPath, "nvngx_dlssnr.dll"))
+                        || File.Exists(Path.Combine(installPath, "nvngx_dlssnr.dll.original")))
+                        continue; // NR section manages this — leave it alone
+                }
+
+                // Don't remove renodx-dlss (ShortFuse) addon if the NR section owns it
+                // Only guard when RHI placed nvngx_dlssnr.dll (sentinel present) — not when the game ships with it natively
+                if (fileName.Equals("renodx-dlss.addon64", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals("renodx-dlss.addon32", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals(Renodx5AddonService.SfZzzDeployFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (File.Exists(Path.Combine(installPath, "nvngx_dlssnr.dll.original")))
+                        continue; // ShortFuse NR section placed the NR DLL — leave addon alone
+                }
+
+                // Don't remove dlssnr-companion addon — managed by Cost Scaler, not tracked here
+                if (fileName.Equals(DlssNrCostScalerService.CompanionAddonName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Don't remove renodx-dlss5sliders — managed by the Neural Rendering section
+                if (fileName.Equals(NeuralSlidersService.AddonFileName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Don't remove MFG Ada Unlock — managed by the Extras row, not the addon pack selection
+                if (fileName.Equals("renodx-mfgunlock.addon64", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals("renodx-mfgunlock.addon32", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 try
                 {
                     File.Delete(file);
                     trackedFiles.Remove(fileName);
-                    CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Removed stale addon '{fileName}' from '{installPath}'.");
+                    CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Removed stale addon '{fileName}' from '{deployDir}'.");
 
-                    // If DLSS5 Tool addon was removed, also clean up the NR dll via sentinel pattern
+                // If DLSS5 Tool addon was removed, also clean up the NR dll via sentinel pattern.
                     if (fileName.Equals("renodx-dlss5.addon64", StringComparison.OrdinalIgnoreCase)
                         || fileName.Equals("renodx-dlss5.addon32", StringComparison.OrdinalIgnoreCase))
                     {
                         var rdx5Svc = App.Services.GetRequiredService<Renodx5AddonService>();
-                        rdx5Svc.RemoveNrDll(installPath);
+                        rdx5Svc.RemoveNrDll(installPath, "Dlss5Tool");
                     }
                 }
                 catch (Exception ex)
@@ -822,10 +1183,30 @@ public class AddonPackService : IAddonPackService
             CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Failed to enumerate deploy directory for stale removal — {ex.Message}");
         }
 
-        // Save updated tracker
-        SaveDeployments(deployments);
+        // Save updated tracker.
+        // Write only this call's own changes onto the newest file, so parallel games can't overwrite each other
+        // (and nothing is written when nothing changed). An empty set is the same as a missing key.
+        var changedKeys = deployments.Keys.Union(before.Keys, StringComparer.OrdinalIgnoreCase)
+            .Where(k => (deployments.TryGetValue(k, out var now) && now.Count > 0 ? Sig(now) : "")
+                     != (before.TryGetValue(k, out var was) ? was : ""))
+            .ToList();
+        if (changedKeys.Count > 0)
+        {
+            lock (_deploymentsLock)
+            {
+                var fresh = LoadDeployments();
+                foreach (var k in changedKeys)
+                {
+                    if (deployments.TryGetValue(k, out var set) && set.Count > 0) fresh[k] = set;
+                    else fresh.Remove(k);
+                }
+                SaveDeployments(fresh);
+            }
+        }
 
-        CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Deployment complete for '{gameName}'. Deployed {deployedFileNames.Count} addon(s).");
+        if (CrashReporter.VerboseLogging)
+            CrashReporter.Log($"[AddonPackService.DeployAddonsForGame] Deployment complete for '{gameName}'. Deployed {deployedFileNames.Count} addon(s).");
+        return copied;
     }
 
     // ── Custom Addons ───────────────────────────────────────────────────────────
@@ -864,22 +1245,6 @@ public class AddonPackService : IAddonPackService
         return results.AsReadOnly();
     }
 
-    /// <inheritdoc />
-    public bool IsCustomAddon(string packageName)
-    {
-        if (!Directory.Exists(CustomAddonsDir)) return false;
-        return File.Exists(Path.Combine(CustomAddonsDir, packageName + ".addon64"))
-            || File.Exists(Path.Combine(CustomAddonsDir, packageName + ".addon32"));
-    }
-
-    /// <inheritdoc />
-    public string? GetCustomAddonPath(string packageName, bool is32Bit)
-    {
-        var ext = is32Bit ? ".addon32" : ".addon64";
-        var path = Path.Combine(CustomAddonsDir, packageName + ext);
-        return File.Exists(path) ? path : null;
-    }
-
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     // ── Download helpers ──────────────────────────────────────────────────────────
@@ -894,7 +1259,7 @@ public class AddonPackService : IAddonPackService
         var tempPath = destPath + ".tmp";
         try
         {
-            var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
             if (!resp.IsSuccessStatusCode)
             {
                 CrashReporter.Log($"[AddonPackService.DownloadFileAsync] HTTP {resp.StatusCode} for {url}");
@@ -916,20 +1281,32 @@ public class AddonPackService : IAddonPackService
                     if (total > 0)
                     {
                         var filePct = pctBase + (double)received / total * pctRange;
-                        progress?.Report(($"Downloading {displayName}... {received / 1024} KB / {total / 1024} KB", filePct));
+                        progress?.Report((L("Downloading {0}... {1} KB / {2} KB", displayName, received / 1024, total / 1024), filePct));
                     }
                 }
             }
 
-            if (File.Exists(destPath)) File.Delete(destPath);
-            File.Move(tempPath, destPath);
+            // A connection that closes early ends the stream without an error: never stage a cut-off file
+            if (total > 0 && received != total)
+                throw new IOException($"Download of {displayName} was cut off ({received} of {total} bytes)");
+            if (received == 0)
+                throw new IOException($"Download of {displayName} was empty");
+
+            File.Move(tempPath, destPath, overwrite: true);
         }
         catch
         {
-            if (File.Exists(tempPath)) try { File.Delete(tempPath); } catch { }
+            if (File.Exists(tempPath)) try { File.Delete(tempPath); } catch (Exception) { /* best-effort temp cleanup; the original exception is rethrown below */ }
             throw;
         }
     }
+
+    /// <summary>
+    /// Extracts one archive entry to <paramref name="destPath"/> through a temp file, so a failed or cut-off
+    /// extraction never leaves a partial file that later checks (<c>File.Exists</c>) would accept.
+    /// </summary>
+    private static Task ExtractEntryAtomicAsync(SharpCompress.Archives.IArchiveEntry entry, string destPath)
+        => FileHelper.WriteStreamAtomicAsync(entry.OpenEntryStream, destPath, entry.Size);
 
     /// <summary>
     /// Downloads a zip from <paramref name="url"/>, extracts .addon32/.addon64 files
@@ -943,7 +1320,7 @@ public class AddonPackService : IAddonPackService
         {
             await DownloadFileAsync(url, tempZip, safeName, progress, pctBase, pctRange * 0.8);
 
-            progress?.Report(($"Extracting {safeName}...", pctBase + pctRange * 0.8));
+            progress?.Report((L("Extracting {0}...", safeName), pctBase + pctRange * 0.8));
 
             using var archive = ArchiveFactory.Open(tempZip);
             foreach (var archiveEntry in archive.Entries)
@@ -955,12 +1332,33 @@ public class AddonPackService : IAddonPackService
 
                 if (!ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase) &&
                     !ext.Equals(".addon64", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Also extract the Feeder host64 exe (needed for 32-bit game support)
+                    if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+                        && key.Contains("host64", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var exeDestPath = Path.Combine(StagingDir, safeName + "_host64.exe");
+                        await ExtractEntryAtomicAsync(archiveEntry, exeDestPath);
+                        CrashReporter.Log($"[AddonPackService.DownloadAndExtractZipAsync] Extracted host64 exe '{fileName}' → '{exeDestPath}'");
+                    }
+                    // Also extract DLSS5_Feed.fx from Feeder zips into the DLSS5Feeder shader pack staging folder
+                    else if (fileName.Equals("DLSS5_Feed.fx", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var feederShadersDir = Path.Combine(ShaderPackService.ShadersDir, "DLSS5Feeder");
+                        Directory.CreateDirectory(feederShadersDir);
+                        var fxDestPath = Path.Combine(feederShadersDir, "DLSS5_Feed.fx");
+                        await ExtractEntryAtomicAsync(archiveEntry, fxDestPath);
+                        CrashReporter.Log($"[AddonPackService.DownloadAndExtractZipAsync] Extracted DLSS5_Feed.fx → '{fxDestPath}'");
+                        // Register the file in the DLSS5Feeder pack so GetPackShaderFiles returns it
+                        // and EnsurePackAsync stops trying to re-download the pack.
+                        // Must await — install continues immediately and calls GetPackShaderFiles.
+                        await Task.Run(() => App.Services.GetRequiredService<IShaderPackService>().RecordExtractedFilesFromDir("DLSS5Feeder")).ConfigureAwait(false);
+                    }
                     continue;
+                }
 
                 var destPath = Path.Combine(StagingDir, safeName + ext);
-                using var entryStream = archiveEntry.OpenEntryStream();
-                using var fileStream = File.Create(destPath);
-                await entryStream.CopyToAsync(fileStream);
+                await ExtractEntryAtomicAsync(archiveEntry, destPath);
 
                 // Store the original filename from inside the zip for deploy naming
                 var originalName = Path.GetFileNameWithoutExtension(fileName);
@@ -978,11 +1376,11 @@ public class AddonPackService : IAddonPackService
                 CrashReporter.Log($"[AddonPackService.DownloadAndExtractZipAsync] Extracted '{fileName}' → '{destPath}' (originalName={originalName})");
             }
 
-            progress?.Report(($"Extracted {safeName}.", pctBase + pctRange));
+            progress?.Report((L("Extracted {0}.", safeName), pctBase + pctRange));
         }
         finally
         {
-            if (File.Exists(tempZip)) try { File.Delete(tempZip); } catch { }
+            if (File.Exists(tempZip)) try { File.Delete(tempZip); } catch (Exception ex) { CrashReporter.Log($"[AddonPackService.DownloadAndExtractZipAsync] Failed to delete temp zip '{tempZip}' — {ex.Message}"); }
         }
     }
 
@@ -995,6 +1393,100 @@ public class AddonPackService : IAddonPackService
     {
         var path = GetUrlPath(url);
         return path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Resolves the latest release asset download URL and version tag from a GitHub releases API URL.
+    /// Prefers .addon64 > .addon32 > .zip assets. Returns both addon64 and addon32 URLs when both exist.
+    /// Returns (downloadUrl64, downloadUrl32, versionTag) or (null, null, null) on failure.
+    /// </summary>
+    internal async Task<(string? downloadUrl64, string? downloadUrl32, string? versionTag)> ResolveDownloadUrlFromApiAsync(string releaseApiUrl)
+    {
+        try
+        {
+            var effectiveUrl = releaseApiUrl;
+
+            string json;
+            if (_releases != null)
+            {
+                // Through the shared ETag cache: an unchanged release answers 304, which doesn't count
+                // against GitHub's 60-an-hour limit, and while rate-limited the last answer is still used.
+                var cachedOrFresh = await _releases.GetJsonAsync(effectiveUrl).ConfigureAwait(false);
+                if (cachedOrFresh == null)
+                {
+                    CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] No answer for {effectiveUrl}");
+                    return (null, null, null);
+                }
+                json = cachedOrFresh;
+            }
+            else
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, effectiveUrl);
+                req.Headers.Add("User-Agent", "RHI");
+                req.Headers.Add("Accept", "application/vnd.github+json");
+                // GitHub token is attached by GitHubTokenHandler for GitHub hosts only
+                // (releaseApiUrl comes from the manifest and could point anywhere).
+                using var resp = await _http.SendAsync(req).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] HTTP {(int)resp.StatusCode} for {effectiveUrl}");
+                    return (null, null, null);
+                }
+                json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            }
+
+            // Handle both /releases/latest (object) and /releases list (array)
+            var release = json.TrimStart().StartsWith('[')
+                ? GitHubReleaseClient.ParseReleases(json)?.FirstOrDefault()
+                : GitHubReleaseClient.ParseRelease(json);
+            if (release == null)
+            {
+                CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] Failed — not a release at {releaseApiUrl}");
+                return (null, null, null);
+            }
+
+            // Extract version tag
+            string? tag = release.Tag.Length == 0 ? null : release.Tag;
+
+            // Find assets: collect both .addon64 and .addon32 when available, with .zip as fallback
+            string? addon64 = null, addon32 = null, zip = null;
+            long bestZipSize = -1;
+            bool bestZipIsConfig = true;
+            foreach (var asset in release.Assets)
+            {
+                var name = asset.Name;
+                var url  = asset.Url;
+
+                if (name.EndsWith(".addon64", StringComparison.OrdinalIgnoreCase)) addon64 ??= url;
+                else if (name.EndsWith(".addon32", StringComparison.OrdinalIgnoreCase)) addon32 ??= url;
+                else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    long size = asset.Size < 0 ? 0 : asset.Size;
+                    bool isConfig = name.Contains("config", StringComparison.OrdinalIgnoreCase);
+                    // Prefer non-config zips over config-only zips, and larger zips (the actual addon archive) over tiny ones
+                    if (zip == null || (bestZipIsConfig && !isConfig) || (bestZipIsConfig == isConfig && size > bestZipSize))
+                    {
+                        zip = url;
+                        bestZipSize = size;
+                        bestZipIsConfig = isConfig;
+                    }
+                }
+            }
+
+            // Primary URL: addon64 (or zip fallback when no explicit addon64)
+            var primary = addon64 ?? zip;
+            if (primary != null || addon32 != null)
+                CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] Resolved 64='{primary}' 32='{addon32}' (tag={tag}) from {releaseApiUrl}");
+            else
+                CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] No suitable asset found at {releaseApiUrl}");
+
+            return (primary, addon32, tag);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[AddonPackService.ResolveDownloadUrlFromApiAsync] Failed — {ex.Message}");
+            return (null, null, null);
+        }
     }
 
     /// <summary>
@@ -1047,9 +1539,9 @@ public class AddonPackService : IAddonPackService
             }
 
             // Fall back to HEAD request for ETag/Last-Modified/Content-Length
-            var req = new HttpRequestMessage(HttpMethod.Head, url);
+            using var req = new HttpRequestMessage(HttpMethod.Head, url);
             req.Headers.Add("User-Agent", "RHI");
-            var resp = await _http.SendAsync(req);
+            using var resp = await _http.SendAsync(req);
             if (!resp.IsSuccessStatusCode) return "unknown";
             // Prefer Content-Length (most reliable for binary files)
             var contentLength = resp.Content.Headers.ContentLength;
@@ -1066,16 +1558,39 @@ public class AddonPackService : IAddonPackService
     }
 
     /// <summary>
-    /// Reads the versions.json file from the staging directory.
+    private static readonly JsonSerializerOptions s_indentedJson = new() { WriteIndented = true };
+    private static readonly object s_versionsCacheLock = new();
+    private static Dictionary<string, AddonVersionInfo>? s_versionsCache;
+    private static DateTime s_versionsWriteUtc;
+    private static long s_versionsLength;
+
+    /// <summary>
+    /// Reads the versions.json file from the staging directory (cached by mtime+length; returns a fresh copy).
     /// Returns an empty dictionary if the file doesn't exist or is corrupted.
     /// </summary>
     internal static Dictionary<string, AddonVersionInfo> LoadVersions()
     {
         try
         {
-            if (!File.Exists(VersionsJsonPath)) return new();
-            var json = File.ReadAllText(VersionsJsonPath);
-            return JsonSerializer.Deserialize<Dictionary<string, AddonVersionInfo>>(json) ?? new();
+            lock (s_versionsCacheLock)
+            {
+                var fi = new FileInfo(VersionsJsonPath);
+                if (!fi.Exists)
+                {
+                    s_versionsCache = null;
+                    return new();
+                }
+                if (s_versionsCache != null && fi.LastWriteTimeUtc == s_versionsWriteUtc && fi.Length == s_versionsLength)
+                    return new Dictionary<string, AddonVersionInfo>(s_versionsCache);
+
+                var json = File.ReadAllText(VersionsJsonPath);
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, AddonVersionInfo>>(json) ?? new();
+                fi.Refresh();
+                s_versionsCache = parsed;
+                s_versionsWriteUtc = fi.LastWriteTimeUtc;
+                s_versionsLength = fi.Length;
+                return new Dictionary<string, AddonVersionInfo>(parsed);
+            }
         }
         catch (Exception ex)
         {
@@ -1091,9 +1606,13 @@ public class AddonPackService : IAddonPackService
     {
         try
         {
-            Directory.CreateDirectory(StagingDir);
-            var json = JsonSerializer.Serialize(versions, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(VersionsJsonPath, json);
+            lock (s_versionsCacheLock)
+            {
+                Directory.CreateDirectory(StagingDir);
+                var json = JsonSerializer.Serialize(versions, s_indentedJson);
+                FileHelper.WriteAllTextAtomic(VersionsJsonPath, json, "AddonPackService.SaveVersions");
+                s_versionsCache = null;
+            }
         }
         catch (Exception ex)
         {
@@ -1149,14 +1668,89 @@ public class AddonPackService : IAddonPackService
 
     // Expose paths for testing and other services
     internal static string GetStagingDir() => StagingDir;
-    internal static string GetCachePath() => CachePath;
-    internal static string GetVersionsJsonPath() => VersionsJsonPath;
 
     /// <summary>
     /// Adds a deployed addon filename to the tracker for the given install path.
     /// Called by components (e.g. Neural Rendering section) that deploy addons directly
     /// without going through DeployAddonsForGame.
     /// </summary>
+    /// <summary>
+    /// Deletes RHI-tracked copies of <paramref name="fileNames"/> from the game folder once they
+    /// have been deployed to the reshade.ini AddonPath folder instead, and untracks them there.
+    /// Only files RHI tracked in the game folder are touched; user-placed files are left alone.
+    /// </summary>
+    internal static void MoveOutOfGameRoot(Dictionary<string, HashSet<string>> deployments,
+        string installPath, string deployDir, IEnumerable<string> fileNames)
+    {
+        if (!deployments.TryGetValue(installPath, out var rootTracked)) return;
+        foreach (var fileName in fileNames)
+        {
+            if (!rootTracked.Contains(fileName)) continue;
+            var oldCopy = Path.Combine(installPath, fileName);
+            try
+            {
+                if (File.Exists(oldCopy) && File.Exists(Path.Combine(deployDir, fileName)))
+                    File.Delete(oldCopy);
+                if (!File.Exists(oldCopy))
+                {
+                    rootTracked.Remove(fileName);
+                    CrashReporter.Log($"[AddonPackService.MoveOutOfGameRoot] Moved '{fileName}' from '{installPath}' to AddonPath '{deployDir}'");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                CrashReporter.Log($"[AddonPackService.MoveOutOfGameRoot] Could not remove old '{fileName}' from '{installPath}' — {ex.Message}");
+            }
+        }
+        if (rootTracked.Count == 0) deployments.Remove(installPath);
+    }
+
+    /// <summary>Addon file names the tracker lists for a folder (trailing-slash differences ignored).</summary>
+    public static List<string> GetTrackedAddons(string folder)
+    {
+        var key = folder.Replace('/', '\\').TrimEnd('\\');
+        return LoadDeployments()
+            .Where(kv => kv.Key.Replace('/', '\\').TrimEnd('\\').Equals(key, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(kv => kv.Value)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Install folder migration: moves the tracked addon names for <paramref name="oldFolder"/> to
+    /// <paramref name="newFolder"/> (merged with any already tracked there). Only call once the files moved.
+    /// </summary>
+    public static void RepointDeployments(string oldFolder, string newFolder)
+    {
+        try
+        {
+            lock (_deploymentsLock)
+            {
+                var deployments = LoadDeployments();
+                var oldKey = oldFolder.Replace('/', '\\').TrimEnd('\\');
+                var keys = deployments.Keys
+                    .Where(k => k.Replace('/', '\\').TrimEnd('\\').Equals(oldKey, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (keys.Count == 0) return;
+                var newKey = newFolder.Replace('/', '\\').TrimEnd('\\');
+                if (!deployments.TryGetValue(newKey, out var target))
+                    deployments[newKey] = target = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var k in keys)
+                {
+                    if (k.Equals(newKey, StringComparison.OrdinalIgnoreCase)) continue;
+                    target.UnionWith(deployments[k]);
+                    deployments.Remove(k);
+                }
+                SaveDeployments(deployments);
+                CrashReporter.Log($"[AddonPackService.RepointDeployments] '{oldFolder}' → '{newFolder}' ({target.Count} addons tracked)");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            CrashReporter.Log($"[AddonPackService.RepointDeployments] Failed — {ex.Message}");
+        }
+    }
+
     public static void TrackAddonDeployment(string installPath, string addonFileName)
     {
         try
@@ -1177,6 +1771,27 @@ public class AddonPackService : IAddonPackService
         }
     }
 
+    /// <summary>
+    /// Removes a deployed addon filename from the tracker, so updates stop redeploying it there.
+    /// Counterpart to <see cref="TrackAddonDeployment"/> for components that remove addons directly.
+    /// </summary>
+    public static void UntrackAddonDeployment(string installPath, string addonFileName)
+    {
+        try
+        {
+            var deployments = LoadDeployments();
+            if (deployments.TryGetValue(installPath, out var tracked) && tracked.Remove(addonFileName))
+            {
+                SaveDeployments(deployments);
+                CrashReporter.Log($"[AddonPackService.UntrackAddonDeployment] Untracked '{addonFileName}' at '{installPath}'");
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[AddonPackService.UntrackAddonDeployment] Failed — {ex.Message}");
+        }
+    }
+
     // ── Deployment tracker ────────────────────────────────────────────────────────
 
     private static readonly object _deploymentsLock = new();
@@ -1193,11 +1808,13 @@ public class AddonPackService : IAddonPackService
             if (deployments.TryGetValue(installPath, out var files))
                 return files.Contains(addonFileName);
         }
-        catch { }
+        catch (Exception) { /* unreadable deployments data: treat as not tracked (called per game) */ }
         return false;
     }
 
     private static Dictionary<string, HashSet<string>>? _staticDeploymentCache;
+    private static DateTime _deploymentsWriteUtc;
+    private static long _deploymentsLength;
 
     private static Dictionary<string, HashSet<string>> LoadDeploymentsStatic()
     {
@@ -1207,7 +1824,7 @@ public class AddonPackService : IAddonPackService
             var json = File.ReadAllText(DeploymentsJsonPath);
             var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json);
             if (raw == null) return new(StringComparer.OrdinalIgnoreCase);
-            var result = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var result = new Dictionary<string, HashSet<string>>(raw.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var (path, files) in raw)
                 result[path] = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
             return result;
@@ -1217,27 +1834,43 @@ public class AddonPackService : IAddonPackService
 
     /// <summary>
     /// Loads the deployment tracker: maps install path → set of addon filenames RHI deployed there.
+    /// Reuses an mtime-validated in-memory snapshot and returns a mutable deep copy so loops avoid repeated JSON parses.
     /// </summary>
     private static Dictionary<string, HashSet<string>> LoadDeployments()
     {
         lock (_deploymentsLock)
         {
-        try
-        {
-            if (!File.Exists(DeploymentsJsonPath)) return new(StringComparer.OrdinalIgnoreCase);
-            var json = File.ReadAllText(DeploymentsJsonPath);
-            var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json);
-            if (raw == null) return new(StringComparer.OrdinalIgnoreCase);
-            var result = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (path, files) in raw)
-                result[path] = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
-            return result;
-        }
-        catch (Exception ex)
-        {
-            CrashReporter.Log($"[AddonPackService.LoadDeployments] Failed — {ex.Message}");
-            return new(StringComparer.OrdinalIgnoreCase);
-        }
+            try
+            {
+                var fi = new FileInfo(DeploymentsJsonPath);
+                if (!fi.Exists)
+                {
+                    _staticDeploymentCache = null;
+                    return new(StringComparer.OrdinalIgnoreCase);
+                }
+                if (_staticDeploymentCache == null || fi.LastWriteTimeUtc != _deploymentsWriteUtc || fi.Length != _deploymentsLength)
+                {
+                    var json = File.ReadAllText(DeploymentsJsonPath);
+                    var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json);
+                    var parsed = new Dictionary<string, HashSet<string>>(raw?.Count ?? 0, StringComparer.OrdinalIgnoreCase);
+                    if (raw != null)
+                        foreach (var (path, files) in raw)
+                            parsed[path] = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+                    fi.Refresh();
+                    _staticDeploymentCache = parsed;
+                    _deploymentsWriteUtc = fi.LastWriteTimeUtc;
+                    _deploymentsLength = fi.Length;
+                }
+                var copy = new Dictionary<string, HashSet<string>>(_staticDeploymentCache.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (path, files) in _staticDeploymentCache)
+                    copy[path] = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+                return copy;
+            }
+            catch (Exception ex)
+            {
+                CrashReporter.Log($"[AddonPackService.LoadDeployments] Failed — {ex.Message}");
+                return new(StringComparer.OrdinalIgnoreCase);
+            }
         }
     }
 
@@ -1249,24 +1882,25 @@ public class AddonPackService : IAddonPackService
         lock (_deploymentsLock)
         {
             _staticDeploymentCache = null; // invalidate read cache
-        try
-        {
-            var dir = Path.GetDirectoryName(DeploymentsJsonPath);
-            if (dir != null) Directory.CreateDirectory(dir);
-            // Convert HashSet to List for JSON serialization
-            var raw = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (path, files) in deployments)
+            try
             {
-                if (files.Count > 0)
-                    raw[path] = files.ToList();
+                var dir = Path.GetDirectoryName(DeploymentsJsonPath);
+                if (dir != null) Directory.CreateDirectory(dir);
+                // Convert HashSet to List for JSON serialization
+                var raw = new Dictionary<string, List<string>>(deployments.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (path, files) in deployments)
+                {
+                    if (files.Count > 0)
+                        raw[path] = files.ToList();
+                }
+                var json = JsonSerializer.Serialize(raw, s_indentedJson);
+                FileHelper.WriteAllTextAtomic(DeploymentsJsonPath, json, "AddonPackService.SaveDeployments");
+                _staticDeploymentCache = null; // invalidate cache so AutoRedeployAsync reads fresh data
             }
-            var json = JsonSerializer.Serialize(raw, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(DeploymentsJsonPath, json);
-        }
-        catch (Exception ex)
-        {
-            CrashReporter.Log($"[AddonPackService.SaveDeployments] Failed — {ex.Message}");
-        }
+            catch (Exception ex)
+            {
+                CrashReporter.Log($"[AddonPackService.SaveDeployments] Failed — {ex.Message}");
+            }
         }
     }
 }

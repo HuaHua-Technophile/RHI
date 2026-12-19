@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander.ViewModels;
@@ -30,7 +31,7 @@ public partial class MainViewModel
         {
             var dontShowAgain = new CheckBox
             {
-                Content = "Don't show this warning again",
+                Content = L("Don't show this warning again"),
                 Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
                 Margin = new Microsoft.UI.Xaml.Thickness(0, 8, 0, 0),
             };
@@ -38,7 +39,7 @@ public partial class MainViewModel
             var contentPanel = new StackPanel();
             contentPanel.Children.Add(new TextBlock
             {
-                Text = "⚠ ADVANCED FEATURE — USE AT YOUR OWN RISK\n\n"
+                Text = L("⚠ ADVANCED FEATURE — USE AT YOUR OWN RISK\n\n"
                     + "DXVK is an unofficial DirectX-to-Vulkan translation layer.\n"
                     + "No support will be provided if a game is not compatible.\n\n"
                     + "WHO SHOULD USE THIS:\n"
@@ -51,7 +52,7 @@ public partial class MainViewModel
                     + "• Exclusive fullscreen is blocked — use borderless windowed\n"
                     + "• First launch will be slow due to shader compilation (improves on subsequent runs)\n"
                     + "• Some games may crash or have graphical glitches with DXVK\n\n"
-                    + "Do you want to continue?",
+                    + "Do you want to continue?"),
                 TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
                 Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
                 FontSize = 13,
@@ -60,10 +61,10 @@ public partial class MainViewModel
 
             var warningDialog = new ContentDialog
             {
-                Title = "⚠ DXVK Warning",
+                Title = L("⚠ DXVK Warning"),
                 Content = contentPanel,
-                PrimaryButtonText = "Continue",
-                CloseButtonText = "Cancel",
+                PrimaryButtonText = L("Continue"),
+                CloseButtonText = L("Cancel"),
                 XamlRoot = xamlRoot,
                 RequestedTheme = Microsoft.UI.Xaml.ElementTheme.Dark,
             };
@@ -79,46 +80,70 @@ public partial class MainViewModel
         }
 
         // ── Install ──────────────────────────────────────────────────────
-        // Resolve the per-game DXVK variant and set it on the service before install
         var resolvedVariant = ResolveDxvkVariant(card.GameName, card.Source ?? "");
-        var savedVariant = _dxvkService.SelectedVariant;
-        _dxvkService.SelectedVariant = resolvedVariant;
-        _dxvkService.LiliumPresetIndex = GetLiliumPreset(card.GameName, card.Source ?? "");
 
         card.DxvkIsInstalling = true;
-        card.DxvkActionMessage = "Installing DXVK...";
+        card.DxvkActionMessage = L("Installing DXVK...");
         card.DxvkProgress = 0;
         try
         {
-            // Ensure the resolved variant's staging is ready
-            if (!_dxvkService.IsStagingReady)
-                await _dxvkService.EnsureStagingAsync();
-
-            await _dxvkService.InstallAsync(card,
+            bool installed = await _dxvkService.InstallAsync(card, resolvedVariant,
+                GetLiliumPreset(card.GameName, card.Source ?? ""),
                 new Progress<(string message, double percent)>(p =>
                 {
                     card.DxvkActionMessage = p.message;
                     card.DxvkProgress = p.percent;
-                }));
+                }),
+                screenshotSavePath: BuildScreenshotSavePath(card.GameName),
+                overlayHotkey: _settingsViewModel.OverlayHotkey,
+                screenshotHotkey: _settingsViewModel.ScreenshotHotkey);
+            if (!installed)
+            {
+                // The service reported why through progress. Don't mark the card as DXVK / Vulkan
+                // or save the variant: nothing new was installed.
+                _crashReporter.Log($"[MainViewModel.InstallDxvkAsync] DXVK install failed for '{card.GameName}' — card left as it was");
+                card.NotifyAll();
+                // A standard-mode install may have switched ReShade before it failed; the panel is imperative
+                RequestDetailPanelRebuild?.Invoke(card);
+                return;
+            }
 
-            card.DxvkActionMessage = "✅ DXVK installed!";
+            card.DxvkActionMessage = L("✅ DXVK installed!");
+            card.DxvkEnabled = true; // must be set so RequiresVulkanInstall returns true for DX11
             card.NotifyAll();
             card.FadeMessage(m => card.DxvkActionMessage = m, card.DxvkActionMessage);
+
+            // Persist the installed variant as a per-game override so future update checks
+            // and Update All always use the correct variant regardless of the global setting.
+            // Same pattern as OptiScaler's variantHint persistence.
+            SetDxvkVariantOverride(card.GameName, resolvedVariant.ToString(), card.Source ?? "");
+
             SaveLibrary();
 
             // Persist Vulkan rendering path if direct DX9 mode switched the game to Vulkan
-            if (card.DxvkRecord?.InstalledDlls.Contains("d3d9.dll") == true && card.VulkanRenderingPath == "Vulkan")
+            // Persist Vulkan rendering path for any DXVK install that switched to Vulkan —
+            // not just DX9 (d3d9.dll) but also DX10/DX11 (dxgi.dll / d3d11.dll).
+            if (card.DxvkStatus == GameStatus.Installed && card.VulkanRenderingPath == "Vulkan")
                 SetVulkanRenderingPath(card.GameName, "Vulkan", card.Source ?? "");
+
+            // Deploy shaders — DXVK sets up a Vulkan ReShade environment so the
+            // reshade-shaders folder is needed even when ReShade wasn't installed before.
+            if (!string.IsNullOrEmpty(card.InstallPath))
+                DeployShadersForCard(card.GameName);
+
+            // Rebuild the detail panel — DXVK install changes GraphicsApi, RsStatus, and badge.
+            // DetailPanelBuilder is imperative so NotifyAll alone won't update it.
+            RequestDetailPanelRebuild?.Invoke(card);
         }
         catch (Exception ex)
         {
-            card.DxvkActionMessage = $"❌ Install failed: {ex.Message}";
+            card.DxvkActionMessage = L("❌ Install failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallDxvk", ex, note: $"Game: {card.GameName}");
+            RequestDetailPanelRebuild?.Invoke(card);
         }
         finally
         {
             card.DxvkIsInstalling = false;
-            _dxvkService.SelectedVariant = savedVariant;
         }
     }
 
@@ -127,35 +152,72 @@ public partial class MainViewModel
     /// <summary>
     /// Uninstalls DXVK from the given game card.
     /// Removes deployed DLLs, restores backups, and cleans up the tracking record.
+    /// Returns false when nothing was removed (game running, or the uninstall failed); true when it was
+    /// removed or there was nothing to remove.
     /// </summary>
-    public void UninstallDxvk(GameCardViewModel card)
+    public async Task<bool> UninstallDxvkAsync(GameCardViewModel card)
     {
-        if (string.IsNullOrEmpty(card.InstallPath)) return;
+        if (string.IsNullOrEmpty(card.InstallPath)) return true; // no folder = nothing of DXVK's to remove
 
         card.DxvkIsInstalling = true;
-        card.DxvkActionMessage = "Removing DXVK...";
+        card.DxvkActionMessage = L("Removing DXVK...");
         try
         {
-            _dxvkService.Uninstall(card);
-            
-            // Clear persisted Vulkan rendering path — Lilium HDR uninstall resets to DirectX
+            var failed = await _dxvkService.UninstallAsync(card);
+            if (failed != null)
+            {
+                // Record and files kept: the card stays as installed
+                card.DxvkActionMessage = failed;
+                card.NotifyAll();
+                return false;
+            }
+            card.DxvkEnabled = false; // must be cleared so RequiresVulkanInstall returns false after uninstall
+
+            // Clear persisted Vulkan rendering path
             SetVulkanRenderingPath(card.GameName, "DirectX", card.Source ?? "");
+
+            // Re-resolve the API now that DXVK DLLs are gone — skip the Vulkan override
+            // so we get the original native API (DX9, DX11, etc.) back.
+            if (!string.IsNullOrEmpty(card.InstallPath))
+            {
+                card.DetectedApis = _DetectAllApisForCard(card.InstallPath, card.GameName, card.Source);
+                card.IsDualApiGame = GraphicsApiDetector.IsDualApi(card.DetectedApis);
+                var nativeApi = DetectGraphicsApi(card.InstallPath, EngineType.Unknown, card.GameName, card.Source);
+                card.GraphicsApi = nativeApi;
+                var nativeSet = new System.Collections.Generic.HashSet<GraphicsApiType>(card.DetectedApis);
+                nativeSet.Remove(GraphicsApiType.Vulkan);
+                if (nativeSet.Count == 0) nativeSet.Add(nativeApi);
+                CacheGameApi(card.InstallPath, nativeApi, nativeSet);
+                SaveGameApiCache();
+            }
             
-            card.DxvkActionMessage = "✖ DXVK removed.";
+            card.DxvkActionMessage = L("✖ DXVK removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.DxvkActionMessage = m, card.DxvkActionMessage);
             SaveLibrary();
+
+            // Deploy shaders now that ReShade is back as DX proxy
+            if (card.RsStatus == GameStatus.Installed && !string.IsNullOrEmpty(card.InstallPath))
+                DeployShadersForCard(card.GameName);
+
+            // Rebuild the detail panel — uninstall reverts GraphicsApi and RS state.
+            RequestDetailPanelRebuild?.Invoke(card);
+            return true;
         }
         catch (Exception ex)
         {
-            card.DxvkActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.DxvkActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallDxvk", ex, note: $"Game: {card.GameName}");
+            return false;
         }
         finally
         {
             card.DxvkIsInstalling = false;
         }
     }
+
+    // Keep sync wrapper for callers that pass it as a delegate (bitness change handler etc.)
+    public void UninstallDxvk(GameCardViewModel card) => _ = UninstallDxvkAsync(card);
 
     // ── DXVK Update ───────────────────────────────────────────────────────────────
 
@@ -168,39 +230,40 @@ public partial class MainViewModel
         if (string.IsNullOrEmpty(card.InstallPath)) return;
 
         card.DxvkIsInstalling = true;
-        card.DxvkActionMessage = "Updating DXVK...";
+        card.DxvkActionMessage = L("Updating DXVK...");
         card.DxvkProgress = 0;
         try
         {
-            // Resolve per-game variant and switch before update
             var resolvedVariant = ResolveDxvkVariant(card.GameName, card.Source ?? "");
-            var savedVariant = _dxvkService.SelectedVariant;
-            _dxvkService.SelectedVariant = resolvedVariant;
-
-            await _dxvkService.EnsureStagingAsync(new Progress<(string message, double percent)>(p =>
-            {
-                card.DxvkActionMessage = p.message;
-                card.DxvkProgress = p.percent;
-            }));
-
-            await _dxvkService.UpdateAsync(card,
+            bool updated = await _dxvkService.UpdateAsync(card, resolvedVariant,
+                GetLiliumPreset(card.GameName, card.Source ?? ""),
                 new Progress<(string message, double percent)>(p =>
                 {
                     card.DxvkActionMessage = p.message;
                     card.DxvkProgress = p.percent;
                 }));
 
-            _dxvkService.SelectedVariant = savedVariant;
+            if (!updated)
+            {
+                // The service reported why through progress; the update stays on offer
+                _crashReporter.Log($"[MainViewModel.UpdateDxvkAsync] DXVK update failed for '{card.GameName}'");
+                return;
+            }
 
-            card.DxvkActionMessage = "✅ DXVK updated!";
+            card.DxvkActionMessage = L("✅ DXVK updated!");
             card.DxvkStatus = GameStatus.Installed;
             card.NotifyAll();
             card.FadeMessage(m => card.DxvkActionMessage = m, card.DxvkActionMessage);
+
+            // Re-persist the variant — ensures per-game override is locked in even when
+            // it previously fell through to the global default.
+            SetDxvkVariantOverride(card.GameName, resolvedVariant.ToString(), card.Source ?? "");
+
             SaveLibrary();
         }
         catch (Exception ex)
         {
-            card.DxvkActionMessage = $"❌ Update failed: {ex.Message}";
+            card.DxvkActionMessage = L("❌ Update failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UpdateDxvk", ex, note: $"Game: {card.GameName}");
         }
         finally
@@ -213,20 +276,13 @@ public partial class MainViewModel
 
     /// <summary>
     /// Copies the dxvk.conf template to the game directory.
+    /// Returns null on success, otherwise a short reason it failed.
     /// </summary>
-    public void CopyDxvkConf(GameCardViewModel card)
+    public string? CopyDxvkConf(GameCardViewModel card)
     {
-        if (string.IsNullOrEmpty(card.InstallPath)) return;
-        try
-        {
-            _dxvkService.CopyConfToGame(card);
-            card.DxvkActionMessage = "✅ dxvk.conf copied to game folder.";
-            card.FadeMessage(m => card.DxvkActionMessage = m, card.DxvkActionMessage);
-        }
-        catch (Exception ex)
-        {
-            card.DxvkActionMessage = $"❌ {ex.Message}";
-        }
+        if (string.IsNullOrEmpty(card.InstallPath)) return L("The game folder wasn't found.");
+        var store = card.Source ?? "";
+        return _dxvkService.CopyConfToGame(card, ResolveDxvkVariant(card.GameName, store), GetLiliumPreset(card.GameName, store));
     }
 
     // ── DXVK Toggle Handler ───────────────────────────────────────────────────────
@@ -238,6 +294,15 @@ public partial class MainViewModel
     /// </summary>
     public async Task HandleDxvkToggleAsync(GameCardViewModel card, bool enabled, Microsoft.UI.Xaml.XamlRoot? xamlRoot = null)
     {
+        // RenoDX's Source engine mod runs DXVK through ReShade's proxy; RHI's DXVK install would remove that
+        if (enabled && card.Mod?.IsGenericSource == true && card.InstalledRecord != null && card.DxvkRecord == null)
+        {
+            card.DxvkEnabled = false;
+            card.DxvkActionMessage = L("The RenoDX Source mod already sets up DXVK for this game.");
+            _crashReporter.Log($"[MainViewModel.HandleDxvkToggleAsync] '{card.GameName}': skipped, Source mod's DXVK proxy is installed");
+            return;
+        }
+
         card.DxvkEnabled = enabled;
 
         if (enabled)
@@ -252,7 +317,13 @@ public partial class MainViewModel
         }
         else
         {
-            UninstallDxvk(card);
+            if (!await UninstallDxvkAsync(card))
+            {
+                // Nothing removed (game running): DXVK is still installed, keep the toggle and API as they are
+                card.DxvkEnabled = true;
+                card.NotifyAll();
+                return;
+            }
 
             // Re-resolve Graphics API from manifest/user overrides after uninstall.
             // The DxvkService sets a hardcoded DX9 default for Lilium HDR uninstall,

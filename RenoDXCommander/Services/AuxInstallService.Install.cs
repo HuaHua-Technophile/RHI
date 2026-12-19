@@ -1,6 +1,7 @@
 // AuxInstallService.Install.cs — ReShade install/uninstall, update detection, and DB persistence
 using System.Text.Json;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -26,50 +27,30 @@ public partial class AuxInstallService
     {
         Directory.CreateDirectory(DownloadPaths.Misc);
 
-        var destName = !string.IsNullOrWhiteSpace(filenameOverride)
-            ? filenameOverride
-            : RsNormalName;
-
-        // ── OptiScaler coexistence: deploy as ReShade64.dll only when filenames actually conflict ──
-        // Only rename when RS and OS would use the same DLL name (e.g. both want dxgi.dll).
-        // If they use different names (e.g. OS=d3d12.dll, RS=dxgi.dll), no rename is needed.
-        var osRecord = FindRecord(gameName, installPath, OptiScalerService.AddonType);
-        if (osRecord != null && string.Equals(osRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
-        {
-            CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] OptiScaler occupies '{destName}' — deploying ReShade as '{OptiScalerService.ReShadeCoexistName}'");
-            destName = OptiScalerService.ReShadeCoexistName;
-        }
-
-        // ── DC occupancy check: avoid overwriting a DC file at the target name ──
-        var dcRecord = FindRecord(gameName, installPath, "DisplayCommander");
-        if (dcRecord != null &&
-            string.Equals(dcRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
-        {
-            destName = use32Bit ? RsStaged32 : RsStaged64;
-            CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] Target '{dcRecord.InstalledAs}' occupied by DC — falling back to '{destName}'");
-        }
-
+        var destName = ResolveReShadeDestName(gameName, installPath, filenameOverride, use32Bit, store, log: true);
         var destPath = Path.Combine(installPath, destName);
 
-        // ── Record-aware cleanup: remove old non-standard DLL if InstalledAs differs ─
         var addonType = useNormalReShade ? TypeReShadeNormal : TypeReShade;
-        var existingRecord = FindRecord(gameName, installPath, TypeReShade)
-                          ?? FindRecord(gameName, installPath, TypeReShadeNormal);
-        if (existingRecord != null &&
-            !string.Equals(existingRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
+
+        // Refuse before anything changes: a name another RHI component holds, or a foreign file
+        // whose .original already holds a backup. (The old ReShade is only removed further down,
+        // once the new name is known to be usable, so a refusal never leaves the game without it.)
+        var refusal = ReShadeTargetBlockedReason(gameName, installPath, destName);
+        if (refusal != null)
         {
-            var oldPath = Path.Combine(installPath, existingRecord.InstalledAs);
-            if (File.Exists(oldPath))
-                try { File.Delete(oldPath); } catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] Failed to delete old RS file '{oldPath}' — {ex.Message}"); }
-            RestoreForeignDll(oldPath);
+            CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] '{gameName}': not installing as '{destName}' — {refusal}");
+            throw new ReShadeInstallRefusedException(refusal);
         }
 
         // ── Ensure staged DLLs exist (downloaded from reshade.me) ────────────────
-        progress?.Report(("Preparing ReShade files...", 10));
+        progress?.Report((L("Preparing ReShade files..."), 10));
         EnsureReShadeStaging();
 
         var effectiveChannel = channel ?? ChannelStable;
-        var rsStagedPath = useNormalReShade
+        // No Addons = the latest build without add-on support, unless the channel is a legacy version
+        // without add-on support ("6.3.3 (No Addons)"), which has its own staged files.
+        bool legacyNoAddon = useNormalReShade && IsLegacyNoAddonChannel(effectiveChannel);
+        var rsStagedPath = useNormalReShade && !legacyNoAddon
             ? (use32Bit ? RsNormalStagedPath32 : RsNormalStagedPath64)
             : GetStagedPathForChannel(effectiveChannel, use32Bit);
 
@@ -87,9 +68,9 @@ public partial class AuxInstallService
         }
 
         // If this is a legacy version and not cached, download it on-demand
-        if (!File.Exists(rsStagedPath) && !useNormalReShade && IsLegacyVersion(effectiveChannel))
+        if (!File.Exists(rsStagedPath) && (!useNormalReShade || legacyNoAddon) && IsLegacyVersion(effectiveChannel))
         {
-            progress?.Report(($"Downloading ReShade {effectiveChannel}...", 15));
+            progress?.Report((L("Downloading ReShade {0}...", effectiveChannel), 15));
             var downloaded = await DownloadLegacyReShadeAsync(effectiveChannel, _http, progress);
             if (downloaded)
                 rsStagedPath = GetStagedPathForChannel(effectiveChannel, use32Bit);
@@ -111,25 +92,54 @@ public partial class AuxInstallService
         }
 
         // ── Back up foreign DLL at destination ──────────────────────────────────
-        BackupForeignDll(destPath);
+        // Never overwrite a file that isn't ReShade unless it's safely kept as .original.
+        switch (BackupForeignDllChecked(destPath))
+        {
+            case ForeignBackupResult.Blocked:
+                throw new ReShadeInstallRefusedException(
+                    L("{0} in the game folder isn't ReShade, and {0}.original already holds a backup of an earlier file. " +
+                    "RHI won't overwrite either. Move one of them out of the game folder and try again.", destName));
+            case ForeignBackupResult.Failed:
+                throw new ReShadeInstallRefusedException(
+                    L("Couldn't back up the existing {0} in the game folder (is the game running?). Nothing was changed.", destName));
+        }
+
+        // ── Record-aware cleanup: remove old non-standard DLL if InstalledAs differs ─
+        // After the backup above, so a refused or failed backup leaves the old ReShade in place.
+        var existingRecord = FindRecord(gameName, installPath, TypeReShade)
+                          ?? FindRecord(gameName, installPath, TypeReShadeNormal);
+        if (existingRecord != null &&
+            !string.Equals(existingRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
+        {
+            var oldPath = Path.Combine(installPath, existingRecord.InstalledAs);
+            // Only ReShade is deleted: another mod can hold the old name by now (standalone Luma's dxgi.dll)
+            if (File.Exists(oldPath) && !IsReShadeFileStrict(oldPath))
+                CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] Old RS name '{existingRecord.InstalledAs}' now holds another file — left alone");
+            else
+            {
+                if (File.Exists(oldPath))
+                    try { File.Delete(oldPath); } catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] Failed to delete old RS file '{oldPath}' — {ex.Message}"); }
+                RestoreForeignDll(oldPath);
+            }
+        }
 
         // ── Copy staged DLL to game folder ────────────────────────────────────────
-        progress?.Report(("Installing ReShade...", 80));
+        progress?.Report((L("Installing ReShade..."), 80));
         File.Copy(rsStagedPath, destPath, overwrite: true);
 
         // Deploy reshade.ini alongside the DLL (skip if caller has locked ini updates for this game).
         if (mergeIni && File.Exists(RsIniPath))
             MergeRsIni(installPath, screenshotSavePath, overlayHotkey, screenshotHotkey, gameName);
 
-        progress?.Report(("ReShade installed!", 100));
+        progress?.Report((L("ReShade installed!"), 100));
 
         // ── Shader deployment ─────────────────────────────────────────────────────
-        // Always deploy shaders locally to the game folder.
-        // Uses Sync (prune + deploy) so switching shader selections properly
-        // removes files from the previous selection.
-        var exclAux = selectedPackIds?
-            .ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id),
-                StringComparer.OrdinalIgnoreCase);
+        // Build exclusions off the calling thread to avoid blocking the UI thread
+        // on _settingsLock if a background shader pack check holds it concurrently.
+        var exclAux = selectedPackIds == null ? null
+            : await Task.Run(() => selectedPackIds
+                .ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id),
+                    StringComparer.OrdinalIgnoreCase)).ConfigureAwait(false);
         _shaderPackService.SyncGameFolder(installPath, selectedPackIds, exclAux);
 
         var record = new AuxInstalledRecord
@@ -142,10 +152,84 @@ public partial class AuxInstallService
             SourceUrl      = null,       // bundled — no remote URL
             RemoteFileSize = null,       // no remote size to track
             InstalledAt    = DateTime.UtcNow,
-            Channel        = useNormalReShade ? null : effectiveChannel,
+            Channel        = useNormalReShade && !legacyNoAddon ? null : effectiveChannel, // a legacy channel = pinned, never "update available"
         };
         SaveRecord(record);
         return record;
+    }
+
+    /// <summary>
+    /// Why ReShade can't be installed as <paramref name="destName"/> in <paramref name="installPath"/>,
+    /// or null when it can. Changes nothing. Refused: a name another RHI component holds
+    /// (<see cref="OtherDllOwnerResolver"/>: ASI Loader, RE Framework, 20/30 FG, Universal MFG
+    /// Unlocker, RTX Encore, ...), or a foreign file there whose <c>.original</c> already holds a backup.
+    /// </summary>
+    public static string? ReShadeTargetBlockedReason(string gameName, string installPath, string destName)
+    {
+        if (ReservedDllNames.IsReserved(gameName, destName))
+            return ReservedDllNames.Explain(gameName, destName) + " " + L("Choose another DLL name for ReShade.");
+
+        string? owner = null;
+        try { owner = OtherDllOwnerResolver?.Invoke(gameName, installPath, destName); }
+        catch (InvalidOperationException ex) // card list changed while it was read
+        { CrashReporter.Log($"[AuxInstallService.ReShadeTargetBlockedReason] Owner lookup failed for '{gameName}' — {ex.Message}"); }
+        if (owner != null)
+            return L("{0} is used by {1} in this game. RHI won't install ReShade over it. " +
+                   "Choose another DLL name for ReShade, or remove {1} first.", destName, owner);
+
+        var destPath = Path.Combine(installPath, destName);
+        if (IsForeignForReShade(destPath) && HasRealBackup(destPath))
+            return L("{0} in the game folder isn't ReShade, and {0}.original already holds a backup of an earlier file. " +
+                   "RHI won't overwrite either. Move one of them out of the game folder and try again.", destName);
+        return null;
+    }
+
+    /// <summary>
+    /// The file name ReShade will be deployed as: <paramref name="filenameOverride"/> (or dxgi.dll),
+    /// then "Load ReShade as ASI", then ReShade64.dll / ReShade32.dll when OptiScaler or Display
+    /// Commander already holds that name. Used by the install and by the foreign-DLL check before it.
+    /// </summary>
+    public string ResolveReShadeDestName(string gameName, string installPath, string? filenameOverride,
+        bool use32Bit, string? store, bool log = false)
+    {
+        var destName = !string.IsNullOrWhiteSpace(filenameOverride)
+            ? filenameOverride
+            : RsNormalName;
+
+        // Standalone Luma is dxgi.dll and loads ReShade64.dll / ReShade32.dll from beside itself: that name, always
+        if (LumaHostsReShadeResolver?.Invoke(installPath) == true)
+        {
+            destName = use32Bit ? RsStaged32 : RsStaged64;
+            if (log) CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] '{gameName}' has standalone Luma — deploying ReShade as '{destName}' (Luma loads it)");
+            return destName;
+        }
+
+        // "Load ReShade as ASI" wins over any DLL name (the DLL name dropdown is greyed out while it's on)
+        if (RsAsiModeResolver?.Invoke(gameName, store ?? "") == true)
+        {
+            destName = RsAsiName(use32Bit);
+            if (log) CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] '{gameName}' loads ReShade as ASI — deploying as '{destName}'");
+        }
+
+        // ── OptiScaler coexistence: deploy as ReShade64.dll only when filenames actually conflict ──
+        // Only rename when RS and OS would use the same DLL name (e.g. both want dxgi.dll).
+        // If they use different names (e.g. OS=d3d12.dll, RS=dxgi.dll), no rename is needed.
+        var osRecord = FindRecord(gameName, installPath, OptiScalerService.AddonType);
+        if (osRecord != null && string.Equals(osRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (log) CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] OptiScaler occupies '{destName}' — deploying ReShade as '{OptiScalerService.ReShadeCoexistName}'");
+            destName = OptiScalerService.ReShadeCoexistName;
+        }
+
+        // ── DC occupancy check: avoid overwriting a DC file at the target name ──
+        var dcRecord = FindRecord(gameName, installPath, "DisplayCommander");
+        if (dcRecord != null &&
+            string.Equals(dcRecord.InstalledAs, destName, StringComparison.OrdinalIgnoreCase))
+        {
+            destName = use32Bit ? RsStaged32 : RsStaged64;
+            if (log) CrashReporter.Log($"[AuxInstallService.InstallReShadeAsync] Target '{dcRecord.InstalledAs}' occupied by DC — falling back to '{destName}'");
+        }
+        return destName;
     }
 
     // ── Update detection ──────────────────────────────────────────────────────────
@@ -282,7 +366,7 @@ public partial class AuxInstallService
             long? remoteSize = null;
             try
             {
-                var headResp = await _http.SendAsync(new HttpRequestMessage(HttpMethod.Head, record.SourceUrl));
+                using var headResp = await _http.SendAsync(new HttpRequestMessage(HttpMethod.Head, record.SourceUrl));
                 if (headResp.IsSuccessStatusCode)
                     remoteSize = headResp.Content.Headers.ContentLength;
                 CrashReporter.Log($"[AuxInstallService.CheckForUpdateAsync] [{record.AddonType}] {record.GameName}: HEAD status={headResp.StatusCode}, CL={remoteSize}");
@@ -294,15 +378,14 @@ public partial class AuxInstallService
             {
                 try
                 {
-                    var rangeReq = new HttpRequestMessage(HttpMethod.Get, record.SourceUrl);
+                    using var rangeReq = new HttpRequestMessage(HttpMethod.Get, record.SourceUrl);
                     rangeReq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
-                    var rangeResp = await _http.SendAsync(rangeReq, HttpCompletionOption.ResponseHeadersRead);
+                    using var rangeResp = await _http.SendAsync(rangeReq, HttpCompletionOption.ResponseHeadersRead);
                     if (rangeResp.Content.Headers.ContentRange?.Length is long totalLen)
                         remoteSize = totalLen;
                     else if (rangeResp.IsSuccessStatusCode)
                         remoteSize = rangeResp.Content.Headers.ContentLength;
                     CrashReporter.Log($"[AuxInstallService.CheckForUpdateAsync] [{record.AddonType}] {record.GameName}: Range GET size={remoteSize}");
-                    rangeResp.Dispose();
                 }
                 catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.CheckForUpdateAsync] [{record.AddonType}] Range failed — {ex.Message}"); }
             }
@@ -319,7 +402,7 @@ public partial class AuxInstallService
                     var tempPath = Path.Combine(DownloadPaths.Misc, cacheName + $".update-check-{Guid.NewGuid():N}");
                     Directory.CreateDirectory(DownloadPaths.Misc);
 
-                    var response = await _http.GetAsync(record.SourceUrl);
+                    using var response = await _http.GetAsync(record.SourceUrl);
                     if (response.IsSuccessStatusCode)
                     {
                         var bytes = await response.Content.ReadAsByteArrayAsync();
@@ -403,46 +486,31 @@ public partial class AuxInstallService
         if (!string.IsNullOrEmpty(record.InstallPath))
             _shaderPackService.RestoreOriginalIfPresent(record.InstallPath);
 
-        // ── ReShade cleanup: remove associated INI/log files ──────────────────
+        // ── ReShade cleanup: remove associated INI files ──────────────────────
         if (!string.IsNullOrEmpty(record.InstallPath)
             && (record.AddonType == TypeReShade || record.AddonType == TypeReShadeNormal))
         {
-            var installDir = record.InstallPath;
-            foreach (var file in new[] { "reshade.ini", "ReShade2.ini", "ReShadePreset.ini", "reshade.log" })
+            bool iniLocked = RsIniLockedResolver?.Invoke(record.GameName, record.Store ?? "") == true;
+            foreach (var file in ReShadeUninstallCleanupFiles(iniLocked))
             {
-                var filePath = Path.Combine(installDir, file);
-                if (File.Exists(filePath))
-                    try { File.Delete(filePath); } catch { /* best effort */ }
+                var filePath = Path.Combine(record.InstallPath, file);
+                if (!File.Exists(filePath)) continue;
+                try { File.Delete(filePath); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { CrashReporter.Log($"[AuxInstallService.Uninstall] Couldn't delete '{filePath}' — {ex.Message}"); }
             }
+            CrashReporter.Log($"[AuxInstallService.Uninstall] '{record.GameName}': kept ReShadePreset.ini{(iniLocked ? ", reshade.ini and ReShade2.ini (locked)" : "")}");
         }
     }
 
-    /// <inheritdoc />
-    public void UninstallDllOnly(AuxInstalledRecord record)
-    {
-        // Resolve addon search path for .addon64/.addon32 files
-        var ext = Path.GetExtension(record.InstalledAs);
-        var isAddon = ext.Equals(".addon64", StringComparison.OrdinalIgnoreCase)
-                   || ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase);
-        var deployDir = isAddon
-            ? ModInstallService.GetAddonDeployPath(record.InstallPath)
-            : record.InstallPath;
-        var path = Path.Combine(deployDir, record.InstalledAs);
-        if (File.Exists(path))
-            File.Delete(path);
-        else
-        {
-            var fallback = Path.Combine(record.InstallPath, record.InstalledAs);
-            if (File.Exists(fallback)) File.Delete(fallback);
-        }
-        RemoveRecord(record);
-
-        // Restore any foreign DLL that was backed up when RDXC took over this slot.
-        RestoreForeignDll(path);
-
-        // NOTE: intentionally does NOT call RestoreOriginalIfPresent —
-        // this variant is used when shaders must stay untouched.
-    }
+    /// <summary>
+    /// Config files ReShade uninstall deletes from the game folder. ReShadePreset.ini is never
+    /// deleted: RHI doesn't record whether it put it there (the ⚙ button, a dropped preset) or the
+    /// user made it, so it's kept. reshade.ini and ReShade2.ini (the second runtime's config, Source
+    /// engine games) are kept when the game's ini is locked.
+    /// </summary>
+    internal static IReadOnlyList<string> ReShadeUninstallCleanupFiles(bool iniLocked) =>
+        iniLocked ? Array.Empty<string>() : new[] { "reshade.ini", "ReShade2.ini" };
 
     // ── DB ────────────────────────────────────────────────────────────────────────
 
@@ -458,43 +526,134 @@ public partial class AuxInstallService
 
     private void SaveRecord(AuxInstalledRecord record)
     {
-        var db = LoadDb();
-        var i  = db.FindIndex(r =>
-            r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
-            r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase) &&
-            r.AddonType.Equals(record.AddonType, StringComparison.OrdinalIgnoreCase));
-        if (i >= 0) db[i] = record; else db.Add(record);
-        SaveDb(db);
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            var i  = db.FindIndex(r =>
+                r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase) &&
+                r.AddonType.Equals(record.AddonType, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0) db[i] = record; else db.Add(record);
+            SaveDb(db);
+        }
     }
 
     public void SaveAuxRecord(AuxInstalledRecord record) => SaveRecord(record);
 
     public void RemoveRecord(AuxInstalledRecord record)
     {
-        var db = LoadDb();
-        db.RemoveAll(r =>
-            r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
-            r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase) &&
-            r.AddonType.Equals(record.AddonType, StringComparison.OrdinalIgnoreCase));
-        SaveDb(db);
-    }
-
-    private List<AuxInstalledRecord> LoadDb()
-    {
-        try
+        lock (SafeJsonFile.LockFor(DbPath))
         {
-            if (!File.Exists(DbPath)) return new();
-            return JsonSerializer.Deserialize<List<AuxInstalledRecord>>(File.ReadAllText(DbPath)) ?? new();
+            var db = LoadDb();
+            db.RemoveAll(r =>
+                r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase) &&
+                r.AddonType.Equals(record.AddonType, StringComparison.OrdinalIgnoreCase));
+            SaveDb(db);
         }
-        catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.LoadDb] Failed to load DB from '{DbPath}' — {ex.Message}"); return new(); }
     }
 
-    private void SaveDb(List<AuxInstalledRecord> db)
+    /// <inheritdoc/>
+    public void MoveRecordPath(AuxInstalledRecord record, string newPath)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
-        var json = JsonSerializer.Serialize(db,
-            new JsonSerializerOptions { WriteIndented = true });
-
-        FileHelper.WriteAllTextWithRetry(DbPath, json, "AuxInstallService.SaveDb");
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            var oldPath = record.InstallPath;
+            // Drop the old-path entry and any entry already at the new path (same game + type)
+            db.RemoveAll(r =>
+                r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                r.AddonType.Equals(record.AddonType, StringComparison.OrdinalIgnoreCase) &&
+                (r.InstallPath.Equals(oldPath, StringComparison.OrdinalIgnoreCase) ||
+                 r.InstallPath.Equals(newPath, StringComparison.OrdinalIgnoreCase)));
+            record.InstallPath = newPath;
+            db.Add(record);
+            SaveDb(db);
+        }
     }
+
+    /// <inheritdoc/>
+    public int RemoveOtherPathRecords(string gameName, string store, string addonType, string keepPath)
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            int n = db.RemoveAll(r =>
+                r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
+                r.Store.Equals(store ?? "", StringComparison.OrdinalIgnoreCase) &&
+                r.AddonType.Equals(addonType, StringComparison.OrdinalIgnoreCase) &&
+                !r.InstallPath.Equals(keepPath, StringComparison.OrdinalIgnoreCase));
+            if (n > 0)
+            {
+                SaveDb(db);
+                CrashReporter.Log($"[AuxInstallService.RemoveOtherPathRecords] '{gameName}' ({addonType}): removed {n} stale record(s) for other paths");
+            }
+            return n;
+        }
+    }
+
+    /// <inheritdoc/>
+    public int RenameRecords(string oldName, string newName, string? installPath = null)
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            int n = RecordRename.Apply(db, oldName, newName, installPath, r => r.GameName, (r, v) => r.GameName = v, r => r.InstallPath,
+                (a, b) => RecordRename.SamePath(a.InstallPath, b.InstallPath) && a.AddonType.Equals(b.AddonType, StringComparison.OrdinalIgnoreCase));
+            if (n > 0) { SaveDb(db); CrashReporter.Log($"[AuxInstallService.RenameRecords] '{oldName}' → '{newName}': {n} record(s)"); }
+            return n;
+        }
+    }
+
+    /// <inheritdoc/>
+    public int RepointRecords(string gameName, string oldPath, string newPath, Func<AuxInstalledRecord, bool>? include = null)
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            int changed = 0;
+            foreach (var r in db.Where(r => r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+                                         && r.InstallPath.Equals(oldPath, StringComparison.OrdinalIgnoreCase)
+                                         && (include == null || include(r))).ToList())
+            {
+                bool newExists = db.Any(o => o != r && o.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) && o.InstallPath.Equals(newPath, StringComparison.OrdinalIgnoreCase) && o.AddonType.Equals(r.AddonType, StringComparison.OrdinalIgnoreCase));
+                if (newExists) db.Remove(r); else r.InstallPath = newPath;
+                changed++;
+                CrashReporter.Log($"[AuxInstallService.RepointRecords] '{gameName}': {(newExists ? "dropped old record (new folder has one)" : "moved")} '{oldPath}' → '{newPath}'");
+            }
+            if (changed > 0) SaveDb(db);
+            return changed;
+        }
+    }
+
+    /// <summary>Drops records left in an old folder of a game that has the same component recorded in its current one (see StaleRecords).</summary>
+    public static void RemoveStaleDuplicateRecords()
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            if (!File.Exists(DbPath)) return;
+            var db = SafeJsonFile.ReadList<AuxInstalledRecord>(DbPath);
+            var kept = StaleRecords.WithoutStaleDuplicates(db, r => $"{r.GameName}|{r.Store}|{r.AddonType}", r => r.InstallPath,
+                Directory.Exists, out var removed);
+            if (removed.Count == 0) return;
+            foreach (var r in removed)
+                CrashReporter.Log($"[AuxInstallService.RemoveStaleDuplicateRecords] '{r.GameName}' {r.AddonType}: dropped old record for '{r.InstallPath}' (folder gone; current folder has one)");
+            SafeJsonFile.Write(DbPath, kept, "AuxInstallService.RemoveStaleDuplicateRecords", SafeJsonFile.Indented);
+        }
+    }
+
+    // SafeJsonFile: atomic write + .bak, corrupt-file recovery, no save over an unreadable file.
+    private List<AuxInstalledRecord> LoadDb() => SafeJsonFile.ReadList<AuxInstalledRecord>(DbPath);
+
+    private void SaveDb(List<AuxInstalledRecord> db) =>
+        SafeJsonFile.Write(DbPath, db, "AuxInstallService.SaveDb", SafeJsonFile.Indented);
+}
+
+/// <summary>
+/// ReShade wasn't installed and nothing in the game folder was changed: the DLL name is held by
+/// another RHI component, or a foreign file there can't be backed up safely. The message is for the user.
+/// </summary>
+public sealed class ReShadeInstallRefusedException : IOException
+{
+    public ReShadeInstallRefusedException(string message) : base(message) { }
 }

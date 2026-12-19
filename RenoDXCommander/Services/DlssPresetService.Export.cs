@@ -18,7 +18,7 @@ public partial class DlssPresetService
         LATENCY_ULL_ENABLE_ID, LATENCY_ULL_MODE_ID, LATENCY_MAX_PRE_RENDERED_FRAMES_ID,
         SMOOTH_MOTION_ENABLE_ID, SMOOTH_MOTION_APIS_ID, SMOOTH_MOTION_FLIP_PACING_FS_ID, SMOOTH_MOTION_FLIP_PACING_WIN_ID,
         REBAR_ENABLE_ID, REBAR_FEATURE_ID, REBAR_EXPR_MODES_ID,
-        GSYNC_GLOBAL_FEATURE_ID, GSYNC_REQUESTED_STATE_ID, GSYNC_STATE_ID,
+        GSYNC_GLOBAL_FEATURE_ID, GSYNC_REQUESTED_STATE_ID, GSYNC_STATE_ID, GSYNC_APP_MODE_ID, GSYNC_GLOBAL_MODE_ID,
         NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID, NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION_ID, NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID, NGX_DLSS_NR_OVERRIDE_RENDER_PRESET_SELECTION_ID,
         DLSS_SR_PRESET_OVERRIDE_ID,
         NGX_DLSS_SR_RENDER_SCALE_ID, NGX_DLSS_SR_RENDER_SCALE_CUSTOM_ID, NGX_DLSS_RR_RENDER_SCALE_ID, NGX_DLSS_RR_RENDER_SCALE_CUSTOM_ID,
@@ -30,6 +30,9 @@ public partial class DlssPresetService
         RTX_HDR_DEBANDING_ID,
         // Vulkan/OpenGL present method — per-game DXVK setting
         VULKAN_PRESENT_METHOD_ID,
+        // Texture filtering (LOD bias + its transparency supersampling, anisotropic filtering, quality)
+        LOD_BIAS_DX_ID, TRANSPARENCY_SS_ID, LOD_BIAS_NEGATIVE_ID, LOD_BIAS_AUTO_ID,
+        ANISO_MODE_ID, ANISO_LEVEL_ID, TEXTURE_QUALITY_ID, TRILINEAR_OPT_ID,
     ];
 
     /// <summary>Exports all RHI-managed NVIDIA profile settings to a dictionary for serialization.</summary>
@@ -127,7 +130,7 @@ public partial class DlssPresetService
                         if (rawVal.HasValue)
                             globalDword[$"0x{id:X8}"] = rawVal.Value;
                     }
-                    catch { }
+                    catch (Exception) { /* setting not present / unsupported on this driver; skip it */ }
                 }
             }
 
@@ -151,6 +154,32 @@ public partial class DlssPresetService
         }
 
         CrashReporter.Log($"[DlssPresetService.ExportProfiles] Exported {result.Count} profiles with custom settings");
+
+        // Export display colour settings (Output Colour Depth + Dynamic Range)
+        try
+        {
+            var displays = NvColorService.GetDisplays();
+            if (displays.Count > 0)
+            {
+                var colorExport = new Dictionary<string, object>();
+                foreach (var display in displays)
+                {
+                    var colorData = NvColorService.GetColorData(display.DisplayId);
+                    if (colorData != null)
+                        colorExport[display.Name] = new { displayId = display.DisplayId, bpc = colorData.Bpc, dynamicRange = colorData.DynamicRange };
+                }
+                if (colorExport.Count > 0)
+                {
+                    result["__displayColor__"] = colorExport;
+                    CrashReporter.Log($"[DlssPresetService.ExportProfiles] Exported colour data for {colorExport.Count} display(s)");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.ExportProfiles] Display colour export failed: {ex.Message}");
+        }
+
         return result;
     }
 
@@ -195,7 +224,7 @@ public partial class DlssPresetService
                                         written = SetSettingRawNvApi(sessionHandle, baseHandle, settingId, value);
                                     if (!written)
                                     {
-                                        try { baseProfile.SetSetting(settingId, value); } catch { }
+                                        try { baseProfile.SetSetting(settingId, value); } catch (Exception) { /* raw write already failed; setting unsupported on this driver, skip it */ }
                                     }
                                 }
                             }
@@ -249,7 +278,7 @@ public partial class DlssPresetService
                                 ProfileApplication.CreateApplication(profile, appName, profileName, "", Array.Empty<string>(), false, "");
                                 CrashReporter.Log($"[DlssPresetService.ImportProfiles] Registered '{appName}' on '{profileName}'");
                             }
-                            catch { }
+                            catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.ImportProfiles] Failed to register '{appName}' on '{profileName}' — {ex.Message}"); }
                         }
                     }
                 }
@@ -308,6 +337,41 @@ public partial class DlssPresetService
             _session.Save();
 
         CrashReporter.Log($"[DlssPresetService.ImportProfiles] Imported {importedCount} profiles");
+
+        // Restore display colour settings
+        try
+        {
+            if (data.TryGetValue("__displayColor__", out var colorObj)
+                && colorObj is System.Text.Json.JsonElement colorElem
+                && colorElem.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                foreach (var colorKvp in colorElem.EnumerateObject())
+                {
+                    try
+                    {
+                        if (colorKvp.Value.TryGetProperty("bpc", out var bpcElem)
+                            && colorKvp.Value.TryGetProperty("dynamicRange", out var drElem)
+                            && colorKvp.Value.TryGetProperty("displayId", out var idElem))
+                        {
+                            byte bpc = (byte)bpcElem.GetInt32();
+                            byte dr  = (byte)drElem.GetInt32();
+                            uint id  = idElem.GetUInt32();
+                            bool ok  = NvColorService.SetColorData(id, bpc, dr);
+                            CrashReporter.Log($"[DlssPresetService.ImportProfiles] Colour restore '{colorKvp.Name}' bpc={bpc} dr={dr} → {(ok ? "OK" : "FAIL")}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashReporter.Log($"[DlssPresetService.ImportProfiles] Colour restore failed for '{colorKvp.Name}': {ex.Message}");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.ImportProfiles] Display colour import failed: {ex.Message}");
+        }
+
         return importedCount;
     }
 

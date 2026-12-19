@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>RenoDXCommander.Tests</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -13,6 +13,7 @@
     <WindowsPackageType>None</WindowsPackageType>
     <EnableMsixTooling>false</EnableMsixTooling>
     <UseWinUI>true</UseWinUI>
+    <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,11 +26,14 @@
          the transitive buildTransitive targets (MrtCore.PriGen) from being imported
          via the project reference. Using build instead of buildTransitive avoids
          the PRI generation tasks that require Visual Studio. -->
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250108002" ExcludeAssets="buildTransitive" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.1" ExcludeAssets="buildTransitive" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\RenoDXCommander\RenoDXCommander.csproj" />
+    <ProjectReference Include="..\RHI.DropHelper\RHI.DropHelper.csproj" />
+    <!-- Aliased: RHI.Cli compiles its own copy of Services/ControlPipe.cs, which would clash with RHI's -->
+    <ProjectReference Include="..\RHI.Cli\RHI.Cli.csproj" Aliases="cli" />
   </ItemGroup>
 
 </Project>

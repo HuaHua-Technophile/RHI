@@ -1,5 +1,6 @@
 using RenoDXCommander.Models;
 using RenoDXCommander.ViewModels;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -14,13 +15,13 @@ public partial class OptiScalerService
     /// </summary>
     public static string GetBundledIniPath(string gpuType, bool dlssInputs, string variant = "Stable")
     {
-        var suffix = variant.Equals("Nightly", StringComparison.OrdinalIgnoreCase) ? "_nightly" : "";
+        var suffix = IniSuffix(variant);
         var fileName = gpuType.Equals("NVIDIA", StringComparison.OrdinalIgnoreCase)
             ? $"OptiScaler{suffix}.nvidia.ini"
             : dlssInputs
                 ? $"OptiScaler{suffix}.amd-dlss.ini"
                 : $"OptiScaler{suffix}.amd-nodlss.ini";
-        return Path.Combine(AppContext.BaseDirectory, fileName);
+        return AppPaths.InExeDir(fileName);
     }
 
     public async Task<AuxInstalledRecord?> InstallAsync(
@@ -29,8 +30,12 @@ public partial class OptiScalerService
         string gpuType = "NVIDIA",
         bool dlssInputs = true,
         string? hotkey = null,
-        string variant = "Stable")
+        string variant = "Stable",
+        string? nightlyBuildHint = null)
     {
+        bool ranV10Hook = false; // set once plugin-folder components have been moved in
+        DxvkCoexistMove? dxvkMove = null; // set when step 4b moved DXVK's DLL into OptiScaler's plugins folder
+        bool osRecordSaved = false;
         try
         {
             // ── 1. First-time warning check ──────────────────────────────────
@@ -41,33 +46,143 @@ public partial class OptiScalerService
                 FirstTimeWarningAcknowledged = true;
             }
 
-            progress?.Report(("Preparing OptiScaler install...", 5));
+            progress?.Report((L("Preparing OptiScaler install..."), 5));
 
             // ── 2. Resolve effective staging dir based on variant ────────────
-            var effectiveStagingDir = variant.Equals("Nightly", StringComparison.OrdinalIgnoreCase)
-                ? NightlyStagingDir : StagingDir;
             bool isNightly = variant.Equals("Nightly", StringComparison.OrdinalIgnoreCase);
-
-            // ── 3. If updating, force re-download staging to get the latest version ──
-            if (isNightly ? HasUpdateNightly : HasUpdate)
+            bool isDlssNr  = variant.Equals("DlssNr",  StringComparison.OrdinalIgnoreCase);
+            bool isF5      = variant.Equals("F5",      StringComparison.OrdinalIgnoreCase);
+            bool isDlssNrOrF5 = isDlssNr || isF5;
+            // Custom build (OsCustomBuildService): a fixed copy, never updated, staged in its own folder
+            bool isCustom = OsVariants.IsCustom(variant);
+            var customBuild = isCustom ? OsCustomBuildService.Get(variant) : null;
+            if (isCustom && customBuild == null)
             {
-                CrashReporter.Log($"[OptiScalerService.InstallAsync] Update available ({variant}) — clearing staging for fresh download");
-                if (isNightly) ClearNightlyStaging(); else ClearStaging();
+                CrashReporter.Log($"[OptiScalerService] {card.GameName}: custom build {variant} no longer exists — aborting");
+                progress?.Report((L("This custom OptiScaler build was removed. Pick another version in the OptiScaler settings."), 0));
+                return null;
+            }
+            // Recommended fork (manifest osForks, OsForkService): downloaded / updated from its GitHub releases
+            bool isFork = OsVariants.IsFork(variant);
+            var fork = isFork ? OsForkService.Get(variant) : null;
+            if (isFork && fork == null)
+            {
+                CrashReporter.Log($"[OptiScalerService] {card.GameName}: fork {variant} is no longer listed — aborting");
+                progress?.Report((L("This OptiScaler fork is no longer available. Pick another version in the OptiScaler settings."), 0));
+                return null;
+            }
+            // A game pinned to a release of Stable / DLSS NR / F5 / a fork (OptiScaler ⚙ › Release). The pin
+            // shares the per-game OsNightlyBuild value; an 8-digit nightly date left from an old Nightly pin isn't one.
+            bool isPinned = !isNightly && !string.IsNullOrEmpty(nightlyBuildHint)
+                && !(nightlyBuildHint!.Length == 8 && nightlyBuildHint.All(char.IsDigit))
+                && OsReleaseService.SupportsPinning(variant);
+            bool isFixedDir = isCustom || isFork || isPinned; // staged in its own folder, no built-in update flags
+            bool isOs10Build = isNightly || isDlssNrOrF5 || customBuild?.IsOs10 == true || fork?.IsOs10 == true;
+            bool needsNrDll  = isDlssNrOrF5 || customBuild?.NeedsNrDll == true || fork?.NeedsNrDll == true;
+            string? effectiveNightlyBuild = null;
+            string effectiveStagingDir;
+            if (isNightly)
+            {
+                effectiveNightlyBuild = !string.IsNullOrEmpty(nightlyBuildHint) ? nightlyBuildHint : GetLatestStagedNightlyBuild();
+                effectiveStagingDir = effectiveNightlyBuild != null
+                    ? GetNightlyBuildDir(effectiveNightlyBuild)
+                    : NightlyStagingDir;
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] Nightly: hint={nightlyBuildHint ?? "(null)"}, effective={effectiveNightlyBuild ?? "(null)"}, stagingDir={effectiveStagingDir}");
+            }
+            else if (isPinned)
+            {
+                effectiveStagingDir = await OsReleaseService.EnsurePinnedAsync(variant, nightlyBuildHint!, progress, CancellationToken.None) ?? "";
+                if (effectiveStagingDir.Length == 0)
+                {
+                    CrashReporter.Log($"[OptiScalerService] {card.GameName}: pinned release {nightlyBuildHint} of {variant} unavailable — aborting");
+                    progress?.Report((L("Release {0} couldn't be downloaded. Pick another in the OptiScaler settings (Release), or Latest.", nightlyBuildHint), 0));
+                    return null;
+                }
+                isOs10Build = Directory.Exists(Path.Combine(effectiveStagingDir, "OptiScaler"));
+            }
+            else if (customBuild != null)
+            {
+                effectiveStagingDir = customBuild.Dir;
+            }
+            else if (fork != null)
+            {
+                // Downloads the fork's newest release when it isn't staged or is out of date
+                effectiveStagingDir = await OsForkService.EnsureStagedAsync(variant, progress, CancellationToken.None) ?? fork.Dir;
+                fork = OsForkService.Get(variant) ?? fork;
+                isOs10Build = Directory.Exists(Path.Combine(effectiveStagingDir, "OptiScaler"));
+            }
+            else
+            {
+                effectiveStagingDir = isDlssNrOrF5 ? (isF5 ? F5StagingDir : DlssNrStagingDir) : StagingDir;
+            }
+
+            // ── 3. Check for a newer release before using the staged copy ────
+            // The update flags are otherwise only set by the periodic check, which skips variants
+            // no installed game uses: a fresh install (or remove + reinstall) kept deploying an
+            // old staged build (issue #163). ETag-cached, so an unchanged release costs nothing.
+            // A pinned nightly build is installed as pinned.
+            if (!isFixedDir && !(isNightly && !string.IsNullOrEmpty(nightlyBuildHint)))
+            {
+                progress?.Report((L("Checking for a newer OptiScaler release..."), 6));
+                if (isF5) await CheckForF5UpdateAsync();
+                else if (isDlssNr) await CheckForDlssNrUpdateAsync();
+                else if (isNightly) await CheckForNightlyUpdateAsync();
+                else await CheckForUpdateAsync();
+            }
+
+            // ── 3b. If updating, download the new build below. The staged build is kept until the new
+            // one has downloaded and extracted (the Ensure* methods replace it only then), so a failed
+            // download still installs the build already staged instead of nothing. ──
+            bool hasUpdate = !isFixedDir && (isF5 ? HasUpdateF5 : isDlssNr ? HasUpdateDlssNr : isNightly ? HasUpdateNightly : HasUpdate);
+            var stagedBefore = isFixedDir ? null : isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? GetLatestStagedNightlyBuild() : StagedVersion;
+            bool updateNotDownloaded = false; // an update was found but couldn't be staged: HasUpdate* stays set
+            if (hasUpdate)
+            {
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] Update available ({variant}) — downloading it before install");
+                if (isNightly) ClearNightlyStaging(); // only the build list; staged builds are kept
             }
 
             // ── 4. Validate staging ──────────────────────────────────────────
-            bool stagingReady = isNightly ? IsStagingReadyNightly : IsStagingReady;
-            if (!stagingReady)
+            // For nightly with an update, always re-ensure staging (ClearNightlyStaging
+            // preserves versioned dirs so IsStagingReadyNightly stays true, but the
+            // latest build may not be staged yet).
+            bool stagingReady = isFixedDir ? File.Exists(Path.Combine(effectiveStagingDir, "OptiScaler.dll"))
+                : isF5 ? IsStagingReadyF5 : isDlssNr ? IsStagingReadyDlssNr : isNightly ? IsStagingReadyNightly : IsStagingReady;
+            if (isFixedDir && !stagingReady)
             {
-                CrashReporter.Log($"[OptiScalerService.InstallAsync] {variant} staging not ready — attempting download");
-                if (isNightly) await EnsureNightlyStagingAsync(progress);
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] {variant} has no OptiScaler.dll — aborting");
+                progress?.Report((isFork
+                    ? L("This OptiScaler fork couldn't be downloaded. Check your connection (or GitHub token) and try again.")
+                    : L("This custom OptiScaler build is missing its files. Re-import it in Settings."), 0));
+                return null;
+            }
+            if (!stagingReady || hasUpdate)
+            {
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] {variant} staging {(stagingReady ? "has an update" : "not ready")} — attempting download");
+                if (isF5) await EnsureF5StagingAsync(progress);
+                else if (isDlssNr) await EnsureDlssNrStagingAsync(progress);
+                else if (isNightly) await EnsureNightlyStagingAsync(progress);
                 else await EnsureStagingAsync(progress);
-                stagingReady = isNightly ? IsStagingReadyNightly : IsStagingReady;
+                stagingReady = isF5 ? IsStagingReadyF5 : isDlssNr ? IsStagingReadyDlssNr : isNightly ? IsStagingReadyNightly : IsStagingReady;
                 if (!stagingReady)
                 {
                     CrashReporter.Log($"[OptiScalerService.InstallAsync] {variant} staging still not ready after download attempt — aborting");
-                    progress?.Report(($"OptiScaler {variant} staging not available", 0));
+                    progress?.Report((L("OptiScaler {0} staging not available", variant), 0));
                     return null;
+                }
+                var stagedAfter = isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? GetLatestStagedNightlyBuild() : StagedVersion;
+                // The Ensure* methods clear the flag themselves when the staged build turns out to be the latest
+                bool stillFlagged = isF5 ? HasUpdateF5 : isDlssNr ? HasUpdateDlssNr : isNightly ? HasUpdateNightly : HasUpdate;
+                updateNotDownloaded = hasUpdate && stillFlagged && stagedBefore != null
+                    && string.Equals(stagedBefore, stagedAfter, StringComparison.Ordinal);
+                if (updateNotDownloaded)
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] {variant} update couldn't be downloaded — installing the staged {stagedBefore}");
+                // Re-resolve nightly build dir — a new build may have been downloaded
+                if (isNightly && string.IsNullOrEmpty(nightlyBuildHint))
+                {
+                    effectiveNightlyBuild = GetLatestStagedNightlyBuild();
+                    effectiveStagingDir   = effectiveNightlyBuild != null ? GetNightlyBuildDir(effectiveNightlyBuild) : NightlyStagingDir;
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] Nightly re-resolved after download: build={effectiveNightlyBuild}, dir={effectiveStagingDir}");
                 }
             }
 
@@ -79,13 +194,38 @@ public partial class OptiScalerService
             if (effectiveDllName == DefaultDllName
                 && card.GraphicsApi == Models.GraphicsApiType.Vulkan)
             {
-                effectiveDllName = "winmm.dll";
+                effectiveDllName = GetDefaultDllName(card.GraphicsApi);
                 CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: Vulkan game — auto-selected winmm.dll");
             }
 
             CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: effective DLL name = {effectiveDllName}");
 
-            progress?.Report(("Copying OptiScaler files...", 20));
+            // A name kept free for another mod RHI can't see (Cyberpunk 2077: CET / RED4ext through MO2)
+            if (ReservedDllNames.IsReserved(card.GameName, effectiveDllName))
+            {
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: aborting — {ReservedDllNames.Explain(card.GameName, effectiveDllName)}");
+                progress?.Report((ReservedDllNames.Explain(card.GameName, effectiveDllName) + " " + L("Pick another DLL name for OptiScaler in its settings."), 0));
+                return null;
+            }
+
+            // Standalone Luma is dxgi.dll in this game: never overwrite it
+            if (effectiveDllName.Equals(LumaPackage.StandaloneDll, StringComparison.OrdinalIgnoreCase)
+                && LumaService.HasStandaloneLuma(card.InstallPath))
+            {
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: '{effectiveDllName}' is Luma's — aborting");
+                progress?.Report((L("{0} is used by Luma in this game. Pick another DLL name for OptiScaler in its settings.", effectiveDllName), 0));
+                return null;
+            }
+
+            // A custom DLL the user installed through RHI holds that name: never overwrite it
+            if (CustomDllService.OwnersInFolder(card.InstallPath).TryGetValue(effectiveDllName, out var customOwner))
+            {
+                CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: '{effectiveDllName}' is used by {customOwner} — aborting");
+                progress?.Report((L("{0} is used by {1}. Pick another DLL name for OptiScaler in its settings, or remove the custom DLL first.", effectiveDllName, customOwner), 0));
+                return null;
+            }
+
+            progress?.Report((L("Copying OptiScaler files..."), 20));
 
             // ── 4. ReShade coexistence — rename RS DLL to ReShade64.dll BEFORE deploying files ──
             // This MUST happen before file deployment because OptiScaler may use the same
@@ -111,7 +251,8 @@ public partial class OptiScalerService
                     foreach (var dllName in DllOverrideConstants.CommonDllNames)
                     {
                         var candidatePath = Path.Combine(card.InstallPath, dllName);
-                        if (File.Exists(candidatePath) && _auxInstaller is IAuxFileService auxFile && auxFile.IsReShadeFile(candidatePath))
+                        if (File.Exists(candidatePath) && !CustomDllService.IsCustomDllFile(card.InstallPath, dllName)
+                            && _auxInstaller is IAuxFileService auxFile && auxFile.IsReShadeFile(candidatePath))
                         {
                             rsFilePath = candidatePath;
                             break;
@@ -160,6 +301,71 @@ public partial class OptiScalerService
                 CrashReporter.Log($"[OptiScalerService.InstallAsync] ReShade rename failed — {rsEx.Message}");
             }
 
+            // ── 4b. DXVK coexistence — move a conflicting DXVK DLL to OptiScaler's plugins folder ──
+            // Must run before the files are deployed (step 5): once OptiScaler's DLL is copied over
+            // DXVK's, the DXVK file is gone (or saved as the .original) and can't be moved.
+            // The folder the build being installed loads same-name DLLs from: OptiScaler\plugins on
+            // OptiScaler 10 builds, <game>\plugins on 0.9 (never OptiScaler\ for 0.9: that folder would mark
+            // the game as an OptiScaler 10 host, GetPluginsDir / IsOptiScalerPluginHost). When that folder
+            // already holds another file of this name, DXVK's DLL stays and step 5 saves it as the .original.
+            {
+                try
+                {
+                    var dxvkService = _dxvkServiceLazy.Value;
+                    var dxvkRecord = dxvkService.FindRecord(card.GameName, card.InstallPath);
+                    // Check if any DXVK DLL in the game root conflicts with OptiScaler's filename
+                    var conflictingDll = dxvkRecord?.InstalledDlls
+                        .FirstOrDefault(dll => string.Equals(dll, effectiveDllName, StringComparison.OrdinalIgnoreCase));
+
+                    if (dxvkRecord != null && conflictingDll != null)
+                    {
+                        var srcPath = Path.Combine(card.InstallPath, conflictingDll);
+                        if (File.Exists(srcPath) && DxvkService.IsDxvkFileStatic(srcPath))
+                        {
+                            dxvkMove = MoveDxvkToPluginsDir(card.InstallPath, conflictingDll, isOs10Build);
+                            if (dxvkMove == null)
+                            {
+                                CrashReporter.Log($"[OptiScalerService.InstallAsync] DXVK '{conflictingDll}' not moved: '{PluginsDirForBuild(card.InstallPath, isOs10Build)}' already has a '{conflictingDll}' that isn't DXVK — step 5 backs DXVK's up as the .original instead");
+                            }
+                            else
+                            {
+                                CrashReporter.Log($"[OptiScalerService.InstallAsync] Moved DXVK '{conflictingDll}' to {Path.GetRelativePath(card.InstallPath, Path.GetDirectoryName(dxvkMove.PluginPath)!)} (coexistence, {(isOs10Build ? "OptiScaler 10" : "0.9")} build)");
+
+                                // Update the DxvkInstalledRecord (the failure path below undoes this)
+                                dxvkRecord.InstalledDlls.Remove(conflictingDll);
+                                if (!dxvkRecord.PluginFolderDlls.Contains(conflictingDll))
+                                    dxvkRecord.PluginFolderDlls.Add(conflictingDll);
+                                dxvkRecord.InOptiScalerPlugins = dxvkRecord.PluginFolderDlls.Count > 0;
+                                // DxvkService.SaveRecord is internal to the class, so go through the public wrapper
+                                if (dxvkService is DxvkService dxvkSvc)
+                                    dxvkSvc.SaveRecordPublic(dxvkRecord);
+                                if (card.DxvkRecord != null) card.DxvkRecord = dxvkRecord;
+                            }
+                        }
+                    }
+                }
+                catch (Exception dxvkEx)
+                {
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] DXVK coexistence check failed — {dxvkEx.Message}");
+                    if (dxvkMove != null)
+                    {
+                        // The file moved but its record wasn't saved: put it back so DXVK keeps working
+                        // (step 5 then backs it up as the .original)
+                        UndoDxvkCoexistMove(card, dxvkMove, recordChanged: false);
+                        dxvkMove = null;
+                    }
+                }
+            }
+
+            // ── 4c. Components that belong in OptiScaler\plugins on OptiScaler 10 builds ──
+            // (Universal MFG Unlocker) move there before OptiScaler's files are copied.
+            if (isOs10Build)
+            {
+                ranV10Hook = true;
+                try { BeforeV10DeployHook?.Invoke(card); }
+                catch (Exception hookEx) { CrashReporter.Log($"[OptiScalerService.InstallAsync] Plugin move hook failed — {hookEx.Message}"); }
+            }
+
             // ── 5. Deploy all files from staging to game folder ──────────────
             // OptiScaler.dll is renamed to the effective DLL name.
             // All other files are copied with their original names.
@@ -172,11 +378,19 @@ public partial class OptiScalerService
                 // Skip version.txt — it's RHI's staging metadata, not an OptiScaler file
                 if (fileName.Equals("version.txt", StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (fileName.Equals("available_builds.json", StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-                // Skip installer scripts, READMEs, and license files — not needed in game folder
+                // Skip non-game files: scripts, docs, executables, licence files
                 if (fileName.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
                     || fileName.EndsWith(".sh", StringComparison.OrdinalIgnoreCase)
-                    || fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    || fileName.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("!!", StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 string destPath;
@@ -194,6 +408,13 @@ public partial class OptiScalerService
                 if (fileName.Equals(IniFileName, StringComparison.OrdinalIgnoreCase))
                     continue;
 
+                // Never copy over a custom DLL the user installed through RHI
+                if (CustomDllService.IsCustomDllFile(card.InstallPath, Path.GetFileName(destPath)))
+                {
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] Skipped {fileName}: '{Path.GetFileName(destPath)}' is a custom DLL");
+                    continue;
+                }
+
                 // Back up any game-original file at this path before overwriting.
                 // Games like Stalker 2 and The First Berserker ship companion DLLs
                 // (e.g. amd_fidelityfx_*.dll) that OptiScaler replaces — these must
@@ -205,12 +426,22 @@ public partial class OptiScalerService
             }
 
             // ── Deploy subdirectories from staging (e.g. D3D12_Optiscaler) ──
+            RemoveCopiedRhiDataDirs(card.InstallPath); // rhi_install.txt is rewritten below without them
             foreach (var stagingSubDir in Directory.GetDirectories(effectiveStagingDir))
             {
                 var dirName = Path.GetFileName(stagingSubDir);
 
                 // Skip Licenses folder — not needed in game folder
                 if (dirName.Equals("Licenses", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (dirName.Equals("redist", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (dirName.Equals("docs", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (IsRhiStagingDataDir(dirName)) // RHI data in the stable staging folder (saved-inis, ini-reference)
+                    continue;
+                // Skip dated nightly build subfolders (8-digit names) — staging-only, not game content
+                if (string.IsNullOrEmpty(dirName) || (dirName.Length == 8 && dirName.All(char.IsDigit)))
                     continue;
 
                 var destSubDir = Path.Combine(card.InstallPath, dirName);
@@ -228,7 +459,7 @@ public partial class OptiScalerService
                 }
             }
 
-            progress?.Report(("Configuring OptiScaler INI...", 60));
+            progress?.Report((L("Configuring OptiScaler INI..."), 60));
 
             // ── 5. INI seeding and deployment ────────────────────────────────
             Directory.CreateDirectory(AuxInstallService.InisDir);
@@ -259,6 +490,9 @@ public partial class OptiScalerService
                 CrashReporter.Log("[OptiScalerService.InstallAsync] OptiScaler.ini already exists in game folder — preserved");
             }
 
+            // The build's own ini lists its options (cog › All Settings)
+            OsIniEditor.SaveReferenceIni(card.InstallPath, Path.Combine(effectiveStagingDir, IniFileName));
+
             // Always enforce LoadReshade=true in the deployed INI
             if (File.Exists(gameIniPath))
             {
@@ -286,6 +520,7 @@ public partial class OptiScalerService
                     var gameDlssPath = Path.Combine(card.InstallPath, DlssDllFileName);
                     BackupOriginalIfExists(gameDlssPath);
                     File.Copy(stagedDlssPath, gameDlssPath, overwrite: true);
+                    RhiInstallManifest.AddSharedFileOwner(card.InstallPath, DlssDllFileName, AddonType);
                     CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed {DlssDllFileName} ({new FileInfo(gameDlssPath).Length} bytes) to game folder");
                 }
 
@@ -296,6 +531,7 @@ public partial class OptiScalerService
                     var gameDlssdPath = Path.Combine(card.InstallPath, DlssdDllFileName);
                     BackupOriginalIfExists(gameDlssdPath);
                     File.Copy(stagedDlssdPath, gameDlssdPath, overwrite: true);
+                    RhiInstallManifest.AddSharedFileOwner(card.InstallPath, DlssdDllFileName, AddonType);
                     CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed {DlssdDllFileName} ({new FileInfo(gameDlssdPath).Length} bytes) to game folder");
                 }
 
@@ -306,11 +542,38 @@ public partial class OptiScalerService
                     var gameDlssgPath = Path.Combine(card.InstallPath, DlssgDllFileName);
                     BackupOriginalIfExists(gameDlssgPath);
                     File.Copy(stagedDlssgPath, gameDlssgPath, overwrite: true);
+                    RhiInstallManifest.AddSharedFileOwner(card.InstallPath, DlssgDllFileName, AddonType);
                     CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed {DlssgDllFileName} ({new FileInfo(gameDlssgPath).Length} bytes) to game folder");
                 }
             }
 
-            progress?.Report(("Saving install record...", 80));
+            // ── 5b. DlssNr/F5 variant: deploy forwarder + nvngx_dlssnr.dll ─────
+            if (needsNrDll)
+            {
+                progress?.Report((L("Deploying DLSS NR runtime..."), 72));
+                try
+                {
+                    var cachedNrDll = await GetNrRuntimeForAsync(card);
+                    if (cachedNrDll != null)
+                    {
+                        var gameNrPath = Path.Combine(card.InstallPath, "nvngx_dlssnr.dll");
+                        BackupOriginalIfExists(gameNrPath);
+                        File.Copy(cachedNrDll, gameNrPath, overwrite: true);
+                        RhiInstallManifest.AddSharedFileOwner(card.InstallPath, "nvngx_dlssnr.dll", AddonType);
+                        CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed nvngx_dlssnr.dll to game folder");
+                    }
+                    else
+                    {
+                        CrashReporter.Log($"[OptiScalerService.InstallAsync] nvngx_dlssnr.dll not available from manifest — skipping NR runtime deploy");
+                    }
+                }
+                catch (Exception nrEx)
+                {
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] NR runtime deploy failed — {nrEx.Message}");
+                }
+            }
+
+            progress?.Report((L("Saving install record..."), 80));
 
             // ── 6. Create/update AuxInstalledRecord ──────────────────────────
             var record = new AuxInstalledRecord
@@ -324,28 +587,102 @@ public partial class OptiScalerService
                 RemoteFileSize = null,
                 InstalledAt    = DateTime.UtcNow,
                 OsVariant      = variant.Equals("Stable", StringComparison.OrdinalIgnoreCase) ? null : variant,
+                OsNightlyBuild = isNightly ? effectiveNightlyBuild : isPinned ? nightlyBuildHint : null,
             };
             _auxInstaller.SaveAuxRecord(record);
+            osRecordSaved = true;
             CrashReporter.Log($"[OptiScalerService.InstallAsync] Saved tracking record for {card.GameName}");
 
-            // ── 7. Deploy OptiPatcher for AMD/Intel GPUs ─────────────────────
-            if (gpuType.Equals("AMD", StringComparison.OrdinalIgnoreCase)
-                || gpuType.Equals("Intel", StringComparison.OrdinalIgnoreCase))
+            // ── 6b. Write rhi_install.txt manifest to game folder ────────────
+            // Written as soon as the files and record are in place: a later step that throws (Nov 2026: a
+            // background-thread card update after the release check) left uninstall with no file list, so
+            // OptiScaler's root files stayed in the game folder.
+            // Records the exact version, variant, and deployed file/folder list so that
+            // RHI always knows what version is installed (not the current staging version)
+            // and always knows which files to clean up on uninstall, regardless of whether
+            // the staging folder still exists or has been updated since.
+            {
+                var installedVersion = isPinned ? nightlyBuildHint! : customBuild != null ? customBuild.Name : fork != null ? (fork.StagedTag ?? fork.Label) : isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? StagedVersionNightly : StagedVersion;
+                var manifestFiles = new List<string>();
+                var manifestFolders = new List<string>();
+
+                // Root files — mirror the install loop's skip logic
+                foreach (var stagingFile in Directory.GetFiles(effectiveStagingDir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var fn = Path.GetFileName(stagingFile);
+                    if (fn.Equals("version.txt", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals("available_builds.json", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals(RhiInstallManifest.FileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".sh", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+                        || fn.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
+                        || fn.StartsWith("!!", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (fn.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase))
+                        manifestFiles.Add(effectiveDllName); // record actual deployed filename
+                    else if (!fn.Equals(IniFileName, StringComparison.OrdinalIgnoreCase))
+                        manifestFiles.Add(fn);
+                }
+                // Always include the INI and DLSS DLLs (deployed separately)
+                manifestFiles.Add(IniFileName);
+                if (GetStagedDlssPath()  != null) manifestFiles.Add(DlssDllFileName);
+                if (GetStagedDlssdPath() != null) manifestFiles.Add(DlssdDllFileName);
+                if (GetStagedDlssgPath() != null) manifestFiles.Add(DlssgDllFileName);
+                if (needsNrDll) manifestFiles.Add("nvngx_dlssnr.dll");
+                if (isF5 && File.Exists(Path.Combine(effectiveStagingDir, DlssNrForwarderName)))
+                    manifestFiles.Add(DlssNrForwarderName);
+
+                // Subdirectories — mirror the install loop's skip logic
+                foreach (var stagingSubDir in Directory.GetDirectories(effectiveStagingDir))
+                {
+                    var dn = Path.GetFileName(stagingSubDir);
+                    if (dn.Equals("Licenses", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (dn.Equals("redist",   StringComparison.OrdinalIgnoreCase)) continue;
+                    if (dn.Equals("docs",     StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsRhiStagingDataDir(dn)) continue; // RHI data in the stable staging folder
+                    manifestFolders.Add(dn);
+                }
+                // OptiPatcher lives in plugins/ — always record it
+                manifestFolders.Add("plugins");
+
+                // Only OptiScaler's fields change — other components' data (shared-file owners,
+                // NR method, component file lists, DLSS5 Tool build) stays as it is
+                if (!RhiInstallManifest.Update(card.InstallPath,
+                        m => SetOptiScalerFields(m, variant, installedVersion ?? "", effectiveDllName, manifestFiles, manifestFolders),
+                        "OptiScalerService.InstallAsync"))
+                    CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName}: rhi_install.txt not updated");
+            }
+
+            // ── 7. Deploy OptiPatcher (all GPU types) ────────────────────────
             {
                 try
                 {
-                    progress?.Report(("Downloading OptiPatcher...", 85));
+                    progress?.Report((L("Downloading OptiPatcher..."), 85));
                     await EnsureOptiPatcherStagingAsync(progress);
 
                     var stagedAsi = Path.Combine(OptiPatcherStagingDir, OptiPatcherFileName);
                     if (File.Exists(stagedAsi))
                     {
-                        var pluginsDir = Path.Combine(card.InstallPath, "plugins");
+                        // OptiScaler\plugins for OptiScaler 10 builds, plugins\ for 0.9 stable
+                        var pluginsDir = GetPluginsDir(card.InstallPath);
                         Directory.CreateDirectory(pluginsDir);
                         var destAsi = Path.Combine(pluginsDir, OptiPatcherFileName);
                         File.Copy(stagedAsi, destAsi, overwrite: true);
-                        CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed OptiPatcher.asi to plugins folder");
-                        progress?.Report(("OptiPatcher deployed", 90));
+                        CrashReporter.Log($"[OptiScalerService.InstallAsync] Deployed OptiPatcher.asi to '{Path.GetRelativePath(card.InstallPath, pluginsDir)}'");
+                        // A copy left in the root plugins\ by an older RHI is never read by OptiScaler 10
+                        var staleAsi = Path.Combine(card.InstallPath, "plugins", OptiPatcherFileName);
+                        if (!staleAsi.Equals(destAsi, StringComparison.OrdinalIgnoreCase) && File.Exists(staleAsi))
+                        {
+                            File.Delete(staleAsi);
+                            var rootPlugins = Path.GetDirectoryName(staleAsi)!;
+                            if (!Directory.EnumerateFileSystemEntries(rootPlugins).Any()) Directory.Delete(rootPlugins);
+                        }
+                        progress?.Report((L("OptiPatcher deployed"), 90));
                     }
                     else
                     {
@@ -360,62 +697,120 @@ public partial class OptiScalerService
 
             // ── 8. Update card VM properties ─────────────────────────────────
             card.OsInstalledFile = effectiveDllName;
-            card.OsInstalledVersion = isNightly ? StagedVersionNightly : StagedVersion;
+            card.OsInstalledVersion = isPinned ? nightlyBuildHint! : customBuild != null ? customBuild.Name : fork != null ? (fork.StagedTag ?? fork.Label) : isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? StagedVersionNightly : StagedVersion;
             card.OsStatus = GameStatus.Installed;
-            if (isNightly) HasUpdateNightly = false; else HasUpdate = false;
+            if (isFixedDir) { /* custom builds have no update flag; forks clear theirs when staged */ }
+            else if (updateNotDownloaded) { /* the newer build wasn't staged: the update is still pending */ }
+            else if (isF5) HasUpdateF5 = false;
+            else if (isDlssNr) HasUpdateDlssNr = false;
+            else if (isNightly) HasUpdateNightly = false;
+            else HasUpdate = false;
 
-            // ── 9. DXVK coexistence — move conflicting DXVK DLL to plugins folder ──
-            try
-            {
-                var dxvkService = _dxvkServiceLazy.Value;
-                var dxvkRecord = dxvkService.FindRecord(card.GameName, card.InstallPath);
-                if (dxvkRecord != null)
-                {
-                    // Check if any DXVK DLL in the game root conflicts with OptiScaler's filename
-                    var conflictingDll = dxvkRecord.InstalledDlls
-                        .FirstOrDefault(dll => string.Equals(dll, effectiveDllName, StringComparison.OrdinalIgnoreCase));
-
-                    if (conflictingDll != null)
-                    {
-                        var srcPath = Path.Combine(card.InstallPath, conflictingDll);
-                        var pluginsFolder = Path.Combine(card.InstallPath, "OptiScaler", "plugins");
-                        Directory.CreateDirectory(pluginsFolder);
-                        var destPath = Path.Combine(pluginsFolder, conflictingDll);
-
-                        if (File.Exists(srcPath) && DxvkService.IsDxvkFileStatic(srcPath))
-                        {
-                            File.Move(srcPath, destPath, overwrite: true);
-                            CrashReporter.Log($"[OptiScalerService.InstallAsync] Moved DXVK '{conflictingDll}' to OptiScaler/plugins/ (coexistence)");
-
-                            // Update the DxvkInstalledRecord
-                            dxvkRecord.InstalledDlls.Remove(conflictingDll);
-                            if (!dxvkRecord.PluginFolderDlls.Contains(conflictingDll))
-                                dxvkRecord.PluginFolderDlls.Add(conflictingDll);
-                            dxvkRecord.InOptiScalerPlugins = dxvkRecord.PluginFolderDlls.Count > 0;
-                            // Save the updated record via the service
-                            // Use reflection-free approach: call SaveRecord through the interface
-                            // DxvkService.SaveRecord is internal, so we cast to DxvkService
-                            if (dxvkService is DxvkService dxvkSvc)
-                                dxvkSvc.SaveRecordPublic(dxvkRecord);
-                        }
-                    }
-                }
-            }
-            catch (Exception dxvkEx)
-            {
-                CrashReporter.Log($"[OptiScalerService.InstallAsync] DXVK coexistence check failed — {dxvkEx.Message}");
-            }
-
-            progress?.Report(("OptiScaler installed!", 100));
+            progress?.Report((L("OptiScaler installed!"), 100));
             CrashReporter.Log($"[OptiScalerService.InstallAsync] Install complete for {card.GameName}");
 
             return record;
         }
         catch (Exception ex)
         {
-            CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName} — {ex.Message}");
-            progress?.Report(($"Install failed: {ex.Message}", 0));
+            CrashReporter.Log($"[OptiScalerService.InstallAsync] {card.GameName} — {ex.GetType().Name}: {ex.Message}");
+            progress?.Report((L("Install failed: {0}", ex.Message), 0));
+            if (ranV10Hook)
+            {
+                try { V10InstallFailedHook?.Invoke(card); }
+                catch (Exception hookEx) { CrashReporter.Log($"[OptiScalerService.InstallAsync] Plugin restore hook failed — {hookEx.Message}"); }
+            }
+            // Step 4b moved DXVK's DLL out of the root: without OptiScaler there the game would silently
+            // lose DXVK. Once OptiScaler's record is saved its DLL is in place, so the move stands.
+            if (dxvkMove != null && !osRecordSaved)
+                UndoDxvkCoexistMove(card, dxvkMove, recordChanged: true);
             return null;
+        }
+    }
+
+    /// <summary>What step 4b of <see cref="InstallAsync"/> moved, so a failed install can put it back.</summary>
+    internal sealed record DxvkCoexistMove(string DllName, string RootPath, string PluginPath,
+        bool OriginalExisted, bool CreatedOptiScalerDir, bool CreatedPluginsDir);
+
+    /// <summary>
+    /// Plugins folder the build being installed loads same-name DLLs from: &lt;game&gt;\OptiScaler\plugins for
+    /// OptiScaler 10 builds, &lt;game&gt;\plugins for 0.9 (its DLL has no OptiScaler\ path, only "plugins", and
+    /// logs "original dll loaded from plugin folder" for dxgi / d3d12 / winmm / version …). Used before the
+    /// files are copied, when <see cref="GetPluginsDir"/> can't tell yet.
+    /// </summary>
+    internal static string PluginsDirForBuild(string gameDir, bool os10Build) =>
+        os10Build ? Path.Combine(gameDir, "OptiScaler", "plugins") : Path.Combine(gameDir, "plugins");
+
+    /// <summary>
+    /// Moves DXVK's root <paramref name="dllName"/> into the plugins folder of the build being installed
+    /// (install step 4b, <see cref="PluginsDirForBuild"/>). Only an OptiScaler 10 build gets an OptiScaler\
+    /// folder. Null (nothing moved) when that folder already holds a file of this name that isn't DXVK: the
+    /// root plugins folder can be the game's, and its files are never replaced.
+    /// </summary>
+    internal static DxvkCoexistMove? MoveDxvkToPluginsDir(string gameDir, string dllName, bool os10Build)
+    {
+        var rootPath      = Path.Combine(gameDir, dllName);
+        var pluginsFolder = PluginsDirForBuild(gameDir, os10Build);
+        var pluginPath    = Path.Combine(pluginsFolder, dllName);
+        if (!DxvkService.CanWritePluginCopy(pluginPath)) return null;
+        var osDir         = Path.Combine(gameDir, "OptiScaler");
+        bool createdOsDir      = os10Build && !Directory.Exists(osDir);
+        bool createdPluginsDir = !Directory.Exists(pluginsFolder);
+        bool originalExisted   = File.Exists(rootPath + ".original");
+        Directory.CreateDirectory(pluginsFolder);
+        File.Move(rootPath, pluginPath, overwrite: true);
+        return new DxvkCoexistMove(dllName, rootPath, pluginPath, originalExisted, createdOsDir, createdPluginsDir);
+    }
+
+    /// <summary>
+    /// Undoes <see cref="MoveDxvkToPluginsDir"/> (either plugins folder): DXVK's DLL goes back into the root, replacing what
+    /// this install copied there after the move (the name was free then), and the 0-byte sentinel step 5
+    /// wrote for that copy is removed. Folders the move created are removed when empty.
+    /// False (nothing changed) when the moved file is no longer in the plugins folder.
+    /// </summary>
+    internal static bool UndoDxvkCoexistMoveFiles(DxvkCoexistMove m)
+    {
+        if (!File.Exists(m.PluginPath)) return false;
+        File.Move(m.PluginPath, m.RootPath, overwrite: true);
+        var sentinel = m.RootPath + ".original";
+        if (!m.OriginalExisted && File.Exists(sentinel) && new FileInfo(sentinel).Length == 0)
+            File.Delete(sentinel);
+        var pluginsFolder = Path.GetDirectoryName(m.PluginPath)!;
+        if (m.CreatedPluginsDir && Directory.Exists(pluginsFolder) && !Directory.EnumerateFileSystemEntries(pluginsFolder).Any())
+            Directory.Delete(pluginsFolder);
+        var osDir = Path.GetDirectoryName(pluginsFolder)!;
+        if (m.CreatedOptiScalerDir && Directory.Exists(osDir) && !Directory.EnumerateFileSystemEntries(osDir).Any())
+            Directory.Delete(osDir);
+        return true;
+    }
+
+    /// <summary>Failure path of <see cref="InstallAsync"/>: puts DXVK's DLL back and, when step 4b saved it, its record.</summary>
+    private void UndoDxvkCoexistMove(GameCardViewModel card, DxvkCoexistMove move, bool recordChanged)
+    {
+        try
+        {
+            if (!UndoDxvkCoexistMoveFiles(move))
+            {
+                CrashReporter.Log($"[OptiScalerService.UndoDxvkCoexistMove] {card.GameName}: DXVK '{move.DllName}' is no longer in '{move.PluginPath}' — nothing to move back");
+                return;
+            }
+            CrashReporter.Log($"[OptiScalerService.UndoDxvkCoexistMove] {card.GameName}: moved DXVK '{move.DllName}' back to the game folder (install failed)");
+            if (!recordChanged) return;
+            var dxvkService = _dxvkServiceLazy.Value;
+            var dxvkRecord = dxvkService.FindRecord(card.GameName, card.InstallPath);
+            if (dxvkRecord == null) return;
+            dxvkRecord.PluginFolderDlls.RemoveAll(d => d.Equals(move.DllName, StringComparison.OrdinalIgnoreCase));
+            if (!dxvkRecord.InstalledDlls.Contains(move.DllName, StringComparer.OrdinalIgnoreCase))
+                dxvkRecord.InstalledDlls.Add(move.DllName);
+            dxvkRecord.InOptiScalerPlugins = dxvkRecord.PluginFolderDlls.Count > 0;
+            if (dxvkService is DxvkService dxvkSvc)
+                dxvkSvc.SaveRecordPublic(dxvkRecord);
+            if (card.DxvkRecord != null) card.DxvkRecord = dxvkRecord;
+            CrashReporter.Log($"[OptiScalerService.UndoDxvkCoexistMove] {card.GameName}: DXVK record restored");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[OptiScalerService.UndoDxvkCoexistMove] {card.GameName}: couldn't move DXVK '{move.DllName}' back — {ex.Message}");
         }
     }
 
@@ -427,36 +822,85 @@ public partial class OptiScalerService
             var gameDir = card.InstallPath;
 
             // ── 1. Delete all OptiScaler files and restore originals ─────────
-            // Determine which files were deployed by checking the staging folder
-            // Use the variant-appropriate staging dir if available
+            // Prefer rhi_install.txt (game-folder manifest) for the file/folder list —
+            // it records exactly what was deployed at install time, independent of whether
+            // the staging folder is present or has since been updated to a different version.
+            // Fall back to scanning the staging folder if no manifest exists (legacy installs).
             var record0 = _auxInstaller.FindRecord(card.GameName, gameDir, AddonType);
             var installedVariant = record0?.OsVariant ?? "Stable";
-            var effectiveStagingDir = installedVariant == "Nightly" && IsStagingReadyNightly
-                ? NightlyStagingDir
-                : (IsStagingReady ? StagingDir : null);
 
-            var stagingFiles = effectiveStagingDir != null
-                ? Directory.GetFiles(effectiveStagingDir, "*", SearchOption.TopDirectoryOnly)
-                : Array.Empty<string>();
-            var stagingDirs = effectiveStagingDir != null
-                ? Directory.GetDirectories(effectiveStagingDir)
-                : Array.Empty<string>();
-            var deployedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var gameManifest = RhiInstallManifest.Read(gameDir, out var manifestStatus);
+            if (manifestStatus is RhiInstallManifest.ReadStatus.Unreadable or RhiInstallManifest.ReadStatus.Corrupt)
+                CrashReporter.Log($"[OptiScalerService.Uninstall] rhi_install.txt is {manifestStatus} for {card.GameName} — only files with a .original backup are removed, shared DLSS files are kept");
+            var deployedFileNames  = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deployedFolderNames = new List<string>();
 
-            foreach (var stagingFile in stagingFiles)
+            // A manifest without OptiScaler's file list (only shared-file owners, e.g. an install that failed
+            // before writing it) would delete nothing: use the staging scan instead.
+            if (gameManifest != null && gameManifest.Files.Count > 0)
             {
-                var fileName = Path.GetFileName(stagingFile);
-                if (fileName.Equals("version.txt", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (fileName.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase))
-                    continue; // handled separately below (renamed on deploy)
-                if (fileName.Equals(IniFileName, StringComparison.OrdinalIgnoreCase))
-                    continue; // handled separately below
-                deployedFileNames.Add(fileName);
+                // ── Manifest path (preferred) ────────────────────────────────
+                // Remove the main DLL and INI from the file list — they are handled
+                // explicitly in the steps below, not through the generic file loop.
+                foreach (var fn in gameManifest.Files)
+                {
+                    if (fn.Equals(IniFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals(gameManifest.InstalledAs, StringComparison.OrdinalIgnoreCase)) continue;
+                    deployedFileNames.Add(fn);
+                }
+                foreach (var dn in gameManifest.Folders)
+                    deployedFolderNames.Add(dn);
+                CrashReporter.Log($"[OptiScalerService.Uninstall] Using rhi_install.txt manifest for {card.GameName} (v{gameManifest.Version} {gameManifest.Variant})");
+            }
+            else
+            {
+                // ── Staging-scan fallback (legacy installs without manifest) ─
+                CrashReporter.Log($"[OptiScalerService.Uninstall] No OptiScaler file list in rhi_install.txt for {card.GameName} — falling back to staging dir scan");
+                var effectiveStagingDir = (installedVariant == "F5"     && IsStagingReadyF5)     ? F5StagingDir
+                    : (installedVariant == "DlssNr"  && IsStagingReadyDlssNr)  ? DlssNrStagingDir
+                    : (installedVariant == "Nightly" && IsStagingReadyNightly) ? NightlyStagingDir
+                    : (IsStagingReady ? StagingDir : null);
+
+                if (effectiveStagingDir != null)
+                {
+                    foreach (var stagingFile in Directory.GetFiles(effectiveStagingDir, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        var fileName = Path.GetFileName(stagingFile);
+                        if (fileName.Equals("version.txt", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (fileName.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (fileName.Equals(IniFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (fileName.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".sh", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                            || fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+                            || fileName.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
+                            || fileName.StartsWith("!!", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        deployedFileNames.Add(fileName);
+                    }
+                    foreach (var stagingSubDir in Directory.GetDirectories(effectiveStagingDir))
+                    {
+                        var dn = Path.GetFileName(stagingSubDir);
+                        if (dn.Equals("Licenses", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (dn.Equals("redist",   StringComparison.OrdinalIgnoreCase)) continue;
+                        if (dn.Equals("docs",     StringComparison.OrdinalIgnoreCase)) continue;
+                        if (IsRhiStagingDataDir(dn)) continue; // RHI data in the stable staging folder
+                        deployedFolderNames.Add(dn);
+                    }
+                }
+                // Always clean up plugins/ regardless — OptiPatcher lives there
+                if (!deployedFolderNames.Contains("plugins", StringComparer.OrdinalIgnoreCase))
+                    deployedFolderNames.Add("plugins");
             }
 
             // Delete the renamed OptiScaler DLL
+            // Priority: card VM state → game manifest → aux_installed.json record
             var installedDll = card.OsInstalledFile;
+            if (string.IsNullOrEmpty(installedDll))
+                installedDll = gameManifest?.InstalledAs;
             if (string.IsNullOrEmpty(installedDll))
             {
                 var record = _auxInstaller.FindRecord(card.GameName, gameDir, AddonType);
@@ -472,6 +916,26 @@ public partial class OptiScalerService
                 rsRestoreTarget = ResolveReShadeFilename(card);
             }
 
+            // DXVK moved its DLL of this name into OptiScaler's plugins folder (OptiScaler\plugins on 10
+            // builds, <game>\plugins on 0.9) when OptiScaler was installed (coexistence); step 4c moves it
+            // back into the root, so the name must be left free for it.
+            bool dxvkReclaims = false;
+            bool keepOriginalForDxvk = false;
+            if (!string.IsNullOrEmpty(installedDll))
+            {
+                try
+                {
+                    var dxvkRec = _dxvkServiceLazy.Value.FindRecord(card.GameName, gameDir);
+                    dxvkReclaims = dxvkRec != null
+                        && dxvkRec.PluginFolderDlls.Contains(installedDll, StringComparer.OrdinalIgnoreCase)
+                        && DxvkService.FindPluginCopy(gameDir, installedDll) != null;
+                }
+                catch (Exception dxvkEx)
+                {
+                    CrashReporter.Log($"[OptiScalerService.Uninstall] DXVK record check failed — {dxvkEx.Message}");
+                }
+            }
+
             if (!string.IsNullOrEmpty(installedDll))
             {
                 var dllPath = Path.Combine(gameDir, installedDll);
@@ -480,30 +944,41 @@ public partial class OptiScalerService
                     File.Delete(dllPath);
                     CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted OptiScaler DLL: {dllPath}");
 
-                    // Only restore the .original if ReShade won't be renamed to this filename
-                    if (rsRestoreTarget == null
-                        || !installedDll.Equals(rsRestoreTarget, StringComparison.OrdinalIgnoreCase))
+                    bool rsReclaims = rsRestoreTarget != null
+                        && installedDll.Equals(rsRestoreTarget, StringComparison.OrdinalIgnoreCase);
+                    if (!rsReclaims && !dxvkReclaims)
                     {
                         RestoreOriginalIfExists(dllPath);
                     }
                     else
                     {
-                        // Delete the .original backup so it doesn't get restored later
-                        // when ReShade is uninstalled (AuxInstallService.RestoreForeignDll)
+                        // ReShade (step 5) or DXVK (step 4c) takes this name back, so the backup isn't
+                        // restored now. A 0-byte sentinel is OptiScaler's own ("nothing was here") and
+                        // goes. A real backup (e.g. Special K / ENB, or the game's DLL that DXVK backed
+                        // up) stays for ReShade's / DXVK's uninstall to restore.
+                        var claimer = rsReclaims ? "ReShade" : "DXVK";
                         var originalPath = dllPath + ".original";
                         if (File.Exists(originalPath))
                         {
-                            try
+                            if (KeepsBackupForReclaim(new FileInfo(originalPath).Length))
                             {
-                                File.Delete(originalPath);
-                                CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted stale backup '{Path.GetFileName(originalPath)}' — ReShade will claim '{installedDll}'");
+                                keepOriginalForDxvk = !rsReclaims;
+                                CrashReporter.Log($"[OptiScalerService.Uninstall] Kept backup '{Path.GetFileName(originalPath)}' — {claimer} will claim '{installedDll}' and restores it on its uninstall");
                             }
-                            catch (Exception delEx)
+                            else
                             {
-                                CrashReporter.Log($"[OptiScalerService.Uninstall] Failed to delete backup — {delEx.Message}");
+                                try
+                                {
+                                    File.Delete(originalPath);
+                                    CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted sentinel '{Path.GetFileName(originalPath)}' — {claimer} will claim '{installedDll}'");
+                                }
+                                catch (Exception delEx) when (delEx is IOException or UnauthorizedAccessException)
+                                {
+                                    CrashReporter.Log($"[OptiScalerService.Uninstall] Failed to delete sentinel — {delEx.Message}");
+                                }
                             }
                         }
-                        CrashReporter.Log($"[OptiScalerService.Uninstall] Skipping .original restore for '{installedDll}' — ReShade will claim this filename");
+                        CrashReporter.Log($"[OptiScalerService.Uninstall] Skipping .original restore for '{installedDll}' — {claimer} will claim this filename");
                     }
                 }
             }
@@ -516,57 +991,103 @@ public partial class OptiScalerService
                 CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {IniFileName}");
             }
 
-            // ── 2b. Delete deployed nvngx_dlss.dll and restore original ─────
-            var gameDlssPath = Path.Combine(gameDir, DlssDllFileName);
-            if (File.Exists(gameDlssPath))
-            {
-                File.Delete(gameDlssPath);
-                CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {DlssDllFileName}");
-                RestoreOriginalIfExists(gameDlssPath);
-            }
+            // ── 2b–2d. nvngx_dlss / dlssd / dlssg: release only the copies OptiScaler placed ──
+            // The game's own DLSS DLLs (no .original, or owned by another component) are left alone.
+            bool manifestTrusted = manifestStatus is RhiInstallManifest.ReadStatus.Ok or RhiInstallManifest.ReadStatus.Missing;
+            ReleaseSharedDll(gameDir, DlssDllFileName,  gameManifest, manifestTrusted);
+            ReleaseSharedDll(gameDir, DlssdDllFileName, gameManifest, manifestTrusted);
+            ReleaseSharedDll(gameDir, DlssgDllFileName, gameManifest, manifestTrusted);
 
-            // ── 2c. Delete deployed nvngx_dlssd.dll and restore original ────
-            var gameDlssdPath = Path.Combine(gameDir, DlssdDllFileName);
-            if (File.Exists(gameDlssdPath))
+            // ── 2e. DlssNr/F5 variant: delete nvngx_dlssnr.dll + forwarder, restore originals ──
+            // Only run for DlssNr/F5 variants — for Stable/Nightly, nvngx_dlssnr.dll was not
+            // deployed by OptiScaler and may belong to the NR section (ShortFuse/DLSS5 Tool).
+            // Also skip if NR section currently owns the file (nrMethod set in manifest).
+            bool isDlssNrOrF5Uninstall = installedVariant.Equals("DlssNr", StringComparison.OrdinalIgnoreCase)
+                                       || installedVariant.Equals("F5", StringComparison.OrdinalIgnoreCase)
+                                       // A custom build that needed the NR DLL lists it in rhi_install.txt
+                                       || ((OsVariants.IsCustom(installedVariant) || OsVariants.IsFork(installedVariant))
+                                           && gameManifest?.Files?.Contains("nvngx_dlssnr.dll", StringComparer.OrdinalIgnoreCase) == true);
+            if (isDlssNrOrF5Uninstall && string.IsNullOrEmpty(gameManifest?.NrMethod))
             {
-                File.Delete(gameDlssdPath);
-                CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {DlssdDllFileName}");
-                RestoreOriginalIfExists(gameDlssdPath);
+                ReleaseSharedDll(gameDir, "nvngx_dlssnr.dll", gameManifest, manifestTrusted);
+                // F5 also deploys the forwarder — clean it up
+                if (installedVariant.Equals("F5", StringComparison.OrdinalIgnoreCase))
+                {
+                    var gameForwarderPath = Path.Combine(gameDir, DlssNrForwarderName);
+                    if (File.Exists(gameForwarderPath) || File.Exists(gameForwarderPath + ".original"))
+                    {
+                        if (File.Exists(gameForwarderPath)) File.Delete(gameForwarderPath);
+                        CrashReporter.Log("[OptiScalerService.Uninstall] Deleted nvngx.dll_dlssnr.dll (F5 variant)");
+                        RestoreOriginalIfExists(gameForwarderPath);
+                    }
+                }
             }
-
-            // ── 2d. Delete deployed nvngx_dlssg.dll and restore original ────
-            var gameDlssgPath = Path.Combine(gameDir, DlssgDllFileName);
-            if (File.Exists(gameDlssgPath))
+            else if (isDlssNrOrF5Uninstall && !string.IsNullOrEmpty(gameManifest?.NrMethod))
             {
-                File.Delete(gameDlssgPath);
-                CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {DlssgDllFileName}");
-                RestoreOriginalIfExists(gameDlssgPath);
+                CrashReporter.Log($"[OptiScalerService.Uninstall] Skipping nvngx_dlssnr.dll — NR section owns it (nrMethod={gameManifest!.NrMethod})");
             }
 
             // ── 3. Delete all other deployed files ───────────────────────────
+            // When using the manifest file list (gameManifest != null), trust it — those files
+            // were recorded at install time. When falling back to staging scan, only delete
+            // files that have a .original sentinel (i.e. RHI placed them), to avoid deleting
+            // game-original files that happen to share a name with a staging file.
+            bool requireSentinelForDelete = gameManifest == null;
+            // If NR section owns nvngx_dlssnr.dll (nrMethod is set), skip it here — step 2e
+            // already handles the DlssNr case, and non-DlssNr variants must never touch it.
+            bool nrOwnesDlssNr = !string.IsNullOrEmpty(gameManifest?.NrMethod);
+            // These files are handled explicitly in steps 2b–2e — skip them in the generic loop
+            // to avoid double-deletion (restore then immediately re-delete).
+            var explicitlyHandled = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                DlssDllFileName,   // nvngx_dlss.dll  — step 2b
+                DlssdDllFileName,  // nvngx_dlssd.dll — step 2c
+                DlssgDllFileName,  // nvngx_dlssg.dll — step 2d
+                "nvngx_dlssnr.dll" // step 2e or NR-owned
+            };
             foreach (var fileName in deployedFileNames)
             {
+                // Skip files handled by dedicated steps above
+                if (explicitlyHandled.Contains(fileName)) continue;
+
                 var filePath = Path.Combine(gameDir, fileName);
-                if (File.Exists(filePath))
+                if (!File.Exists(filePath)) continue;
+
+                // Staging-scan fallback: only delete if RHI placed it (sentinel exists)
+                if (requireSentinelForDelete && !File.Exists(filePath + ".original"))
                 {
-                    File.Delete(filePath);
-                    CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {fileName}");
-                    RestoreOriginalIfExists(filePath);
+                    CrashReporter.Log($"[OptiScalerService.Uninstall] Skipping '{fileName}' — no sentinel, not placed by RHI (staging scan fallback)");
+                    continue;
                 }
+
+                File.Delete(filePath);
+                CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted {fileName}");
+                RestoreOriginalIfExists(filePath);
             }
 
             // ── 3b. Clean up deployed subdirectories ─────────────────────────
-            foreach (var stagingSubDir in stagingDirs)
+            foreach (var dirName in deployedFolderNames)
             {
-                var dirName = Path.GetFileName(stagingSubDir);
                 if (dirName.Equals("Licenses", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (dirName.Equals("docs", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                // saved-inis / ini-reference listed in rhi_install.txt are copies older versions put in the
+                // game folder from RHI's staging folder, so they go too (the staging scan above skips them)
+                // Skip the root plugins\ folder — it's a well-known game-owned directory
+                // (e.g. Cyberpunk 2077 uses plugins\ for CET, RED4ext, etc.).
+                // OptiPatcher.asi in plugins\ is handled safely by step 4b instead.
+                if (dirName.Equals("plugins", StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 var gameSubDir = Path.Combine(gameDir, dirName);
                 if (!Directory.Exists(gameSubDir)) continue;
 
+                // OptiScaler\plugins is cleaned up in steps 4b–4d, after DXVK DLLs are moved back out
+                var osPluginsPrefix = Path.Combine(gameDir, "OptiScaler", "plugins") + Path.DirectorySeparatorChar;
                 foreach (var subFile in Directory.GetFiles(gameSubDir, "*", SearchOption.AllDirectories))
                 {
+                    if (subFile.StartsWith(osPluginsPrefix, StringComparison.OrdinalIgnoreCase)) continue;
                     try
                     {
                         File.Delete(subFile);
@@ -584,7 +1105,7 @@ public partial class OptiScalerService
                     if (Directory.Exists(gameSubDir) && !Directory.EnumerateFileSystemEntries(gameSubDir).Any())
                         Directory.Delete(gameSubDir, recursive: true);
                 }
-                catch { }
+                catch (Exception ex) { CrashReporter.Log($"[OptiScalerService.Uninstall] Failed to remove empty game subfolder — {ex.Message}"); }
             }
 
             var existingRecord = _auxInstaller.FindRecord(card.GameName, gameDir, AddonType);
@@ -597,11 +1118,15 @@ public partial class OptiScalerService
             // ── 4b. Clean up OptiPatcher ─────────────────────────────────────
             try
             {
-                var optiPatcherPath = Path.Combine(gameDir, "plugins", OptiPatcherFileName);
-                if (File.Exists(optiPatcherPath))
+                // OptiScaler\plugins (OptiScaler 10 builds) and plugins\ (0.9 stable, or older RHI)
+                foreach (var dir in new[] { Path.Combine(gameDir, "OptiScaler", "plugins"), Path.Combine(gameDir, "plugins") })
                 {
-                    File.Delete(optiPatcherPath);
-                    CrashReporter.Log("[OptiScalerService.Uninstall] Deleted OptiPatcher.asi from plugins folder");
+                    var optiPatcherPath = Path.Combine(dir, OptiPatcherFileName);
+                    if (File.Exists(optiPatcherPath))
+                    {
+                        File.Delete(optiPatcherPath);
+                        CrashReporter.Log($"[OptiScalerService.Uninstall] Deleted OptiPatcher.asi from '{Path.GetRelativePath(gameDir, dir)}'");
+                    }
                 }
 
                 var pluginsDir = Path.Combine(gameDir, "plugins");
@@ -623,23 +1148,29 @@ public partial class OptiScalerService
                 var dxvkRecord = dxvkService.FindRecord(card.GameName, gameDir);
                 if (dxvkRecord != null && dxvkRecord.PluginFolderDlls.Count > 0)
                 {
-                    var osPluginsFolder = Path.Combine(gameDir, "OptiScaler", "plugins");
                     var dllsToMove = new List<string>(dxvkRecord.PluginFolderDlls);
 
                     foreach (var dll in dllsToMove)
                     {
-                        var srcPath = Path.Combine(osPluginsFolder, dll);
-                        var destPath = Path.Combine(gameDir, dll);
+                        // OptiScaler\plugins (10 builds) or <game>\plugins (0.9; only a DXVK file there)
+                        var srcPath = DxvkService.FindPluginCopy(gameDir, dll);
+                        var destPath = FileHelper.SafeCombine(gameDir, dll);
 
-                        if (File.Exists(srcPath))
+                        if (srcPath != null && destPath != null)
                         {
                             File.Move(srcPath, destPath, overwrite: true);
-                            CrashReporter.Log($"[OptiScalerService.Uninstall] Moved DXVK '{dll}' back to game root (OptiScaler removed)");
+                            CrashReporter.Log($"[OptiScalerService.Uninstall] Moved DXVK '{dll}' back to game root from {Path.GetRelativePath(gameDir, Path.GetDirectoryName(srcPath)!)} (OptiScaler removed)");
+                            DxvkService.RemoveEmptyRootPlugins(gameDir, srcPath);
 
                             // Update the DxvkInstalledRecord
                             dxvkRecord.PluginFolderDlls.Remove(dll);
                             if (!dxvkRecord.InstalledDlls.Contains(dll))
                                 dxvkRecord.InstalledDlls.Add(dll);
+                            // A real .original under this name (kept in step 1) is now DXVK's to restore
+                            if (keepOriginalForDxvk
+                                && dll.Equals(installedDll, StringComparison.OrdinalIgnoreCase)
+                                && !dxvkRecord.BackedUpFiles.Contains(dll, StringComparer.OrdinalIgnoreCase))
+                                dxvkRecord.BackedUpFiles.Add(dll);
                         }
                     }
 
@@ -657,6 +1188,14 @@ public partial class OptiScalerService
             // Done after DXVK restore so any DLLs in OptiScaler/plugins/ are
             // moved back to the game root before the folder is deleted.
             var optiScalerSubDir = Path.Combine(gameDir, "OptiScaler");
+
+            // Components loaded as OptiScaler plugins (Universal MFG Unlocker) move back out first
+            if (Directory.Exists(Path.Combine(optiScalerSubDir, "plugins")))
+            {
+                try { BeforeOptiScalerFolderRemovedHook?.Invoke(card); }
+                catch (Exception hookEx) { CrashReporter.Log($"[OptiScalerService.Uninstall] Plugin move-out hook failed — {hookEx.Message}"); }
+            }
+
             if (Directory.Exists(optiScalerSubDir))
             {
                 try
@@ -727,6 +1266,11 @@ public partial class OptiScalerService
             card.OsInstalledFile = null;
             card.OsInstalledVersion = null;
 
+            // ── 7. Clear OptiScaler's part of rhi_install.txt ────────────────
+            // Other components' data stays; the file goes only when nothing is left in it.
+            RhiInstallManifest.Update(gameDir, m => m == null ? null : ClearOptiScalerFields(m),
+                "OptiScalerService.Uninstall", deleteIfEmpty: true);
+
             CrashReporter.Log($"[OptiScalerService.Uninstall] Uninstall complete for {card.GameName}");
         }
         catch (Exception ex)
@@ -735,40 +1279,194 @@ public partial class OptiScalerService
         }
     }
 
+    /// <summary>
+    /// The game's chosen DLSS NR runtime (OptiScaler ⚙ › NR Runtime), set by MainViewModel.
+    /// Returns "" for "newest". Without it, the newest runtime is used.
+    /// </summary>
+    public static Func<GameCardViewModel, string>? NrRuntimeProvider { get; set; }
+
+    /// <summary>The cached nvngx_dlssnr.dll to deploy for this game: its chosen runtime, else the newest.</summary>
+    private async Task<string?> GetNrRuntimeForAsync(GameCardViewModel card)
+    {
+        var svc = _dlssStreamlineServiceLazy.Value;
+        var chosen = NrRuntimeProvider?.Invoke(card);
+        if (!string.IsNullOrEmpty(chosen))
+        {
+            var specific = await svc.EnsureSpecificDlssnrCachedAsync(chosen).ConfigureAwait(false);
+            if (specific != null) return specific;
+            CrashReporter.Log($"[OptiScalerService.GetNrRuntimeForAsync] {card.GameName}: runtime {chosen} not available — using newest");
+        }
+        return await svc.EnsureNewestDlssnrCachedAsync().ConfigureAwait(false);
+    }
+
     /// <inheritdoc />
     public async Task UpdateAsync(
         GameCardViewModel card,
-        IProgress<(string message, double percent)>? progress = null)
+        IProgress<(string message, double percent)>? progress = null,
+        string? variantHint = null,
+        string? nightlyBuildHint = null)
     {
         try
         {
-            progress?.Report(("Preparing OptiScaler update...", 5));
+            progress?.Report((L("Preparing OptiScaler update..."), 5));
 
             // ── Read variant from tracking record ─────────────────────────
             var record = _auxInstaller.FindRecord(card.GameName, card.InstallPath, AddonType);
-            var variant = record?.OsVariant ?? "Stable";
+            var variant = record?.OsVariant ?? variantHint ?? "Stable";
+            CrashReporter.Log($"[OptiScalerService.UpdateAsync] {card.GameName}: record.OsVariant={record?.OsVariant ?? "(null)"}, variantHint={variantHint ?? "(null)"}, effective={variant}");
             bool isNightly = variant.Equals("Nightly", StringComparison.OrdinalIgnoreCase);
-            var effectiveStagingDir = isNightly ? NightlyStagingDir : StagingDir;
-
-            // ── 1. Force re-download staging to get the latest version ────
-            bool hasUpdate = isNightly ? HasUpdateNightly : HasUpdate;
-            if (hasUpdate)
+            bool isDlssNr  = variant.Equals("DlssNr",  StringComparison.OrdinalIgnoreCase);
+            bool isF5      = variant.Equals("F5",      StringComparison.OrdinalIgnoreCase);
+            bool isDlssNrOrF5 = isDlssNr || isF5;
+            // Custom build (OsCustomBuildService): a fixed copy, never updated, staged in its own folder
+            bool isCustom = OsVariants.IsCustom(variant);
+            var customBuild = isCustom ? OsCustomBuildService.Get(variant) : null;
+            if (isCustom && customBuild == null)
             {
-                CrashReporter.Log($"[OptiScalerService.UpdateAsync] Update available ({variant}) — clearing staging for fresh download");
-                if (isNightly) ClearNightlyStaging(); else ClearStaging();
+                CrashReporter.Log($"[OptiScalerService] {card.GameName}: custom build {variant} no longer exists — aborting");
+                progress?.Report((L("This custom OptiScaler build was removed. Pick another version in the OptiScaler settings."), 0));
+                return;
+            }
+            // Recommended fork (manifest osForks, OsForkService): downloaded / updated from its GitHub releases
+            bool isFork = OsVariants.IsFork(variant);
+            var fork = isFork ? OsForkService.Get(variant) : null;
+            if (isFork && fork == null)
+            {
+                CrashReporter.Log($"[OptiScalerService] {card.GameName}: fork {variant} is no longer listed — aborting");
+                progress?.Report((L("This OptiScaler fork is no longer available. Pick another version in the OptiScaler settings."), 0));
+                return;
+            }
+            // A game pinned to a release of Stable / DLSS NR / F5 / a fork (OptiScaler ⚙ › Release). The pin
+            // shares the per-game OsNightlyBuild value; an 8-digit nightly date left from an old Nightly pin isn't one.
+            bool isPinned = !isNightly && !string.IsNullOrEmpty(nightlyBuildHint)
+                && !(nightlyBuildHint!.Length == 8 && nightlyBuildHint.All(char.IsDigit))
+                && OsReleaseService.SupportsPinning(variant);
+            bool isFixedDir = isCustom || isFork || isPinned; // staged in its own folder, no built-in update flags
+            bool isOs10Build = isNightly || isDlssNrOrF5 || customBuild?.IsOs10 == true || fork?.IsOs10 == true;
+            bool needsNrDll  = isDlssNrOrF5 || customBuild?.NeedsNrDll == true || fork?.NeedsNrDll == true;
+
+            // For nightly: use the pinned build dir if specified, otherwise the latest staged build
+            string effectiveStagingDir;
+            string? effectiveNightlyBuild = null;
+            if (isNightly)
+            {
+                effectiveNightlyBuild = !string.IsNullOrEmpty(nightlyBuildHint) ? nightlyBuildHint : GetLatestStagedNightlyBuild();
+                effectiveStagingDir = effectiveNightlyBuild != null
+                    ? GetNightlyBuildDir(effectiveNightlyBuild)
+                    : NightlyStagingDir; // fallback (triggers re-download below)
+            }
+            else if (isPinned)
+            {
+                effectiveStagingDir = await OsReleaseService.EnsurePinnedAsync(variant, nightlyBuildHint!, progress, CancellationToken.None) ?? "";
+                if (effectiveStagingDir.Length == 0)
+                {
+                    CrashReporter.Log($"[OptiScalerService] {card.GameName}: pinned release {nightlyBuildHint} of {variant} unavailable — aborting");
+                    progress?.Report((L("Release {0} couldn't be downloaded. Pick another in the OptiScaler settings (Release), or Latest.", nightlyBuildHint), 0));
+                    return;
+                }
+                isOs10Build = Directory.Exists(Path.Combine(effectiveStagingDir, "OptiScaler"));
+            }
+            else if (customBuild != null)
+            {
+                effectiveStagingDir = customBuild.Dir;
+            }
+            else if (fork != null)
+            {
+                // Downloads the fork's newest release when it isn't staged or is out of date
+                effectiveStagingDir = await OsForkService.EnsureStagedAsync(variant, progress, CancellationToken.None) ?? fork.Dir;
+                fork = OsForkService.Get(variant) ?? fork;
+                isOs10Build = Directory.Exists(Path.Combine(effectiveStagingDir, "OptiScaler"));
+            }
+            else
+            {
+                effectiveStagingDir = isDlssNrOrF5 ? (isF5 ? F5StagingDir : DlssNrStagingDir) : StagingDir;
             }
 
-            bool stagingReady = isNightly ? IsStagingReadyNightly : IsStagingReady;
+            // ── 1. Force re-download staging to get the latest version ────
+            bool hasUpdate = !isFixedDir && (isF5 ? HasUpdateF5 : isDlssNr ? HasUpdateDlssNr : isNightly ? HasUpdateNightly : HasUpdate);
+            if (hasUpdate && isNightly && effectiveNightlyBuild == null)
+            {
+                // Nothing staged yet: the "staging not ready" step below downloads the latest
+                CrashReporter.Log("[OptiScalerService.UpdateAsync] Nightly update available — will fetch latest");
+            }
+            else if (hasUpdate && isNightly && string.IsNullOrEmpty(nightlyBuildHint))
+            {
+                // Not pinned to a nightly date: stage the newest build before deploying. Before this the
+                // latest *staged* build (an older one) was deployed and the flag cleared, so the update
+                // was offered again on every check and the new nightly never downloaded.
+                var before = effectiveNightlyBuild;
+                CrashReporter.Log($"[OptiScalerService.UpdateAsync] Nightly update available (staged {before}) — downloading");
+                await EnsureNightlyStagingAsync(progress);
+                var after = GetLatestStagedNightlyBuild();
+                if (after == null || string.Equals(before, after, StringComparison.Ordinal))
+                {
+                    CrashReporter.Log($"[OptiScalerService.UpdateAsync] Nightly update couldn't be downloaded — '{card.GameName}' left on {before}");
+                    progress?.Report((L("OptiScaler Nightly update couldn't be downloaded"), 0));
+                    return;
+                }
+                effectiveNightlyBuild = after;
+                effectiveStagingDir = GetNightlyBuildDir(after);
+            }
+            else if (hasUpdate && !isNightly)
+            {
+                // The staged build is kept until the new one has downloaded and extracted: the Ensure*
+                // methods download because HasUpdate* is set, and replace staging only on success
+                var before = isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : StagedVersion;
+                CrashReporter.Log($"[OptiScalerService.UpdateAsync] Update available ({variant}) — downloading");
+                if (isF5) await EnsureF5StagingAsync(progress);
+                else if (isDlssNr) await EnsureDlssNrStagingAsync(progress);
+                else await EnsureStagingAsync(progress);
+                var after = isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : StagedVersion;
+                bool ready = isF5 ? IsStagingReadyF5 : isDlssNr ? IsStagingReadyDlssNr : IsStagingReady;
+                // Still flagged = the newer build wasn't staged (Ensure* clears the flag when staging is the latest)
+                bool stillFlagged = isF5 ? HasUpdateF5 : isDlssNr ? HasUpdateDlssNr : HasUpdate;
+                if (ready && stillFlagged && before != null && string.Equals(before, after, StringComparison.Ordinal))
+                {
+                    // Nothing new to put in the game: leave it as it is
+                    CrashReporter.Log($"[OptiScalerService.UpdateAsync] {variant} update couldn't be downloaded — '{card.GameName}' left on {before}");
+                    progress?.Report((L("OptiScaler {0} update couldn't be downloaded", variant), 0));
+                    return;
+                }
+            }
+
+            bool stagingReady = isFixedDir ? File.Exists(Path.Combine(effectiveStagingDir, "OptiScaler.dll"))
+                : isF5 ? IsStagingReadyF5
+                : isDlssNr ? IsStagingReadyDlssNr
+                : isNightly ? (effectiveNightlyBuild != null ? IsNightlyBuildStaged(effectiveNightlyBuild) : IsStagingReadyNightly)
+                : IsStagingReady;
+            if (isFixedDir && !stagingReady)
+            {
+                CrashReporter.Log($"[OptiScalerService.UpdateAsync] {variant} has no OptiScaler.dll — aborting");
+                progress?.Report((isFork
+                    ? L("This OptiScaler fork couldn't be downloaded. Check your connection (or GitHub token) and try again.")
+                    : L("This custom OptiScaler build is missing its files. Re-import it in Settings."), 0));
+                return;
+            }
             if (!stagingReady)
             {
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] {variant} staging not ready — downloading");
-                if (isNightly) await EnsureNightlyStagingAsync(progress);
+                if (isF5) await EnsureF5StagingAsync(progress);
+                else if (isDlssNr) await EnsureDlssNrStagingAsync(progress);
+                else if (isNightly)
+                {
+                    if (effectiveNightlyBuild != null)
+                        await EnsureNightlyBuildStagingAsync(effectiveNightlyBuild, progress);
+                    else
+                        await EnsureNightlyStagingAsync(progress);
+                    // Re-resolve the effective build and dir after download
+                    effectiveNightlyBuild = GetLatestStagedNightlyBuild();
+                    if (effectiveNightlyBuild != null)
+                        effectiveStagingDir = GetNightlyBuildDir(effectiveNightlyBuild);
+                }
                 else await EnsureStagingAsync(progress);
-                stagingReady = isNightly ? IsStagingReadyNightly : IsStagingReady;
+                stagingReady = isF5 ? IsStagingReadyF5
+                    : isDlssNr ? IsStagingReadyDlssNr
+                    : isNightly ? (effectiveNightlyBuild != null ? IsNightlyBuildStaged(effectiveNightlyBuild) : IsStagingReadyNightly)
+                    : IsStagingReady;
                 if (!stagingReady)
                 {
                     CrashReporter.Log($"[OptiScalerService.UpdateAsync] {variant} staging still not ready after download attempt — aborting");
-                    progress?.Report(($"OptiScaler {variant} staging not available", 0));
+                    progress?.Report((L("OptiScaler {0} staging not available", variant), 0));
                     return;
                 }
             }
@@ -780,11 +1478,15 @@ public partial class OptiScalerService
             if (string.IsNullOrEmpty(installedDll))
             {
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] No installed DLL filename found for {card.GameName} — aborting");
-                progress?.Report(("Update failed: no installed DLL found", 0));
+                progress?.Report((L("Update failed: no installed DLL found"), 0));
                 return;
             }
 
-            progress?.Report(("Updating OptiScaler files...", 20));
+            progress?.Report((L("Updating OptiScaler files..."), 20));
+
+            // Files OptiScaler put in the game folder last time (rhi_install.txt), so a file this build
+            // adds that the game also ships gets a .original backup. Null = unknown (very old install).
+            var prevOsFiles = GetPreviousOsFiles(gameDir);
 
             // ── 3. Clean up old deployed files before deploying new ones ────
             // Delete all previously deployed companion files and subdirectories
@@ -822,10 +1524,15 @@ public partial class OptiScalerService
             {
                 var dirName = Path.GetFileName(stagingSubDirPath);
                 if (dirName.Equals("Licenses", StringComparison.OrdinalIgnoreCase)) continue;
+                if (dirName.Equals("redist",   StringComparison.OrdinalIgnoreCase)) continue;
+                if (dirName.Equals("docs",     StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsRhiStagingDataDir(dirName)) continue; // RHI data in the stable staging folder
                 var gameSubDir = Path.Combine(gameDir, dirName);
                 if (Directory.Exists(gameSubDir))
                 {
-                    try { Directory.Delete(gameSubDir, recursive: true); CrashReporter.Log($"[OptiScalerService.UpdateAsync] Removed old subdir: {dirName}"); }
+                    // Keep OptiScaler\plugins (OptiPatcher, DXVK coexistence DLLs, other plugins) and
+                    // OptiScaler\custom (custom upscaler / frame generation providers such as ANR FG)
+                    try { DeleteDirKeepingPlugins(gameSubDir); CrashReporter.Log($"[OptiScalerService.UpdateAsync] Cleared old subdir (plugins and custom kept): {dirName}"); }
                     catch (Exception ex) { CrashReporter.Log($"[OptiScalerService.UpdateAsync] Failed to remove subdir {dirName} — {ex.Message}"); }
                 }
             }
@@ -839,11 +1546,19 @@ public partial class OptiScalerService
 
                 if (fileName.Equals("version.txt", StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (fileName.Equals("available_builds.json", StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-                // Skip installer scripts, READMEs, and license files — not needed in game folder
+                // Skip non-game files: scripts, docs, executables, licence files
                 if (fileName.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
                     || fileName.EndsWith(".sh", StringComparison.OrdinalIgnoreCase)
-                    || fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    || fileName.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+                    || fileName.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("!!", StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 if (fileName.Equals(IniFileName, StringComparison.OrdinalIgnoreCase))
@@ -855,20 +1570,31 @@ public partial class OptiScalerService
                 else
                     destPath = Path.Combine(gameDir, fileName);
 
-                // During updates, never create .original backups — these files are from
-                // the previous OptiScaler version, not game originals. Only fresh installs
-                // should create backups.
+                // Files from the previous OptiScaler version are overwritten as they are; a file this
+                // build adds that the game ships is backed up first (restored on uninstall).
+                PrepareUpdateTarget(destPath, fileName.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase) ? installedDll : fileName, prevOsFiles,
+                    isOsDll: fileName.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase));
                 File.Copy(stagingFile, destPath, overwrite: true);
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] Replaced {fileName}");
             }
 
             // ── Deploy subdirectories from staging (e.g. D3D12_Optiscaler) ──
+            RemoveCopiedRhiDataDirs(card.InstallPath); // rhi_install.txt is rewritten below without them
             foreach (var stagingSubDir in Directory.GetDirectories(effectiveStagingDir))
             {
                 var dirName = Path.GetFileName(stagingSubDir);
 
                 // Skip Licenses folder — not needed in game folder
                 if (dirName.Equals("Licenses", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (dirName.Equals("redist", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (dirName.Equals("docs", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (IsRhiStagingDataDir(dirName)) // RHI data in the stable staging folder (saved-inis, ini-reference)
+                    continue;
+                // Skip dated nightly build subfolders (8-digit names) — staging-only, not game content
+                if (string.IsNullOrEmpty(dirName) || (dirName.Length == 8 && dirName.All(char.IsDigit)))
                     continue;
 
                 var destSubDir = Path.Combine(gameDir, dirName);
@@ -929,13 +1655,16 @@ public partial class OptiScalerService
             {
                 CrashReporter.Log("[OptiScalerService.UpdateAsync] Preserved existing OptiScaler.ini (no staged INI available)");
             }
+            OsIniEditor.SaveReferenceIni(gameDir, stagedIniPath);
 
             // ── 4b. Update nvngx_dlss.dll in game folder if staged ──────────
             var stagedDlssUpdate = GetStagedDlssPath();
             if (stagedDlssUpdate != null)
             {
                 var gameDlssUpdate = Path.Combine(gameDir, DlssDllFileName);
+                PrepareUpdateTarget(gameDlssUpdate, DlssDllFileName, prevOsFiles);
                 File.Copy(stagedDlssUpdate, gameDlssUpdate, overwrite: true);
+                RhiInstallManifest.AddSharedFileOwner(gameDir, DlssDllFileName, AddonType);
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] Updated {DlssDllFileName} in game folder");
             }
 
@@ -944,7 +1673,9 @@ public partial class OptiScalerService
             if (stagedDlssdUpdate != null)
             {
                 var gameDlssdUpdate = Path.Combine(gameDir, DlssdDllFileName);
+                PrepareUpdateTarget(gameDlssdUpdate, DlssdDllFileName, prevOsFiles);
                 File.Copy(stagedDlssdUpdate, gameDlssdUpdate, overwrite: true);
+                RhiInstallManifest.AddSharedFileOwner(gameDir, DlssdDllFileName, AddonType);
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] Updated {DlssdDllFileName} in game folder");
             }
 
@@ -953,35 +1684,143 @@ public partial class OptiScalerService
             if (stagedDlssgUpdate != null)
             {
                 var gameDlssgUpdate = Path.Combine(gameDir, DlssgDllFileName);
+                PrepareUpdateTarget(gameDlssgUpdate, DlssgDllFileName, prevOsFiles);
                 File.Copy(stagedDlssgUpdate, gameDlssgUpdate, overwrite: true);
+                RhiInstallManifest.AddSharedFileOwner(gameDir, DlssgDllFileName, AddonType);
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] Updated {DlssgDllFileName} in game folder");
             }
 
-            progress?.Report(("Updating tracking record...", 80));
+            // ── 4e. DlssNr / F5: re-deploy nvngx_dlssnr.dll (the runtime picked in the ⚙, else newest).
+            // Left alone when the Neural Rendering section owns it (rhi_install.txt NrMethod).
+            if (needsNrDll && string.IsNullOrEmpty(RhiInstallManifest.Read(gameDir)?.NrMethod))
+            {
+                try
+                {
+                    var cachedNrDll = await GetNrRuntimeForAsync(card);
+                    if (cachedNrDll != null)
+                    {
+                        var gameNrPath = Path.Combine(gameDir, "nvngx_dlssnr.dll");
+                        PrepareUpdateTarget(gameNrPath, "nvngx_dlssnr.dll", prevOsFiles);
+                        File.Copy(cachedNrDll, gameNrPath, overwrite: true);
+                        RhiInstallManifest.AddSharedFileOwner(gameDir, "nvngx_dlssnr.dll", AddonType);
+                        CrashReporter.Log($"[OptiScalerService.UpdateAsync] Updated nvngx_dlssnr.dll in game folder");
+                    }
+                }
+                catch (Exception nrEx)
+                {
+                    CrashReporter.Log($"[OptiScalerService.UpdateAsync] NR runtime update failed — {nrEx.Message}");
+                }
+            }
+
+            progress?.Report((L("Updating tracking record..."), 80));
 
             // ── 5. Update tracking record with new version ───────────────────
             if (record != null)
             {
                 record.InstalledAt = DateTime.UtcNow;
-                // Persist the variant so future reads (BuildCards, UpdateAsync) stay correct
-                record.OsVariant = isNightly ? "Nightly" : null;
+                // Same rule as InstallAsync: Stable is stored as null, every other variant by name
+                record.OsVariant = variant.Equals("Stable", StringComparison.OrdinalIgnoreCase) ? null : variant;
+                record.OsNightlyBuild = isNightly ? effectiveNightlyBuild : isPinned ? nightlyBuildHint : null;
                 _auxInstaller.SaveAuxRecord(record);
                 CrashReporter.Log($"[OptiScalerService.UpdateAsync] Updated tracking record for {card.GameName}");
             }
 
             // ── 6. Update card VM properties ─────────────────────────────────
-            card.OsInstalledVersion = isNightly ? StagedVersionNightly : StagedVersion;
-            card.OsStatus = GameStatus.Installed;
-            if (isNightly) HasUpdateNightly = false; else HasUpdate = false;
+            // The silent auto-updater runs this off the UI thread; card properties are bound to the
+            // UI, so set them on the UI thread (a wrong-thread COMException here used to abort the
+            // update before rhi_install.txt was rewritten, leaving the old version shown).
+            var newOsVersion = isPinned ? nightlyBuildHint! : customBuild != null ? customBuild.Name : fork != null ? (fork.StagedTag ?? fork.Label) : isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? StagedVersionNightly : StagedVersion;
+            RunOnCardThread(card, () =>
+            {
+                card.OsInstalledVersion = newOsVersion;
+                card.OsStatus = GameStatus.Installed;
+            }, "UpdateAsync");
+            if (isFixedDir) { /* custom builds have no update flag; forks clear theirs when staged */ }
+            else if (isF5) HasUpdateF5 = false;
+            else if (isDlssNr) HasUpdateDlssNr = false;
+            else if (isNightly) HasUpdateNightly = false;
+            else HasUpdate = false;
 
-            progress?.Report(("OptiScaler updated!", 100));
+            // ── 7. Rewrite rhi_install.txt with the new version ───────────────
+            // Manifest is rebuilt from the new staging dir so the file list is current.
+            {
+                var updatedVersion = isPinned ? nightlyBuildHint! : customBuild != null ? customBuild.Name : fork != null ? (fork.StagedTag ?? fork.Label) : isF5 ? StagedVersionF5 : isDlssNr ? StagedVersionDlssNr : isNightly ? StagedVersionNightly : StagedVersion;
+                var manifestFiles = new List<string>();
+                var manifestFolders = new List<string>();
+
+                foreach (var stagingFile in Directory.GetFiles(effectiveStagingDir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var fn = Path.GetFileName(stagingFile);
+                    if (fn.Equals("version.txt", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals("available_builds.json", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.Equals(RhiInstallManifest.FileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fn.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".sh", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+                        || fn.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
+                        || fn.StartsWith("!!", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (fn.Equals("OptiScaler.dll", StringComparison.OrdinalIgnoreCase))
+                        manifestFiles.Add(installedDll); // record actual filename on disk
+                    else if (!fn.Equals(IniFileName, StringComparison.OrdinalIgnoreCase))
+                        manifestFiles.Add(fn);
+                }
+                manifestFiles.Add(IniFileName);
+                if (GetStagedDlssPath()  != null) manifestFiles.Add(DlssDllFileName);
+                if (GetStagedDlssdPath() != null) manifestFiles.Add(DlssdDllFileName);
+                if (GetStagedDlssgPath() != null) manifestFiles.Add(DlssgDllFileName);
+                if (needsNrDll) manifestFiles.Add("nvngx_dlssnr.dll");
+                if (isF5 && File.Exists(Path.Combine(effectiveStagingDir, DlssNrForwarderName)))
+                    manifestFiles.Add(DlssNrForwarderName);
+
+                foreach (var stagingSubDir in Directory.GetDirectories(effectiveStagingDir))
+                {
+                    var dn = Path.GetFileName(stagingSubDir);
+                    if (dn.Equals("Licenses", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (dn.Equals("redist",   StringComparison.OrdinalIgnoreCase)) continue;
+                    if (dn.Equals("docs",     StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsRhiStagingDataDir(dn)) continue; // RHI data in the stable staging folder
+                    manifestFolders.Add(dn);
+                }
+                manifestFolders.Add("plugins");
+
+                // Only OptiScaler's fields change (see InstallAsync)
+                if (!RhiInstallManifest.Update(gameDir,
+                        m => SetOptiScalerFields(m, variant, updatedVersion ?? "", installedDll, manifestFiles, manifestFolders),
+                        "OptiScalerService.UpdateAsync"))
+                    CrashReporter.Log($"[OptiScalerService.UpdateAsync] {card.GameName}: rhi_install.txt not updated");
+            }
+
+            progress?.Report((L("OptiScaler updated!"), 100));
             CrashReporter.Log($"[OptiScalerService.UpdateAsync] Update complete for {card.GameName}");
         }
         catch (Exception ex)
         {
-            CrashReporter.Log($"[OptiScalerService.UpdateAsync] {card.GameName} — {ex.Message}");
-            progress?.Report(($"Update failed: {ex.Message}", 0));
+            // Type + stack included: some failures here (e.g. WinUI COM errors) have an empty Message
+            CrashReporter.Log($"[OptiScalerService.UpdateAsync] {card.GameName} — {ex.GetType().Name} (0x{ex.HResult:X8}): {ex.Message}\n{ex.StackTrace}");
+            progress?.Report((L("Update failed: {0}", ex.Message), 0));
         }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="set"/> on the card's UI thread: directly when already there (or when the card
+    /// has no dispatcher), otherwise queued. Card properties are bound to the UI and throw a wrong-thread
+    /// COMException if set from a background thread (silent auto-update).
+    /// </summary>
+    private static void RunOnCardThread(GameCardViewModel card, Action set, string caller)
+    {
+        var dq = card.DispatcherQueue;
+        if (dq == null || dq.HasThreadAccess) { set(); return; }
+        bool queued = dq.TryEnqueue(() =>
+        {
+            try { set(); }
+            catch (Exception ex) { CrashReporter.Log($"[OptiScalerService.{caller}] Card update failed for {card.GameName} — {ex.Message}"); }
+        });
+        if (!queued) CrashReporter.Log($"[OptiScalerService.{caller}] Could not queue card update for {card.GameName} (UI shutting down)");
     }
 
     // ── INI management ────────────────────────────────────────────────────────
@@ -997,6 +1836,12 @@ public partial class OptiScalerService
             ("NVIDIA", true,  "Nightly"),
             ("AMD",    true,  "Nightly"),
             ("AMD",    false, "Nightly"),
+            ("NVIDIA", true,  "DlssNr"),
+            ("AMD",    true,  "DlssNr"),
+            ("AMD",    false, "DlssNr"),
+            ("NVIDIA", true,  "F5"),
+            ("AMD",    true,  "F5"),
+            ("AMD",    false, "F5"),
         };
         foreach (var (gpu, dlss, variant) in configs)
         {
@@ -1018,29 +1863,21 @@ public partial class OptiScalerService
     }
 
     /// <inheritdoc />
-    public void CopyIniToGame(GameCardViewModel card, string? hotkey = null)
+    public void CopyIniToGame(GameCardViewModel card, string? hotkey = null, string gpuType = "NVIDIA", bool dlssInputs = true)
     {
         if (string.IsNullOrEmpty(card.InstallPath)) return;
 
-        // Determine variant from tracking record
+        // Variant from the tracking record ("Nightly", "DlssNr", "F5"; null = Stable)
         var record = _auxInstaller.FindRecord(card.GameName, card.InstallPath, AddonType);
         var variant = record?.OsVariant ?? "Stable";
 
-        // Use global GPU settings to pick the right user INI
-        // (Settings are injected via the service locator pattern — read from global state)
-        // Fall back to nvidia/stable if we can't determine
-        var sourceIni = OsIniPath; // default fallback
-        foreach (var candidate in AllUserIniPaths())
-        {
-            // Pick the one matching the variant
-            bool isNightly = variant.Equals("Nightly", StringComparison.OrdinalIgnoreCase);
-            bool candidateIsNightly = Path.GetFileName(candidate).Contains("_nightly", StringComparison.OrdinalIgnoreCase);
-            if (isNightly == candidateIsNightly && File.Exists(candidate))
-            {
-                sourceIni = candidate;
-                break;
-            }
-        }
+        // Same template the install uses (GPU type + DLSS inputs + variant), then the
+        // variant's NVIDIA template, then the legacy single OptiScaler.ini.
+        var sourceIni = GetUserIniPath(gpuType, dlssInputs, variant);
+        if (!File.Exists(sourceIni))
+            sourceIni = GetUserIniPath("NVIDIA", true, variant);
+        if (!File.Exists(sourceIni))
+            sourceIni = OsIniPath;
 
         if (!File.Exists(sourceIni))
         {
@@ -1065,18 +1902,7 @@ public partial class OptiScalerService
     /// </summary>
     private static void BackupOriginalIfExists(string destPath)
     {
-        if (!File.Exists(destPath)) return;
-        var backupPath = destPath + ".original";
-        if (File.Exists(backupPath)) return; // already backed up from a previous install
-        try
-        {
-            File.Move(destPath, backupPath);
-            CrashReporter.Log($"[OptiScalerService] Backed up original: {Path.GetFileName(destPath)} → {Path.GetFileName(backupPath)}");
-        }
-        catch (Exception ex)
-        {
-            CrashReporter.Log($"[OptiScalerService] Failed to back up '{Path.GetFileName(destPath)}' — {ex.Message}");
-        }
+        AuxInstallService.SentinelBackup(destPath);
     }
 
     /// <summary>
@@ -1085,23 +1911,142 @@ public partial class OptiScalerService
     /// </summary>
     private static void RestoreOriginalIfExists(string filePath)
     {
-        var backupPath = filePath + ".original";
-        if (!File.Exists(backupPath)) return;
-        try
+        AuxInstallService.SentinelRestore(filePath);
+    }
+
+    /// <summary>
+    /// Uninstall: removes or restores a shared DLSS DLL (nvngx_dlss / dlssd / dlssg / dlssnr) only when
+    /// OptiScaler placed it (see <see cref="CanReleaseSharedDll"/>). Goes through the .original sentinel:
+    /// 0-byte = OptiScaler added the file, delete it; non-empty = restore the game's copy.
+    /// OptiScaler's owner entry is cleared when rhi_install.txt is updated at the end of uninstall.
+    /// </summary>
+    private static void ReleaseSharedDll(string gameDir, string fileName, RhiInstallManifest? manifest, bool manifestTrusted)
+    {
+        var path = Path.Combine(gameDir, fileName);
+        bool originalExists = File.Exists(path + ".original");
+        if (!File.Exists(path) && !originalExists) return;
+
+        if (!manifestTrusted)
         {
-            // If the OptiScaler file wasn't deleted (e.g. in-use), don't overwrite it
-            if (File.Exists(filePath))
-            {
-                CrashReporter.Log($"[OptiScalerService] Cannot restore '{Path.GetFileName(filePath)}' — file still exists");
-                return;
-            }
-            File.Move(backupPath, filePath);
-            CrashReporter.Log($"[OptiScalerService] Restored original: {Path.GetFileName(backupPath)} → {Path.GetFileName(filePath)}");
+            CrashReporter.Log($"[OptiScalerService.Uninstall] Keeping {fileName} — rhi_install.txt couldn't be read");
+            return;
         }
-        catch (Exception ex)
+        if (!CanReleaseSharedDll(manifest, fileName, originalExists))
         {
-            CrashReporter.Log($"[OptiScalerService] Failed to restore '{Path.GetFileName(filePath)}' — {ex.Message}");
+            CrashReporter.Log($"[OptiScalerService.Uninstall] Keeping {fileName} — " +
+                (originalExists ? "another component owns it, or OptiScaler didn't deploy it" : "no .original backup (the game's own file, or nothing to restore)"));
+            return;
         }
+        RestoreOriginalIfExists(path);
+        CrashReporter.Log($"[OptiScalerService.Uninstall] Released {fileName}");
+    }
+
+    /// <summary>
+    /// True when OptiScaler placed <paramref name="fileName"/> and may remove it on uninstall:
+    /// a <c>.original</c> backup/sentinel must exist, and rhi_install.txt must list OptiScaler as its only
+    /// owner. Installs from before owner tracking (no owner entry) count when OptiScaler's file list has
+    /// the file; installs from before rhi_install.txt (<paramref name="manifest"/> null) rely on the
+    /// .original alone. Without a .original, the file is the game's own (OptiScaler never copied it).
+    /// </summary>
+    internal static bool CanReleaseSharedDll(RhiInstallManifest? manifest, string fileName, bool originalExists)
+    {
+        if (!originalExists) return false;
+        if (manifest == null) return true;
+        if (manifest.SharedFiles.TryGetValue(fileName, out var owners) && owners.Count > 0)
+            return owners.All(o => o.Equals(AddonType, StringComparison.OrdinalIgnoreCase));
+        return manifest.Files.Contains(fileName, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The root files OptiScaler deployed by its last install / update: rhi_install.txt's file list plus
+    /// the shared files it owns. Null when that can't be known (no OptiScaler entry, or the file can't be read).
+    /// </summary>
+    private static HashSet<string>? GetPreviousOsFiles(string gameDir)
+    {
+        var m = RhiInstallManifest.Read(gameDir, out var status);
+        if (status != RhiInstallManifest.ReadStatus.Ok || m == null
+            || !m.Component.Equals(AddonType, StringComparison.OrdinalIgnoreCase) || m.Files.Count == 0)
+        {
+            CrashReporter.Log($"[OptiScalerService.UpdateAsync] No OptiScaler file list in rhi_install.txt ({status}) — existing files are overwritten without backup");
+            return null;
+        }
+        var set = new HashSet<string>(m.Files, StringComparer.OrdinalIgnoreCase);
+        foreach (var (file, owners) in m.SharedFiles)
+            if (owners.Contains(AddonType, StringComparer.OrdinalIgnoreCase)) set.Add(file);
+        return set;
+    }
+
+    /// <summary>
+    /// UpdateAsync, before copying over <paramref name="destPath"/>: decides whether the file there needs a
+    /// .original backup (see <see cref="UpdateNeedsBackup"/>) and makes it. An absent file gets the 0-byte
+    /// sentinel, so uninstall deletes OptiScaler's copy.
+    /// </summary>
+    private static void PrepareUpdateTarget(string destPath, string fileName, HashSet<string>? prevOsFiles, bool isOsDll = false)
+    {
+        if (!UpdateNeedsBackup(File.Exists(destPath), fileName, prevOsFiles, isOsDll)) return;
+        BackupOriginalIfExists(destPath);
+        if (File.Exists(destPath + ".original") && new FileInfo(destPath + ".original").Length > 0)
+            CrashReporter.Log($"[OptiScalerService.UpdateAsync] Backed up the game's {fileName} before updating");
+    }
+
+    /// <summary>
+    /// True when UpdateAsync must run the sentinel backup before overwriting <paramref name="fileName"/>:
+    /// the file is absent (write the 0-byte sentinel), or it exists and OptiScaler didn't deploy it last
+    /// time (the game's file). Files OptiScaler deployed before, the OptiScaler DLL itself, and files of an
+    /// install with no known file list (<paramref name="prevOsFiles"/> null) are overwritten as they are,
+    /// so OptiScaler's own old copy is never saved as the game's "original".
+    /// </summary>
+    internal static bool UpdateNeedsBackup(bool fileExists, string fileName, HashSet<string>? prevOsFiles, bool isOsDll)
+    {
+        if (!fileExists) return true;
+        if (isOsDll || prevOsFiles == null) return false;
+        return !prevOsFiles.Contains(fileName);
+    }
+
+    /// <summary>
+    /// Uninstall, when ReShade or DXVK takes the OptiScaler DLL's name back: keep a non-empty
+    /// <c>.original</c> (a real backup, restored by that component's uninstall); a 0-byte one is
+    /// OptiScaler's sentinel and is deleted.
+    /// </summary>
+    internal static bool KeepsBackupForReclaim(long originalLength) => originalLength > 0;
+
+    /// <summary>
+    /// Writes OptiScaler's install into <paramref name="m"/> (a new manifest when null), keeping every
+    /// other component's data. OptiScaler stays an owner of the shared files it already owned.
+    /// </summary>
+    internal static RhiInstallManifest SetOptiScalerFields(RhiInstallManifest? m, string variant, string version,
+        string installedAs, List<string> files, List<string> folders)
+    {
+        m ??= new RhiInstallManifest();
+        m.Component   = AddonType;
+        m.Variant     = variant;
+        m.Version     = version;
+        m.InstalledAs = installedAs;
+        m.InstalledAt = DateTime.UtcNow;
+        m.Files       = files;
+        m.Folders     = folders;
+        return m;
+    }
+
+    /// <summary>
+    /// Removes OptiScaler's install from <paramref name="m"/>: its version / file / folder fields and its
+    /// entries in the shared-file owner lists. NR method, other components and the DLSS5 Tool build stay.
+    /// </summary>
+    internal static RhiInstallManifest ClearOptiScalerFields(RhiInstallManifest m)
+    {
+        m.Component   = "RHI";
+        m.Variant     = "Stable";
+        m.Version     = "";
+        m.InstalledAs = "";
+        m.Files       = [];
+        m.Folders     = [];
+        foreach (var key in m.SharedFiles.Keys.ToList())
+        {
+            var owners = m.SharedFiles[key];
+            owners.RemoveAll(o => o.Equals(AddonType, StringComparison.OrdinalIgnoreCase));
+            if (owners.Count == 0) m.SharedFiles.Remove(key);
+        }
+        return m;
     }
 
     /// <summary>
@@ -1172,6 +2117,95 @@ public partial class OptiScalerService
         File.WriteAllLines(iniPath, lines);
     }
 
+    // ── Plugins folder ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Folder OptiScaler loads plugins (*.asi, same-name DLLs) from. OptiScaler 10 builds
+    /// (nightly, F5, DLSS NR) install an OptiScaler\ subfolder and look in OptiScaler\plugins;
+    /// the 0.9 stable build has no subfolder and looks in &lt;game&gt;\plugins.
+    /// </summary>
+    public static string GetPluginsDir(string gameDir) =>
+        Directory.Exists(Path.Combine(gameDir, "OptiScaler"))
+            ? Path.Combine(gameDir, "OptiScaler", "plugins")
+            : Path.Combine(gameDir, "plugins");
+
+    /// <summary>
+    /// Older versions copied RHI's own saved-inis / ini-reference folders from the stable staging folder into
+    /// the game and listed them in rhi_install.txt. Removes those copies, only when rhi_install.txt lists them.
+    /// </summary>
+    internal static void RemoveCopiedRhiDataDirs(string gameDir)
+    {
+        var manifest = RhiInstallManifest.Read(gameDir);
+        if (manifest?.Folders == null) return;
+        foreach (var name in RhiStagingDataDirs)
+        {
+            if (!manifest.Folders.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+            var dir = Path.Combine(gameDir, name);
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                CrashReporter.Log($"[OptiScalerService.RemoveCopiedRhiDataDirs] Removed '{name}' copied into '{gameDir}' by an older version");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                CrashReporter.Log($"[OptiScalerService.RemoveCopiedRhiDataDirs] Couldn't remove '{name}' in '{gameDir}' — {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Before this fix RHI always put OptiPatcher.asi in &lt;game&gt;\plugins, which OptiScaler 10
+    /// builds never read. Moves it into OptiScaler\plugins and removes the old root plugins
+    /// folder if that leaves it empty (the root folder can belong to the game, so never forced).
+    /// </summary>
+    public static void MoveOptiPatcherToPluginsDir(string gameDir)
+    {
+        if (string.IsNullOrEmpty(gameDir)) return;
+        var rootPlugins = Path.Combine(gameDir, "plugins");
+        var target      = GetPluginsDir(gameDir);
+        if (target.Equals(rootPlugins, StringComparison.OrdinalIgnoreCase)) return; // 0.9 layout — already right
+        var oldAsi = Path.Combine(rootPlugins, OptiPatcherFileName);
+        if (!File.Exists(oldAsi)) return;
+        try
+        {
+            Directory.CreateDirectory(target);
+            File.Move(oldAsi, Path.Combine(target, OptiPatcherFileName), overwrite: true);
+            CrashReporter.Log($"[OptiScalerService.MoveOptiPatcherToPluginsDir] Moved OptiPatcher.asi to OptiScaler\\plugins in '{gameDir}'");
+            if (!Directory.EnumerateFileSystemEntries(rootPlugins).Any())
+                Directory.Delete(rootPlugins);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[OptiScalerService.MoveOptiPatcherToPluginsDir] Failed for '{gameDir}' — {ex.Message}");
+        }
+    }
+
+    /// <inheritdoc />
+    public void MoveOptiPatcherForAllGames()
+    {
+        foreach (var rec in LoadAllRecords().Where(r => !string.IsNullOrEmpty(r.InstallPath)))
+            MoveOptiPatcherToPluginsDir(rec.InstallPath);
+    }
+
+    /// <summary>
+    /// Empties <paramref name="dir"/> except its plugins and custom subfolders, which hold things other
+    /// components put there (OptiPatcher, DXVK coexistence DLLs, Universal MFG Unlocker; custom
+    /// upscaler and frame generation providers such as ANR FG).
+    /// </summary>
+    internal static void DeleteDirKeepingPlugins(string dir)
+    {
+        foreach (var file in Directory.GetFiles(dir))
+            File.Delete(file);
+        foreach (var sub in Directory.GetDirectories(dir))
+        {
+            var name = Path.GetFileName(sub);
+            if (name.Equals("plugins", StringComparison.OrdinalIgnoreCase)
+                || name.Equals(CustomProvidersFolder, StringComparison.OrdinalIgnoreCase)) continue;
+            Directory.Delete(sub, recursive: true);
+        }
+    }
+
     /// <summary>
     /// Reads the INI file at <paramref name="iniPath"/>, finds the <c>LoadAsiPlugins=</c> line
     /// (case-insensitive), replaces it with <c>LoadAsiPlugins=true</c>, or appends the line
@@ -1207,43 +2241,6 @@ public partial class OptiScalerService
         File.WriteAllLines(iniPath, lines);
     }
 
-    /// <summary>
-    /// Reads the INI file at <paramref name="iniPath"/>, finds the <c>NVNGX_DLSS_Path=</c> line
-    /// (case-insensitive), replaces it with the given <paramref name="dlssFilePath"/> (full path
-    /// to nvngx_dlss.dll), or appends the line if it is missing. OptiScaler expects the full
-    /// file path including the filename, not just the directory.
-    /// Safe to set for all games — OptiScaler auto-locates the game's own copy first.
-    /// </summary>
-    public static void EnforceNvngxDlssPath(string iniPath, string dlssFilePath)
-    {
-        var lines = File.ReadAllLines(iniPath).ToList();
-        var value = $"NVNGX_DLSS_Path={dlssFilePath}";
-        bool found = false;
-        for (int i = 0; i < lines.Count; /* manual increment */)
-        {
-            if (lines[i].TrimStart().StartsWith("NVNGX_DLSS_Path=", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!found)
-                {
-                    lines[i] = value;
-                    found = true;
-                    i++;
-                }
-                else
-                {
-                    lines.RemoveAt(i);
-                }
-            }
-            else
-            {
-                i++;
-            }
-        }
-        if (!found)
-            lines.Add(value);
-        File.WriteAllLines(iniPath, lines);
-    }
-
     // ── Detection ─────────────────────────────────────────────────────────────
 
     /// <inheritdoc />
@@ -1252,11 +2249,15 @@ public partial class OptiScalerService
         try
         {
             if (!Directory.Exists(installPath)) return null;
+            // Custom DLLs the user installed through RHI are never OptiScaler (even a custom OptiScaler build)
+            var customDlls = CustomDllService.OwnersInFolder(installPath);
 
-            // Fast path: only check the known DLL names that OptiScaler can be installed as.
-            // This avoids scanning every DLL in large game folders (e.g. Alan Wake 2 has hundreds).
-            foreach (var dllName in SupportedDllNames)
+            // Fast path: only check the known DLL names that OptiScaler can be installed as (plus
+            // OptiScaler.asi, "Load OptiScaler as ASI"). This avoids scanning every DLL in large game
+            // folders (e.g. Alan Wake 2 has hundreds).
+            foreach (var dllName in SupportedDllNames.Append(AsiName))
             {
+                if (customDlls.ContainsKey(dllName)) continue;
                 var candidatePath = Path.Combine(installPath, dllName);
                 if (File.Exists(candidatePath) && IsOptiScalerFile(candidatePath))
                     return dllName;
@@ -1266,16 +2267,31 @@ public partial class OptiScalerService
             var iniPath = Path.Combine(installPath, IniFileName);
             if (File.Exists(iniPath))
             {
+                // DLSS Enabler 4.x has OptiScaler built in and writes its own OptiScaler.ini: that ini isn't
+                // OptiScaler's. Taking it as a marker recorded ReShade's dxgi.dll as OptiScaler (Townfall, Nov 2026).
+                var deDll = SupportedDllNames.FirstOrDefault(n => DlssEnablerService.IsDlssEnablerDll(Path.Combine(installPath, n)));
+                if (deDll != null)
+                {
+                    CrashReporter.Log($"[OptiScalerService.DetectInstallation] OptiScaler.ini in '{installPath}' belongs to DLSS Enabler ('{deDll}') — not OptiScaler");
+                    return null;
+                }
+
                 // INI exists but no supported DLL matched — check supported DLL names
-                // by existence only (in case the binary signature scan missed it)
+                // by existence only (in case the binary signature scan missed it), skipping
+                // DLLs that say they are another mod (ReShade, ASI Loader, RTX Encore, ...)
                 foreach (var dllName in SupportedDllNames)
                 {
+                    if (customDlls.ContainsKey(dllName)) continue;
                     var candidatePath = Path.Combine(installPath, dllName);
-                    if (File.Exists(candidatePath))
+                    if (!File.Exists(candidatePath)) continue;
+                    var other = OtherProxyProduct(candidatePath);
+                    if (other != null)
                     {
-                        CrashReporter.Log($"[OptiScalerService.DetectInstallation] OptiScaler.ini found with candidate DLL '{dllName}' in '{installPath}'");
-                        return dllName;
+                        CrashReporter.Log($"[OptiScalerService.DetectInstallation] OptiScaler.ini found, but '{dllName}' is {other} — skipped");
+                        continue;
                     }
+                    CrashReporter.Log($"[OptiScalerService.DetectInstallation] OptiScaler.ini found with candidate DLL '{dllName}' in '{installPath}'");
+                    return dllName;
                 }
             }
         }
@@ -1284,6 +2300,53 @@ public partial class OptiScalerService
             CrashReporter.Log($"[OptiScalerService.DetectInstallation] Error scanning '{installPath}' — {ex.Message}");
         }
         return null;
+    }
+
+    /// <summary>Product names (or parts of them) of other mods that use the same proxy DLL names as OptiScaler.</summary>
+    private static readonly string[] OtherProxyProducts =
+    {
+        "ReShade", "DLSS Enabler", "ASI Loader", "ASI-Loader", "RTX Encore", "UE4SS", "Special K",
+        "DXVK", "dgVoodoo", "MFG Unlocker", "MFGUnlocker", "Display Commander", "ENBSeries",
+    };
+
+    /// <summary>
+    /// The product name a DLL reports when it is a known other mod (ReShade, DLSS Enabler, Ultimate ASI Loader,
+    /// RTX Encore, ...), or null (OptiScaler, a custom OptiScaler build, unknown, or unreadable).
+    /// </summary>
+    public static string? OtherProxyProduct(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var fvi = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+            foreach (var s in new[] { fvi.ProductName, fvi.FileDescription })
+            {
+                if (string.IsNullOrWhiteSpace(s)) continue;
+                if (s.Contains("OptiScaler", StringComparison.OrdinalIgnoreCase)) return null;
+                if (OtherProxyProducts.Any(p => s.Contains(p, StringComparison.OrdinalIgnoreCase))) return s.Trim();
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[OptiScalerService.OtherProxyProduct] Couldn't read '{path}' — {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// True when an OptiScaler record points at a DLL that is really another mod and RHI never installed OptiScaler
+    /// there (rhi_install.txt has no OptiScaler install). Such records came from the old OptiScaler.ini fallback
+    /// in <see cref="DetectInstallation"/> (DLSS Enabler's ini + ReShade's dxgi.dll). <paramref name="product"/> = what the DLL is.
+    /// </summary>
+    public static bool IsMisdetectedRecord(string installPath, string installedAs, out string? product)
+    {
+        product = null;
+        var m = RhiInstallManifest.Read(installPath);
+        if (m != null && string.Equals(m.Component, AddonType, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(m.InstalledAs))
+            return false; // RHI installed OptiScaler here
+        product = OtherProxyProduct(Path.Combine(installPath, installedAs));
+        return product != null;
     }
 
     /// <inheritdoc />
@@ -1295,7 +2358,9 @@ public partial class OptiScalerService
     /// <summary>
     /// Static version of <see cref="IsOptiScalerFile"/> for use by the foreign DLL
     /// protection system (<see cref="AuxInstallService.IdentifyDxgiFile"/>).
-    /// Reads the first ~2 MB of a DLL file and scans for OptiScaler binary signatures.
+    /// Uses FileVersionInfo.FileDescription (PE version resource) for a fast, reliable check.
+    /// OptiScaler always has FileDescription = "OptiScaler" and CompanyName = "nitec".
+    /// Falls back to binary signature scan if the version resource is absent or unreadable.
     /// </summary>
     public static bool IsOptiScalerFileStatic(string filePath)
     {
@@ -1303,49 +2368,37 @@ public partial class OptiScalerService
         {
             if (!File.Exists(filePath)) return false;
 
-            using var stream = File.OpenRead(filePath);
-            var bufferSize = (int)Math.Min(stream.Length, 8 * 1024 * 1024);
-            var buffer = new byte[bufferSize];
-            int totalRead = 0;
-            while (totalRead < bufferSize)
+            // Fast path: check PE version resource — OptiScaler always reports
+            // FileDescription = "OptiScaler" and CompanyName = "nitec".
+            // This avoids reading 32 MB of binary and is unambiguous.
+            bool versionResourceReadable = false;
+            try
             {
-                int read = stream.Read(buffer, totalRead, bufferSize - totalRead);
-                if (read == 0) break;
-                totalRead += read;
-            }
-
-            foreach (var signature in OptiScalerSignatures)
-            {
-                if (ContainsSequence(buffer, totalRead, signature))
+                var fvi = System.Diagnostics.FileVersionInfo.GetVersionInfo(filePath);
+                versionResourceReadable = true;
+                if (string.Equals(fvi.FileDescription, "OptiScaler", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(fvi.CompanyName, "nitec", StringComparison.OrdinalIgnoreCase))
                     return true;
             }
+            catch
+            {
+                // Version resource unreadable — fall through to binary scan
+            }
+
+            // Binary scan fallback: only run when the version resource was unreadable.
+            // If FileVersionInfo returned a description for a different tool (e.g. SCSKiller),
+            // that's a definitive "not OptiScaler" — no need to scan.
+            if (versionResourceReadable) return false;
+
+            // Fallback: streamed binary scan for unique internal strings (zero 32 MB LOH allocation).
+            // OptiScaler's string data lives near the END of its ~24 MB binary,
+            // so the cap must be at least 32 MB to reach it.
+            if (FileHelper.FileContainsAnySequence(filePath, OptiScalerSignatures, maxBytes: 32 * 1024 * 1024))
+                return true;
         }
         catch (Exception ex)
         {
             CrashReporter.Log($"[OptiScalerService.IsOptiScalerFile] Error scanning '{filePath}' — {ex.Message}");
-        }
-        return false;
-    }
-
-    /// <summary>
-    /// Searches for a byte sequence within a buffer using a simple sliding-window scan.
-    /// </summary>
-    private static bool ContainsSequence(byte[] buffer, int bufferLength, byte[] sequence)
-    {
-        if (sequence.Length == 0 || bufferLength < sequence.Length) return false;
-        var limit = bufferLength - sequence.Length;
-        for (int i = 0; i <= limit; i++)
-        {
-            bool match = true;
-            for (int j = 0; j < sequence.Length; j++)
-            {
-                if (buffer[i + j] != sequence[j])
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
         }
         return false;
     }
@@ -1384,12 +2437,6 @@ public partial class OptiScalerService
 
     // ── DLL naming ────────────────────────────────────────────────────────────
 
-    /// <inheritdoc />
-    public string GetEffectiveOsDllName(string gameName)
-    {
-        throw new NotImplementedException();
-    }
-
     // ── Hotkey ────────────────────────────────────────────────────────────────
 
     /// <inheritdoc />
@@ -1411,36 +2458,6 @@ public partial class OptiScalerService
         catch (Exception ex)
         {
             CrashReporter.Log($"[OptiScalerService.SetHotkey] Failed — {ex.Message}");
-        }
-    }
-
-    /// <inheritdoc />
-    public void ApplyHotkeyToAllGames(string hotkeyValue)
-    {
-        try
-        {
-            var records = LoadAllRecords();
-            int updatedCount = 0;
-            foreach (var record in records)
-            {
-                var gameIniPath = Path.Combine(record.InstallPath, IniFileName);
-                if (!File.Exists(gameIniPath)) continue;
-
-                try
-                {
-                    WriteShortcutKey(gameIniPath, hotkeyValue);
-                    updatedCount++;
-                }
-                catch (Exception ex)
-                {
-                    CrashReporter.Log($"[OptiScalerService.ApplyHotkeyToAllGames] Failed for '{record.GameName}' — {ex.Message}");
-                }
-            }
-            CrashReporter.Log($"[OptiScalerService.ApplyHotkeyToAllGames] Updated {updatedCount} game(s) with ShortcutKey={hotkeyValue}");
-        }
-        catch (Exception ex)
-        {
-            CrashReporter.Log($"[OptiScalerService.ApplyHotkeyToAllGames] Failed — {ex.Message}");
         }
     }
 
@@ -1484,22 +2501,6 @@ public partial class OptiScalerService
         if (!found)
             lines.Add($"ShortcutKey={vkValue}");
         File.WriteAllLines(iniPath, lines);
-    }
-
-    /// <summary>
-    /// Reads the <c>ShortcutKey=</c> value from the given INI file.
-    /// Returns null if the file does not exist or the key is not found.
-    /// </summary>
-    public static string? ReadShortcutKey(string iniPath)
-    {
-        if (!File.Exists(iniPath)) return null;
-        foreach (var line in File.ReadAllLines(iniPath))
-        {
-            var trimmed = line.TrimStart();
-            if (trimmed.StartsWith("ShortcutKey=", StringComparison.OrdinalIgnoreCase))
-                return trimmed.Substring("ShortcutKey=".Length);
-        }
-        return null;
     }
 
     /// <summary>
@@ -1560,14 +2561,82 @@ public partial class OptiScalerService
 
     /// <summary>
     /// Applies all persisted FG settings to the game's OptiScaler.ini in one pass.
-    /// FGNvngxReplacement is only written when fgOutput == "dlssg".
+    /// FGNvngxReplacement is only written when OptiScaler uses it (see <see cref="UsesNvngxReplacement"/>).
     /// </summary>
     public static void ApplyFgSettings(string gameInstallPath, string fgInput, string fgOutput, string fgNvngxReplacement)
     {
         if (!File.Exists(Path.Combine(gameInstallPath, IniFileName))) return;
         SetOptiScalerIniValue(gameInstallPath, "FrameGen", "FGInput", fgInput);
         SetOptiScalerIniValue(gameInstallPath, "FrameGen", "FGOutput", fgOutput);
-        if (string.Equals(fgOutput, "dlssg", StringComparison.OrdinalIgnoreCase))
+        if (UsesNvngxReplacement(fgInput, fgOutput))
             SetOptiScalerIniValue(gameInstallPath, "FrameGen", "FGNvngxReplacement", fgNvngxReplacement);
+    }
+
+    /// <summary>
+    /// True when OptiScaler reads FGNvngxReplacement: with FG Output DLSSG, or with FG Input
+    /// "DLSSG via Nvngx" (nvngxfg), where the replacement stands in for the game's own DLSSG.
+    /// </summary>
+    public static bool UsesNvngxReplacement(string? fgInput, string? fgOutput) =>
+        string.Equals(fgOutput, "dlssg", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(fgInput, "nvngxfg", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>OptiScaler's folder for custom providers: custom\&lt;name&gt;\&lt;kind&gt; next to its DLL.</summary>
+    public const string CustomProvidersFolder = "custom";
+
+    /// <summary>
+    /// The folder OptiScaler loads custom providers from: OptiScaler\custom on OptiScaler 10 builds
+    /// (they have the OptiScaler\ subfolder), else custom\ next to the game's exe.
+    /// </summary>
+    public static string GetCustomProvidersDir(string gameInstallPath)
+    {
+        var osSub = Path.Combine(gameInstallPath, "OptiScaler");
+        return Path.Combine(Directory.Exists(osSub) ? osSub : gameInstallPath, CustomProvidersFolder);
+    }
+
+    /// <summary>
+    /// True when the OptiScaler DLL at <paramref name="dllPath"/> can load custom frame generation
+    /// providers (custom\&lt;name&gt;\dlssg, upstream since Nightly 29 Oct 2026). Looks for the build's
+    /// own log text for them, so forks and custom builds based on a recent Nightly count too.
+    /// </summary>
+    public static bool SupportsCustomFgProviders(string dllPath)
+    {
+        try
+        {
+            if (!File.Exists(dllPath)) return false;
+            var bytes = File.ReadAllBytes(dllPath);
+            return bytes.AsSpan().IndexOf("Custom DLSSG"u8) >= 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[OptiScalerService.SupportsCustomFgProviders] {dllPath} — {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Names of the custom frame generation providers in the game (folders in OptiScaler's custom
+    /// folder that have a dlssg folder with a DLL). These are valid FGNvngxReplacement values.
+    /// </summary>
+    public static List<string> FindCustomFgProviders(string? gameInstallPath)
+    {
+        var names = new List<string>();
+        if (string.IsNullOrEmpty(gameInstallPath)) return names;
+        try
+        {
+            var root = GetCustomProvidersDir(gameInstallPath);
+            if (!Directory.Exists(root)) return names;
+            foreach (var dir in Directory.GetDirectories(root))
+            {
+                var dlssg = Path.Combine(dir, "dlssg");
+                if (Directory.Exists(dlssg) && Directory.EnumerateFiles(dlssg, "*.dll").Any())
+                    names.Add(Path.GetFileName(dir));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[OptiScalerService.FindCustomFgProviders] {gameInstallPath} — {ex.Message}");
+        }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        return names;
     }
 }

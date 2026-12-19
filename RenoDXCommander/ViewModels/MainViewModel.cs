@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using RenoDXCommander.Collections;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using Microsoft.UI.Xaml;
 
 namespace RenoDXCommander.ViewModels;
@@ -43,22 +44,25 @@ public partial class MainViewModel : ObservableObject
     private readonly IDlssStreamlineService _dlssStreamlineService;
     private readonly DlssPresetService _dlssPresetService;
     private readonly DofFixService _dofFixService;
+    private readonly DlssNrCostScalerService _nrCostScalerService;
+    private readonly NeuralSlidersService _neuralSlidersService;
+    private readonly Rtx40MfgService _rtx40MfgService;
+    private readonly Dlssg20_30Service _dlssg2030Service;
+    private readonly UltimateAsiLoaderService _ualService;
     private readonly AutoUpdateService _autoUpdateService;
     private readonly CustomReShadeHashService _customReShadeHashService;
     private readonly SeenWikiModsService _seenWikiModsService;
     private readonly SeenUltraPlusModsService _seenUltraPlusModsService;
     private readonly SeenLumaModsService _seenLumaModsService;
-    private readonly GitHubETagCache _etagCache;
+    private readonly IGitHubReleaseClient _releases;
     /// <summary>
     /// Task that tracks the background shader pack download/extraction.
     /// Awaited before the post-init shader sync so packs are available.
     /// </summary>
     private Task? _shaderPackReadyTask;
-    public IShaderPackService ShaderPackServiceInstance => _shaderPackService;
     public IAddonPackService AddonPackServiceInstance => _addonPackService;
+    public UltimateAsiLoaderService UalServiceInstance => _ualService;
     public SettingsViewModel Settings => _settingsViewModel;
-    /// <summary>True when the user has selected the Nightly ReShade build channel.</summary>
-    public bool IsReShadeNightly => string.Equals(_settingsViewModel.ReShadeChannel, "Nightly", StringComparison.OrdinalIgnoreCase);
     public FilterViewModel Filter => _filterViewModel;
     public IGameNameService GameNameServiceInstance => _gameNameService;
     public RemoteManifest? Manifest => _manifest;
@@ -84,7 +88,10 @@ public partial class MainViewModel : ObservableObject
         set => _settingsViewModel.LastSeenVersion = value;
     }
 
-    public string UpdateButtonTooltip => "Update ReShade, RenoDX, ReLimiter, Display Commander, and RE Framework for all games";
+    /// <summary>The games and components Update All would update, or what it does when there's nothing to update.</summary>
+    public string UpdateButtonTooltip => UpdateAllItems().ToList() is { Count: > 0 } items
+        ? L("Updates for:") + "\n" + UpdateAllList.Describe(items)
+        : L("Update ReShade, RenoDX, ReLimiter, Display Commander, OptiScaler, RE Framework, DXVK, Luma and DOF Fix for all games");
 
     /// <summary>
     /// The global shader picker button is disabled while custom shaders are active.
@@ -96,8 +103,6 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private AppPage currentPage = AppPage.GameView;
     [ObservableProperty] private GameCardViewModel? selectedGame;
     [ObservableProperty] private bool hasUpdatesAvailable;
-    [ObservableProperty] private ViewLayout _currentViewLayout = ViewLayout.Compact;
-    [ObservableProperty] private int _compactPageIndex = 0;
 
     /// <summary>List of new wiki mods detected since last dismiss.</summary>
     [ObservableProperty] private List<string> _newWikiMods = new();
@@ -125,44 +130,6 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnNewLumaModsChanged(List<string> value)
         => OnPropertyChanged(nameof(NewWikiModsButtonVisibility));
-
-    public Visibility DetailPanelVisibility =>
-        CurrentViewLayout == ViewLayout.Detail ? Visibility.Visible : Visibility.Collapsed;
-
-    public Visibility CompactViewVisibility =>
-        CurrentViewLayout == ViewLayout.Compact ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>
-    /// Returns Visible when in Detail OR Compact mode (both use the DetailScrollViewer).
-    /// </summary>
-    public Visibility DetailOrCompactVisibility => Visibility.Visible;
-
-    public string LayoutToggleLabel => CurrentViewLayout switch
-    {
-        ViewLayout.Detail => "Detail View",
-        ViewLayout.Compact => "Simple View",
-        _ => "Detail View",
-    };
-
-    partial void OnCurrentViewLayoutChanged(ViewLayout value)
-    {
-        OnPropertyChanged(nameof(DetailPanelVisibility));
-        OnPropertyChanged(nameof(CompactViewVisibility));
-        OnPropertyChanged(nameof(DetailOrCompactVisibility));
-        OnPropertyChanged(nameof(LayoutToggleLabel));
-    }
-
-    public ViewLayout NextViewLayout() => CurrentViewLayout switch
-    {
-        ViewLayout.Detail => ViewLayout.Compact,
-        ViewLayout.Compact => ViewLayout.Detail,
-        _ => ViewLayout.Detail,
-    };
-
-    public void NavigateCompactPage(int delta)
-    {
-        CompactPageIndex = ((CompactPageIndex + delta) % 3 + 3) % 3;
-    }
 
     /// <summary>
     /// Raised when an install would overwrite a dxgi.dll that RDXC cannot identify
@@ -222,6 +189,12 @@ public partial class MainViewModel : ObservableObject
     public Action<GameCardViewModel>? RequestOverridesPanelRebuild { get; set; }
 
     /// <summary>
+    /// Callback set by the UI layer to trigger a full detail panel rebuild (Components + Overrides).
+    /// Called after operations that change GraphicsApi or RS state (e.g. DXVK install/uninstall).
+    /// </summary>
+    public Action<GameCardViewModel>? RequestDetailPanelRebuild { get; set; }
+
+    /// <summary>
     /// Callback set by the UI layer to trigger a single-card rebuild after API override changes.
     /// Re-evaluates Luma injection and UE5 DX11 suppression for the affected card.
     /// </summary>
@@ -258,9 +231,41 @@ public partial class MainViewModel : ObservableObject
     public void DismissNewWikiMods()
     {
         if (NewWikiMods.Count == 0) return;
-        _seenWikiModsService.MarkAsSeen(NewWikiMods);
-        NewWikiMods = new List<string>();
+        _seenWikiModsService.MarkAsSeen(NewWikiMods);        NewWikiMods = new List<string>();
         _crashReporter.Log("[MainViewModel.DismissNewWikiMods] Marked new mods as seen");
+    }
+
+    /// <summary>
+    /// Refreshes the bottom status bar text to reflect the current ReShade install count.
+    /// Call after any operation that changes RsStatus on any card.
+    /// </summary>
+    public void RefreshStatusBarText()
+    {
+        if (!string.IsNullOrEmpty(StatusText) && (ShowsGameCount(StatusText) || IsOfflineStatus))
+            StatusText = L("{0} games detected · {1} ReShade installs", _allCards.Count, InstalledCount);
+    }
+
+    private string? _offlineStatusText;
+
+    /// <summary>True while the status line is the scan's "offline mode" line (any language; clears itself when the text changes).</summary>
+    public bool IsOfflineStatus => _offlineStatusText != null && StatusText == _offlineStatusText;
+
+    /// <summary>The scan's result line: the game and ReShade counts, or the offline-mode line when the mod data couldn't be fetched.</summary>
+    private void SetScanStatus(int detected, bool offline)
+    {
+        _offlineStatusText = offline ? L("{0} games detected · offline mode (mod info unavailable)", detected) : null;
+        StatusText = _offlineStatusText ?? L("{0} games detected · {1} ReShade installs", detected, InstalledCount);
+    }
+
+    /// <summary>The status bar shows the "N games detected · ..." line (English, or its translation: the words between the two numbers).</summary>
+    private static bool ShowsGameCount(string text)
+    {
+        if (text.Contains("games detected")) return true;
+        var t = L("{0} games detected · {1} ReShade installs");
+        int a = t.IndexOf("{0}", StringComparison.Ordinal), b = t.IndexOf("{1}", StringComparison.Ordinal);
+        if (a < 0 || b < a + 3) return false;
+        var words = t.Substring(a + 3, b - a - 3).Trim();
+        return words.Length > 0 && text.Contains(words, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -306,11 +311,15 @@ public partial class MainViewModel : ObservableObject
         {
             try
             {
+                // Snapshot _allCards before entering background work — _allCards can be
+                // replaced by a concurrent Refresh/merge, so enumerate a stable copy.
+                var cards = _allCards.ToArray();
                 // Collect all unique pack IDs needed across all games
                 var allNeededPacks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var card in _allCards)
+                foreach (var card in cards)
                 {
                     if (string.IsNullOrEmpty(card.InstallPath)) continue;
+                    if (card.IsHidden) continue; // hidden games are left alone
                     bool rsInstalled = card.RequiresVulkanInstall
                         ? VulkanFootprintService.Exists(card.InstallPath)
                         : card.RsStatus == GameStatus.Installed || card.RsStatus == GameStatus.UpdateAvailable;
@@ -323,9 +332,10 @@ public partial class MainViewModel : ObservableObject
                 if (allNeededPacks.Count > 0)
                     await _shaderPackService.EnsurePacksAsync(allNeededPacks);
 
-                foreach (var card in _allCards)
+                foreach (var card in cards)
                 {
                     if (string.IsNullOrEmpty(card.InstallPath)) continue;
+                    if (card.IsHidden) continue; // hidden games are left alone
 
                     bool rsInstalled = card.RequiresVulkanInstall
                         ? VulkanFootprintService.Exists(card.InstallPath)
@@ -351,13 +361,24 @@ public partial class MainViewModel : ObservableObject
     /// Deploys shaders for a single game card (by name).
     /// Called when saving a per-game shader mode override so changes take effect immediately.
     /// </summary>
-    public void DeployShadersForCard(string gameName)
+    public void DeployShadersForCard(string gameName) => _ = DeployShadersForCardAsync(gameName);
+
+    /// <summary>Same as <see cref="DeployShadersForCard"/>, but awaitable so callers can refresh
+    /// their status once the files are in place.</summary>
+    public Task DeployShadersForCardAsync(string gameName)
     {
         var card = _allCards.FirstOrDefault(c =>
             c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase));
-        if (card == null || string.IsNullOrEmpty(card.InstallPath)) return;
+        return card == null ? Task.CompletedTask : DeployShadersForCardAsync(card);
+    }
 
-        _ = Task.Run(async () =>
+    /// <summary>Deploys shaders for this copy of the game (a name alone can match another store's copy).</summary>
+    public Task DeployShadersForCardAsync(GameCardViewModel card)
+    {
+        if (string.IsNullOrEmpty(card.InstallPath)) return Task.CompletedTask;
+        var gameName = card.GameName;
+
+        return Task.Run(async () =>
         {
             try
             {
@@ -366,6 +387,7 @@ public partial class MainViewModel : ObservableObject
                     : card.RsStatus == GameStatus.Installed || card.RsStatus == GameStatus.UpdateAvailable;
 
                 var effectiveSelection = ResolveShaderSelection(gameName, card.ShaderModeOverride, card.Source ?? "");
+                _crashReporter.Log($"[DeployShadersForCard] '{gameName}' Source='{card.Source}' ShaderMode='{card.ShaderModeOverride}' sel={(effectiveSelection == null ? "null" : string.Join(",", effectiveSelection))}");
 
                 // Ensure needed packs are downloaded before deploying
                 if (effectiveSelection != null)
@@ -385,49 +407,14 @@ public partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Resolves the effective shader pack selection for a game.
-    /// Priority chain: per-game Custom → per-game Select → global custom → global packs.
-    /// </summary>
-    internal IEnumerable<string>? ResolveShaderSelection(string gameName, string? shaderModeOverride, string store = "")
-    {
-        // 0. Per-game "Off" mode → null (removes managed shaders)
-        if (string.Equals(shaderModeOverride, "Off", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        // 0b. Global "Off" mode — overrides everything, no shaders deployed to any game
-        if (_settingsViewModel.GlobalShadersOff)
-            return null;
-
-        // 1. Per-game "Custom" mode → custom shader sentinel
-        if (string.Equals(shaderModeOverride, "Custom", StringComparison.OrdinalIgnoreCase))
-            return new[] { ShaderPackService.CustomShaderSentinel };
-
-        // 2. Per-game "Select" mode → per-game pack selection (try composite key first, fallback to name-only)
-        if (string.Equals(shaderModeOverride, "Select", StringComparison.OrdinalIgnoreCase))
-        {
-            var compositeKey = GameKey.From(gameName, store).ToKey();
-            if (_gameNameService.PerGameShaderSelection.TryGetValue(compositeKey, out var perGameSel)
-                || _gameNameService.PerGameShaderSelection.TryGetValue(gameName, out perGameSel))
-                return perGameSel;
-        }
-
-        // 3. Global UseCustomShaders enabled → custom shader sentinel
-        if (_settingsViewModel.UseCustomShaders)
-            return new[] { ShaderPackService.CustomShaderSentinel };
-
-        // 4. Fallback → global pack selection
-        return _settingsViewModel.SelectedShaderPacks;
-    }
-
-    /// <summary>
     /// Builds the effective screenshot save path for a game based on current settings.
     /// Returns null if no screenshot path is configured.
     /// </summary>
-    internal string? BuildScreenshotSavePath(string gameName)
+    internal string? BuildScreenshotSavePath(string? gameName)
     {
         var basePath = _settingsViewModel.ScreenshotPath;
         if (string.IsNullOrEmpty(basePath)) return null;
-        if (!_settingsViewModel.PerGameScreenshotFolders) return basePath;
+        if (!_settingsViewModel.PerGameScreenshotFolders || string.IsNullOrEmpty(gameName)) return basePath;
         var sanitized = AuxInstallService.SanitizeDirectoryName(gameName);
         if (string.IsNullOrEmpty(sanitized)) return basePath;
         return basePath + @"\" + sanitized;
@@ -435,25 +422,321 @@ public partial class MainViewModel : ObservableObject
 
     private List<GameMod> _allMods = new();
     private Dictionary<string, string> _genericNotes = new(StringComparer.OrdinalIgnoreCase);
+    // ── RenoDX DB ─────────────────────────────────────────────────────────────
+    private readonly IRenoDXDbService _renoDxDbService;
+    /// <summary>Named mods from the last DB fetch. Empty when source is WikiOnly.</summary>
+    private List<GameMod> _dbMods = new();
+    /// <summary>UE-Extended entries from the last DB fetch. Empty when source is WikiOnly.</summary>
+    private Dictionary<string, RenoDXDbUnrealEntry> _dbUnrealEntries =
+        new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Unity entries from the last DB fetch. Empty when source is WikiOnly or dev-locked.</summary>
+    private Dictionary<string, RenoDXDbUnityEntry> _dbUnityEntries =
+        new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Source engine entries from the last DB fetch (the shared Source addon; see MainViewModel.SourceEngine.cs).</summary>
+    private Dictionary<string, RenoDXDbSourceEntry> _dbSourceEntries =
+        new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Returns the effective UE-Extended db entry for a game, or null when source is WikiOnly
+    /// or the game isn't in the db.
+    /// </summary>
+    public RenoDXDbUnrealEntry? GetDbUnrealEntry(string gameName)
+    {
+        if (_dbUnrealEntries.TryGetValue(gameName, out var e)) return e;
+        // Strip trademark symbols and retry — detected names may include ®, ™, © that the DB omits
+        var stripped = gameName.Replace("™", "").Replace("®", "").Replace("©", "").Trim();
+        if (stripped != gameName && _dbUnrealEntries.TryGetValue(stripped, out e)) return e;
+        return null;
+    }
+    /// <summary>
+    /// Returns the Unity db entry for a game, or null when dev-locked or the game isn't in the db.
+    /// Applies the same trademark-strip retry as GetDbUnrealEntry.
+    /// </summary>
+    public RenoDXDbUnityEntry? GetDbUnityEntry(string gameName)
+    {
+        if (_dbUnityEntries.TryGetValue(gameName, out var u)) return u;
+        var stripped = gameName.Replace("™", "").Replace("®", "").Replace("©", "").Trim();
+        if (stripped != gameName && _dbUnityEntries.TryGetValue(stripped, out u)) return u;
+        return null;
+    }
+
+    /// <summary>
+    /// Returns the named mod DB entry for a game, or null when dev-locked or the game isn't in the db.
+    /// Used to show the ✓/🔨 status icon on named mod cards, same as UE-Extended games.
+    /// Only returns an entry when the DB source is active (not WikiOnly).
+    /// </summary>
+    public GameMod? GetDbNamedMod(string gameName)
+    {
+        if (!DevUnlockService.IsUnlocked) return null;
+        // _dbMods is the raw DB list before wiki merge — search by Name field
+        var mod = _dbMods.FirstOrDefault(m => m.Name.Equals(gameName, StringComparison.OrdinalIgnoreCase));
+        if (mod != null) return mod;
+        var stripped = gameName.Replace("™", "").Replace("®", "").Replace("©", "").Trim();
+        if (stripped != gameName)
+            mod = _dbMods.FirstOrDefault(m => m.Name.Equals(stripped, StringComparison.OrdinalIgnoreCase));
+        return mod;
+    }
+
+    /// <summary>
+    /// Merges wiki and DB mod lists according to the current RenoDxDbSource setting.
+    /// Must be called after both _allMods (wiki) and _dbMods (db) are populated.
+    ///
+    /// DbOnly   — _allMods replaced by db mods (default)
+    /// WikiOnly — _allMods stays as wiki-sourced (fallback option)
+    /// </summary>
+    private void MergeDbSources()
+    {
+        var source = _settingsViewModel.RenoDxDbSource;
+
+        if (string.Equals(source, "WikiOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            // Mods remain wiki-sourced; DB Comments supplement wiki generic notes
+            foreach (var (name, entry) in _dbUnrealEntries)
+                if (!string.IsNullOrEmpty(entry.Comments))
+                    _genericNotes[name] = entry.Comments;
+            foreach (var (name, entry) in _dbUnityEntries)
+                if (!string.IsNullOrEmpty(entry.Comments))
+                    _genericNotes[name] = entry.Comments;
+            // Publish Unity entries so UpdateOrchestrationService can access them
+            AuxInstallService.GlobalUnityEntries = _dbUnityEntries;
+            _crashReporter.Log("[MergeDbSources] Source=WikiOnly — using wiki mods only, DB comments merged");
+            return;
+        }
+
+        // DbOnly (default) — replace wiki mods with DB mods AND replace generic
+        // notes entirely with DB Comments so no wiki-scraped notes reach the info dialog
+        _allMods = new List<GameMod>(_dbMods);
+        _genericNotes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, entry) in _dbUnrealEntries)
+            if (!string.IsNullOrEmpty(entry.Comments))
+                _genericNotes[name] = entry.Comments;
+        foreach (var (name, entry) in _dbUnityEntries)
+            if (!string.IsNullOrEmpty(entry.Comments))
+                _genericNotes[name] = entry.Comments;
+        foreach (var (name, entry) in _dbSourceEntries)
+            if (!string.IsNullOrEmpty(entry.Comments))
+                _genericNotes[name] = entry.Comments;
+        // Publish Unity entries so UpdateOrchestrationService can access them
+        AuxInstallService.GlobalUnityEntries = _dbUnityEntries;
+        _crashReporter.Log($"[MergeDbSources] Source=DbOnly — {_allMods.Count} mods from db, {_genericNotes.Count} generic notes from DB Comments");
+    }
+
+    // ── Available Mods List ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// Returns a merged, alphabetically sorted list of all available mods
+    /// from the RenoDX DB, the Luma wiki and the Ultra+ games list. Each entry shows
+    /// which of RenoDX, Luma and Ultra+ a game has, plus their page URLs.
+    /// Used by the "Available Mods" dialog.
+    /// </summary>
+    /// <summary>
+    /// Builds a reverse lookup from combined multi-game wiki names (e.g. "Borderlands 2 &amp; The Pre-Sequel")
+    /// to the individual game names mapped to them in <paramref name="overrides"/>, so "Available Mods"
+    /// shows one clean merged row per game instead of duplicate combined rows.
+    /// Single-game spelling/trademark/edition aliases (e.g. "Sekiro" / "GOTY Edition") are left unexpanded.
+    /// </summary>
+    private Dictionary<string, List<string>> BuildCombinedWikiExpansions(Dictionary<string, string>? overrides)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (overrides == null || overrides.Count == 0) return result;
+
+        var byTarget = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (gameName, wikiName) in overrides)
+        {
+            if (string.IsNullOrWhiteSpace(gameName) || string.IsNullOrWhiteSpace(wikiName)) continue;
+            if (!byTarget.TryGetValue(wikiName, out var list))
+                byTarget[wikiName] = list = new List<string>();
+            list.Add(gameName);
+        }
+
+        foreach (var (wikiName, rawNames) in byTarget)
+        {
+            if (rawNames.Count < 2) continue;
+
+            // Deduplicate trademark / punctuation variants (e.g. "Far Cry 3" vs "Far Cry® 3"), preferring cleaner names
+            var byNorm = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var name in rawNames.OrderBy(n => n.Contains('®') || n.Contains('™') ? 1 : 0).ThenBy(n => n.Length))
+            {
+                var norm = _gameDetectionService.NormalizeName(name);
+                if (!string.IsNullOrEmpty(norm)) byNorm.TryAdd(norm, name);
+            }
+            if (byNorm.Count < 2) continue;
+
+            // Skip edition-alias pairs where one normalized name is just a prefix of all the others
+            // (e.g. "Sekiro: Shadows Die Twice" + "Sekiro: Shadows Die Twice - GOTY Edition")
+            var norms = byNorm.Keys.OrderBy(k => k.Length).ToList();
+            if (norms.Skip(1).All(n => n.StartsWith(norms[0], StringComparison.Ordinal))) continue;
+
+            result[wikiName] = byNorm.Values.ToList();
+        }
+
+        return result;
+    }
+
+    public List<HdrModEntry> GetAllHdrMods()
+    {
+        var dict = new Dictionary<string, HdrModEntry>(StringComparer.OrdinalIgnoreCase);
+        var wikiExpansions = BuildCombinedWikiExpansions(_manifest?.WikiNameOverrides);
+        var lumaExpansions = BuildCombinedWikiExpansions(_manifest?.LumaNameOverrides);
+
+        // RenoDX named mods (from DB / wiki)
+        foreach (var mod in _allMods)
+        {
+            if (string.IsNullOrWhiteSpace(mod.Name)) continue;
+            var rdxUrl    = mod.SnapshotUrl ?? mod.SnapshotUrl32 ?? mod.NexusUrl ?? mod.DiscordUrl;
+            var rdxStatus = mod.Status == "🚧" ? "WIP" : "Done";
+            var names = wikiExpansions.TryGetValue(mod.Name, out var expanded) ? expanded : new List<string> { mod.Name };
+            foreach (var name in names)
+            {
+                dict[name] = new HdrModEntry(
+                    Name:         name,
+                    RenoDXStatus: rdxStatus,
+                    RenoDXUrl:    rdxUrl,
+                    LumaStatus:   null,
+                    LumaUrl:      null);
+            }
+        }
+
+        // UE-Extended entries — add to dict if not already covered by a named mod
+        foreach (var kv in _dbUnrealEntries)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+            var ueStatus = string.Equals(kv.Value.Status, "WIP", StringComparison.OrdinalIgnoreCase)
+                ? "WIP" : "Done";
+            if (!dict.ContainsKey(kv.Key))
+            {
+                dict[kv.Key] = new HdrModEntry(
+                    Name:        kv.Value.Name,
+                    RenoDXStatus: ueStatus,
+                    RenoDXUrl:   UeExtendedUrl,
+                    LumaStatus:  null,
+                    LumaUrl:     null);
+            }
+            // If a named mod already exists, don't overwrite it — named mod takes priority
+        }
+
+        // Unity entries — same RenoDX column (generic Unity addon is a RenoDX mod)
+        foreach (var kv in _dbUnityEntries)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+            if (dict.ContainsKey(kv.Key)) continue; // named mod already covers it
+            var unityStatus = string.Equals(kv.Value.Status, "WIP", StringComparison.OrdinalIgnoreCase)
+                ? "WIP" : "Done";
+            dict[kv.Key] = new HdrModEntry(
+                Name:        kv.Value.Name,
+                RenoDXStatus: unityStatus,
+                RenoDXUrl:   WikiService.GenericUnityUrl64,
+                LumaStatus:  null,
+                LumaUrl:     null);
+        }
+
+        // Source engine entries — same RenoDX column (generic Source addon is a RenoDX mod)
+        foreach (var kv in _dbSourceEntries)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+            if (dict.ContainsKey(kv.Key)) continue; // named mod already covers it
+            var sourceStatus = string.Equals(kv.Value.Status, "WIP", StringComparison.OrdinalIgnoreCase)
+                ? "WIP" : "Done";
+            dict[kv.Key] = new HdrModEntry(
+                Name:        kv.Value.Name,
+                RenoDXStatus: sourceStatus,
+                RenoDXUrl:   SourceEngineSetup.AddonUrl64,
+                LumaStatus:  null,
+                LumaUrl:     null);
+        }
+
+        // Luma mods — merge into existing entries or add new ones
+        foreach (var luma in _lumaMods)
+        {
+            if (string.IsNullOrWhiteSpace(luma.Name) || luma.IsGenericLuma) continue;
+            var lumaUrl    = luma.DownloadUrl ?? luma.NexusUrl;
+            var lumaStatus = luma.Status == "🚧" ? "WIP" : "Done";
+            var names = lumaExpansions.TryGetValue(luma.Name, out var expanded) ? expanded : new List<string> { luma.Name };
+            foreach (var name in names)
+            {
+                if (dict.TryGetValue(name, out var existing))
+                {
+                    dict[name] = existing with { LumaStatus = lumaStatus, LumaUrl = lumaUrl };
+                }
+                else
+                {
+                    dict[name] = new HdrModEntry(
+                        Name:         name,
+                        RenoDXStatus: null,
+                        RenoDXUrl:    null,
+                        LumaStatus:   lumaStatus,
+                        LumaUrl:      lumaUrl);
+                }
+            }
+        }
+
+        // Ultra+ mods — matched by normalized name, since Ultra+ titles can differ slightly
+        // (punctuation, trademark symbols) from the RenoDX / Luma names.
+        try
+        {
+            var byNormalized = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var key in dict.Keys)
+            {
+                var norm = _gameDetectionService.NormalizeName(key);
+                if (!string.IsNullOrEmpty(norm)) byNormalized.TryAdd(norm, key);
+            }
+            foreach (var upName in _ultraPlusService.GetAllGameNames())
+            {
+                if (string.IsNullOrWhiteSpace(upName)) continue;
+                var upUrl = _ultraPlusService.ResolveUrl(upName, _manifest);
+                if (string.IsNullOrEmpty(upUrl)) continue;
+                var norm = _gameDetectionService.NormalizeName(upName);
+                if (!string.IsNullOrEmpty(norm) && byNormalized.TryGetValue(norm, out var existingKey))
+                {
+                    dict[existingKey] = dict[existingKey] with { UltraPlusUrl = upUrl };
+                }
+                else if (!dict.ContainsKey(upName))
+                {
+                    dict[upName] = new HdrModEntry(
+                        Name:         upName,
+                        RenoDXStatus: null,
+                        RenoDXUrl:    null,
+                        LumaStatus:   null,
+                        LumaUrl:      null,
+                        UltraPlusUrl: upUrl);
+                    if (!string.IsNullOrEmpty(norm)) byNormalized.TryAdd(norm, upName);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _crashReporter.Log($"[MainViewModel.GetAllHdrMods] Ultra+ merge failed — {ex.Message}");
+        }
+
+        return dict.Values
+            .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+    // Background passes go through this without a lock: assign a new list, never Add to or Remove from this one
     private List<GameCardViewModel> _allCards = new();
     public IReadOnlyList<GameCardViewModel> AllCards => _allCards;
     private List<DetectedGame> _manualGames = new();
     private RemoteManifest? _manifest;
-    private HashSet<string> _manifestNativeHdrGames = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _manifestNoUeExtendedGames = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _manifestNativeHdrGames = new(ManifestService.ManifestKeyComparer.Instance);
+    private HashSet<string> _manifestNoUeExtendedGames = new(ManifestService.ManifestKeyComparer.Instance);
     /// <summary>Per-game UE-Extended compat config — takes priority over nativeHdrGames and ueExtendedGames.</summary>
-    private Dictionary<string, UeExtendedCompatEntry> _manifestUeExtendedCompat = new(StringComparer.OrdinalIgnoreCase);    private HashSet<string> _manifestBlacklist = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, UeExtendedCompatEntry> _manifestUeExtendedCompat = new(ManifestService.ManifestKeyComparer.Instance);
+    private HashSet<string> _manifestBlacklist = new(ManifestService.ManifestKeyComparer.Instance);
     private List<string> _manifestBlacklistPrefixes = new();
-    private HashSet<string> _manifest32BitGames = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _manifest64BitGames = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, string> _manifestEngineOverrides = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, ManifestDllNames> _manifestDllNameOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _manifest32BitGames = new(ManifestService.ManifestKeyComparer.Instance);
+    private HashSet<string> _manifest64BitGames = new(ManifestService.ManifestKeyComparer.Instance);
+    private Dictionary<string, string> _manifestEngineOverrides = new(ManifestService.ManifestKeyComparer.Instance);
+    private Dictionary<string, ManifestDllNames> _manifestDllNameOverrides = new(ManifestService.ManifestKeyComparer.Instance);
     private HashSet<string> _hiddenGames => _gameNameService.HiddenGames;
     private HashSet<string> _favouriteGames => _gameNameService.FavouriteGames;
     private Dictionary<string, string> _engineTypeCache = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, string> _resolvedPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private bool _needsResolvedPathRefresh;
     private Dictionary<string, string> _addonFileCache = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Transient — stores Control UE install options between dialog and post-install step.</summary>
+    private Services.ControlUeInstallOptions? _controlUeInstallOptions;
     private Dictionary<string, MachineType> _bitnessCache = new(StringComparer.OrdinalIgnoreCase);
+    // rootPath (lower) → folder fingerprint for games cached as EngineType.Unknown (see EngineFolderStamp).
+    private Dictionary<string, string> _engineFolderStamps = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Game names that have DXVK enabled (loaded from saved library).</summary>
     private HashSet<string> _dxvkEnabledGames = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Game names excluded from DXVK Update All (loaded from saved library).</summary>
@@ -464,7 +747,7 @@ public partial class MainViewModel : ObservableObject
 
     // Settings file I/O delegated to SettingsViewModel
 
-    [ObservableProperty] private string _statusText = "Loading...";
+    [ObservableProperty] private string _statusText = L("Loading...");
     [ObservableProperty] private string _subStatusText = "";
     [ObservableProperty] private bool _isLoading = true;
     [ObservableProperty] private bool _isBackgroundScanning;
@@ -472,6 +755,9 @@ public partial class MainViewModel : ObservableObject
     private bool _hasInitialized;
     public bool HasInitialized => _hasInitialized;
     public void MarkInitialized() => _hasInitialized = true;
+
+    /// <summary>True when this session was started by the auto-restart after a UI freeze.</summary>
+    public bool WasAutoRestarted { get; set; }
 
     /// <summary>
     /// The game name that was selected when the app last closed.
@@ -517,16 +803,22 @@ public partial class MainViewModel : ObservableObject
         set => _filterViewModel.FavouriteCount = value;
     }
 
-    public BatchObservableCollection<GameCardViewModel> DisplayedGames { get; } = new();
+    /// <summary>Pure in-memory installed Extras / unlock / Tuned tags for universal search.</summary>
+    private IEnumerable<string> GetInstalledSearchTags(GameCardViewModel card)
+    {
+        var name = card.GameName;
+        var store = card.Source ?? "";
+        if (GetBfiPresenterInstalledAs(name, store) != null) { yield return "BFI"; yield return "BFI Presenter"; }
+        if (GetRtxEncoreInstalledAs(name, store) != null) { yield return "RTX Encore"; yield return "Encore"; }
+        if (GetDeInstalledAs(name, store) != null) yield return "DLSS Enabler";
+        if (GetDgVoodooStandalone(name, store)) { yield return "dgVoodoo2"; yield return "dgVoodoo"; }
+        if (GetDlssg2030Installed(name, store) || GetDlssg2030InstalledAs(name, store) != null)
+        { yield return "20/30 FG"; yield return "20/30 FG Unlock"; yield return "DLSSG 20/30"; }
+        if (GetUalInstalledAs(name, store) != null) { yield return "ASI Loader"; yield return "Ultimate ASI Loader"; yield return "UAL"; }
+        if (TunedStateFor(card) != null) yield return "Tuned";
+    }
 
-    // UE common warnings shown at bottom of every generic UE info dialog
-    private const string UnrealWarnings =
-        "\n\n⚠ COMMON UNREAL ENGINE MOD WARNINGS\n\n" +
-        "🖥 Black Screen on Launch\n" +
-        "Upgrade `R10G10B10A2_UNORM` → `output size`\n" +
-        "Unlock upgrade sliders: Settings Mode → Advanced, then restart game.\n\n" +
-        "🖥 DLSS FG Flickering\n" +
-        "Replace DLSSG DLL with older 3.8.x (locks FG x2) or use DLSS FIX (beta) from Discord.";
+    public BatchObservableCollection<GameCardViewModel> DisplayedGames { get; } = new();
 
     public MainViewModel(
         HttpClient http,
@@ -540,6 +832,7 @@ public partial class MainViewModel : ObservableObject
         IPeHeaderService peHeaderService,
         IUpdateService updateService,
         IShaderPackService shaderPackService,
+        IAddonPackService addonPackService,
         ILumaService lumaService,
         IReShadeUpdateService rsUpdateService,
         INormalReShadeUpdateService normalRsUpdateService,
@@ -562,10 +855,11 @@ public partial class MainViewModel : ObservableObject
         INexusUpdateService nexusUpdateService,
         IDlssStreamlineService dlssStreamlineService,
         DlssPresetService dlssPresetService,
-        GitHubETagCache etagCache,
+        IGitHubReleaseClient releases,
         SeenWikiModsService seenWikiModsService,
         SeenUltraPlusModsService seenUltraPlusModsService,
-        SeenLumaModsService seenLumaModsService)
+        SeenLumaModsService seenLumaModsService,
+        IRenoDXDbService renoDxDbService)
     {
         _http = http;
         _installer = installer;
@@ -589,12 +883,18 @@ public partial class MainViewModel : ObservableObject
         _dllOverrideService = dllOverrideService;
         _gameNameService = gameNameService;
         _gameInitializationService = gameInitializationService;
-        _addonPackService = new AddonPackService(http);
+        _addonPackService = addonPackService;
         _nexusModsService = nexusModsService;
         _pcgwService = pcgwService;
         _uwFixService = uwFixService;
         _ultraPlusService = ultraPlusService;
         _optiScalerService = optiScalerService;
+        // Old nightly builds are removed after a new one downloads when the setting is on
+        _optiScalerService.NightlyCleanupKeepProvider = NightlyBuildsToKeep;
+        // Hidden games are left alone by the OptiPatcher sync
+        _optiScalerService.HiddenGamePathsProvider = HiddenInstallPaths;
+        // OptiScaler installs / updates deploy the NR runtime picked in the game's ⚙
+        OptiScalerService.NrRuntimeProvider = c => GetOsNrRuntime(c.GameName, c.Source ?? "");
         _dxvkService = dxvkService;
         _optiScalerWikiService = optiScalerWikiService;
         _hdrDatabaseService = hdrDatabaseService;
@@ -602,13 +902,19 @@ public partial class MainViewModel : ObservableObject
         _dlssStreamlineService = dlssStreamlineService;
         _dlssPresetService = dlssPresetService;
         _dofFixService = App.Services.GetRequiredService<DofFixService>();
+        _nrCostScalerService = App.Services.GetRequiredService<DlssNrCostScalerService>();
+        _neuralSlidersService = App.Services.GetRequiredService<NeuralSlidersService>();
+        _rtx40MfgService = App.Services.GetRequiredService<Rtx40MfgService>();
+        _dlssg2030Service = App.Services.GetRequiredService<Dlssg20_30Service>();
+        _ualService    = App.Services.GetRequiredService<UltimateAsiLoaderService>();
         _autoUpdateService = App.Services.GetRequiredService<AutoUpdateService>();
         _autoUpdateService.SetViewModel(this);
         _customReShadeHashService = App.Services.GetRequiredService<CustomReShadeHashService>();
         _seenWikiModsService = seenWikiModsService;
         _seenUltraPlusModsService = seenUltraPlusModsService;
         _seenLumaModsService = seenLumaModsService;
-        _etagCache = etagCache;
+        _releases = releases;
+        _renoDxDbService = renoDxDbService;
         // Wire up SettingsChanged so property changes trigger a full save
         _settingsViewModel.SettingsChanged = () => SaveNameMappings();
         // Wire up DllOverrideService changes to trigger save
@@ -618,7 +924,9 @@ public partial class MainViewModel : ObservableObject
         // Wire up FilterViewModel to persist custom filters on change
         _filterViewModel.CustomFiltersChanged = () => SaveNameMappings();
         // Initialize FilterViewModel with the DisplayedGames collection
+        _filterViewModel.InstalledTagsLookup = GetInstalledSearchTags;
         _filterViewModel.Initialize(DisplayedGames);
+        InitCollections();
         // Forward FilterViewModel property changes so UI bindings on MainViewModel still work
         _filterViewModel.PropertyChanged += (s, e) =>
         {
@@ -639,11 +947,45 @@ public partial class MainViewModel : ObservableObject
                 if (_hasInitialized && !_isLoadingSettings)
                     DeployAllShaders();
             }
+            // Force a full refresh when the RenoDX data source is changed so the new
+            // source takes effect immediately without requiring a manual refresh.
+            if (e.PropertyName == nameof(SettingsViewModel.RenoDxDbSource) && _hasInitialized)
+            {
+                _crashReporter.Log($"[MainViewModel] RenoDxDbSource changed to '{_settingsViewModel.RenoDxDbSource}' — triggering refresh");
+                _ = RefreshAsync();
+            }
         };
         // Subscribe to installer events — on install we'll perform a full refresh
         LoadNameMappings();
         LoadThemeAndDensity();
         _nexusUpdateService.LoadBaselines();
+
+        // Wire InstallCompleted → UpdateLogService so batch updates (AutoUpdateService)
+        // are captured in the update log, not just user-initiated installs.
+        _installer.InstallCompleted += record =>
+        {
+            try
+            {
+                // Read the version from the installed file — it's on disk at this point
+                var version = AuxInstallService.ReadInstalledVersion(record.InstallPath, record.AddonFileName);
+
+                // Derive a friendly mod name from the addon filename:
+                // "renodx-onimusha-wots.addon64" → "onimusha-wots"
+                var modId = System.IO.Path.GetFileNameWithoutExtension(record.AddonFileName ?? "");
+                if (modId.StartsWith("renodx-", StringComparison.OrdinalIgnoreCase))
+                    modId = modId.Substring(7);
+
+                App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+                {
+                    Timestamp     = DateTime.UtcNow,
+                    Category      = "RenoDX",
+                    ComponentName = record.GameName,
+                    OldVersion    = record.PreviousVersion,
+                    NewVersion    = version ?? (string.IsNullOrEmpty(modId) ? record.AddonFileName ?? "" : modId),
+                });
+            }
+            catch { /* never let update log errors surface */ }
+        };
     }
 
     // --- persisted settings: delegated to GameNameService ---
@@ -659,7 +1001,7 @@ public partial class MainViewModel : ObservableObject
     private Dictionary<string, LumaGenericGameEntry> _lumaGenericEntries = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _lumaEnabledGames => _gameNameService.LumaEnabledGames;
     /// <summary>
-    /// Games the user has explicitly disabled Luma for — prevents manifest lumaDefaultGames
+    /// Games the user has explicitly disabled Luma for — prevents automatic Luma enabling
     /// from re-enabling Luma on every refresh.
     /// </summary>
     private HashSet<string> _lumaDisabledGames => _gameNameService.LumaDisabledGames;
@@ -674,7 +1016,7 @@ public partial class MainViewModel : ObservableObject
     /// Manifest-driven unlinks: games in this set ignore their fuzzy wiki match
     /// and fall through to the generic engine addon instead.
     /// </summary>
-    private HashSet<string> _manifestWikiUnlinks = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _manifestWikiUnlinks = new(ManifestService.ManifestKeyComparer.Instance);
 
     // VerboseLogging change handling delegated to SettingsViewModel
 
@@ -709,6 +1051,8 @@ public partial class MainViewModel : ObservableObject
     private HashSet<string> _updateAllExcludedDc => _gameNameService.UpdateAllExcludedDc;
     private HashSet<string> _updateAllExcludedOs => _gameNameService.UpdateAllExcludedOs;
     private HashSet<string> _updateAllExcludedRef => _gameNameService.UpdateAllExcludedRef;
+    /// <summary>Games with the RHI overlay switched off. Composite-keyed "GameName|Store".</summary>
+    private HashSet<string> _overlayDisabledGames => _gameNameService.OverlayDisabledGames;
     private Dictionary<string, string> _perGameShaderMode => _gameNameService.PerGameShaderMode;
     /// <summary>Per-game Vulkan rendering path preferences. Key = game name, Value = "DirectX" or "Vulkan".</summary>
     private Dictionary<string, string> _vulkanRenderingPaths => _gameNameService.VulkanRenderingPaths;
@@ -728,9 +1072,46 @@ public partial class MainViewModel : ObservableObject
 
     // Dispatcher reference for cross-thread UI updates
     private Microsoft.UI.Dispatching.DispatcherQueue? DispatcherQueue { get; set; }
-    public void SetDispatcher(Microsoft.UI.Dispatching.DispatcherQueue dq) => DispatcherQueue = dq;
+    public void SetDispatcher(Microsoft.UI.Dispatching.DispatcherQueue dq)
+    {
+        DispatcherQueue = dq;
+        PropagateDispatcherToCards();
+    }
+
+    /// <summary>
+    /// Propagates the DispatcherQueue to all cards so FadeMessage can dispatch to the UI thread.
+    /// Called after SetDispatcher and whenever _allCards is reassigned.
+    /// </summary>
+    private void PropagateDispatcherToCards()
+    {
+        if (DispatcherQueue == null) return;
+        foreach (var card in _allCards)
+            card.DispatcherQueue = DispatcherQueue;
+    }
 
     /// <summary>Store the background shader-pack download task so InitializeAsync can await it.</summary>
     public void SetShaderPackReadyTask(Task task) => _shaderPackReadyTask = task;
+
+    /// <summary>
+    /// After ApplyManifestOverrides: checks manifest-added/changed shader packs for updates.
+    /// Chained after the startup check (so the per-pack locks don't skip anything) and folded into
+    /// _shaderPackReadyTask so SyncShaders deploys the updated files.
+    /// </summary>
+    private void QueueManifestShaderPackCheck()
+    {
+        var previous = _shaderPackReadyTask;
+        var includeAll = Settings.CacheAllShaders;
+        var task = Task.Run(async () =>
+        {
+            if (previous != null)
+            {
+                try { await previous; }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.QueueManifestShaderPackCheck] Startup shader check failed — {ex.Message}"); }
+            }
+            try { await _shaderPackService.EnsureManifestPacksAsync(includeAll); }
+            catch (Exception ex) { _crashReporter.Log($"[MainViewModel.QueueManifestShaderPackCheck] Manifest shader pack check failed — {ex.Message}"); }
+        });
+        _shaderPackReadyTask = task;
+    }
 
 }

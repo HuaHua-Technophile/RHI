@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -9,11 +10,44 @@ namespace RenoDXCommander.ViewModels;
 public partial class GameCardViewModel
 {
     // ── Sidebar item styling (computed from IsSelected + managed state) ────────────
-    public string SidebarItemBackground => IsRunning ? "#1A3A20" : IsSelected ? "#1A2840" : "Transparent";
-    public string SidebarItemBorderBrush => IsRunning ? "#2A5A30" : IsSelected ? "#2A4060" : "Transparent";
-    public string SidebarItemForeground => IsSelected ? "#E2E8FF"
-        : IsManaged ? "#C8D4E8"   // brighter — something is installed
-        : "#5A6880";              // dimmer — untouched game
+    private string SidebarItemBackgroundRaw => IsRunning ? "#1A3A20" : IsSelected || IsMultiSelected ? "#1A2840" : "Transparent";
+    private string SidebarItemBorderBrushRaw => IsRunning ? "#2A5A30" : IsSelected || IsMultiSelected ? "#2A4060" : "Transparent";
+    private string SidebarItemForegroundRaw => IsSelected || IsMultiSelected ? "#E2E8FF"
+        : IsSidebarRsInstalled ? "#C8D4E8"   // brighter — ReShade is installed
+        : "#5A6880";                         // dimmer — ReShade not installed
+
+    // Bound in XAML as strings (each binding makes its own brush), so they carry the colour theme's version
+    public string SidebarItemBackground => Services.ThemeService.MapHex(SidebarItemBackgroundRaw);
+    public string SidebarItemBorderBrush => Services.ThemeService.MapHex(SidebarItemBorderBrushRaw);
+    public string SidebarItemForeground => Services.ThemeService.MapHex(SidebarItemForegroundRaw);
+
+    /// <summary>The colour theme changed: re-read the bound colour strings.</summary>
+    public void NotifyThemeChanged() => NotifySidebarProps();
+
+    /// <summary>Same definition as the "N ReShade" count (FilterViewModel.UpdateCounts).</summary>
+    private bool IsSidebarRsInstalled => RsStatus == GameStatus.Installed || RsStatus == GameStatus.UpdateAvailable;
+
+    /// <summary>Tooltip for the sidebar row: full name (the text trims) plus what the styling means.</summary>
+    public string SidebarTooltip
+    {
+        get
+        {
+            var tip = GameName;
+            if (IsRunning) tip += "\n" + L("Running now (green background).");
+            if (!IsSidebarRsInstalled) tip += "\n" + L("ReShade isn't installed for this game.");
+            return tip;
+        }
+    }
+
+    // SidebarItemForeground is already raised wherever its inputs change (RsStatus, IsSelected,
+    // IsRunning, bulk refresh); piggy-back on it so the tooltip stays in sync without touching
+    // every notifier.
+    protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+        if (e.PropertyName is nameof(SidebarItemForeground) or nameof(GameName))
+            base.OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(SidebarTooltip)));
+    }
 
     // Card highlight styling (computed from CardHighlighted)
     public string CardBackground => CardHighlighted ? "#1A2840" : "#141820";
@@ -28,7 +62,7 @@ public partial class GameCardViewModel
 
     public string CardRdxStatusDot  => StatusDotColor(Status, IsInstalling);
     public string CardRsStatusDot   => RequiresVulkanInstall
-        ? (RsIsInstalling ? "#2196F3" : IsLayerInstalledFunc() ? "#4CAF50" : "#5A6880")
+        ? (RsIsInstalling ? "#2196F3" : _vulkanLayerInstalled ? "#4CAF50" : "#5A6880")
         : StatusDotColor(RsStatus, RsIsInstalling);
     public string CardLumaStatusDot => StatusDotColor(LumaStatus, IsLumaInstalling);
 
@@ -45,17 +79,17 @@ public partial class GameCardViewModel
             var effectiveStatus = Status;
             var effectiveInstalling = IsInstalling;
 
-            if (effectiveInstalling) return "Installing...";
+            if (effectiveInstalling) return L("Installing...");
             if (IsManaged)
             {
                 // Any component has an update available → show update icon
                 if (effectiveStatus == GameStatus.UpdateAvailable
                     || RsStatus == GameStatus.UpdateAvailable
                     || LumaStatus == GameStatus.UpdateAvailable)
-                    return "⬆  Manage";
-                return "↺  Manage";
+                    return L("⬆  Manage");
+                return L("↺  Manage");
             }
-            return "⬇  Install";
+            return L("⬇  Install");
         }
     }
 
@@ -66,9 +100,9 @@ public partial class GameCardViewModel
     public bool CanCardInstall => !IsInstalling && !RsIsInstalling && !IsLumaInstalling && !UlIsInstalling && !DcIsInstalling;
 
     // ── Per-component install enabled (card install flyout) ───────────────────────
-    public bool CardRdxInstallEnabled  => !IsInstalling && Mod?.SnapshotUrl != null && !IsExternalOnly && (IsRsInstalled || ExcludeFromUpdateAllReShade);
-    public bool CardRsInstallEnabled   => !RsIsInstalling && !(IsREEngineGame && !IsRefInstalled && !EffectiveLumaMode && !ExcludeFromUpdateAllRef);
-    public bool CardLumaInstallEnabled => !IsLumaInstalling && LumaMod?.DownloadUrl != null && (IsRsInstalled || ExcludeFromUpdateAllReShade || LumaStatus != GameStatus.NotInstalled);
+    public bool CardRdxInstallEnabled  => !IsInstalling && Mod?.SnapshotUrl != null && !IsExternalOnly;
+    public bool CardRsInstallEnabled   => !RsIsInstalling;
+    public bool CardLumaInstallEnabled => !IsLumaInstalling && (LumaMod?.DownloadUrl != null || LumaMod?.NexusUrl != null || LumaMod?.DiscordUrl != null); // no ReShade needed first: Luma's install adds it
 
     private void NotifySidebarProps()
     {
@@ -79,6 +113,7 @@ public partial class GameCardViewModel
     }
 
     partial void OnIsSelectedChanged(bool value) => NotifySidebarProps();
+    partial void OnIsMultiSelectedChanged(bool value) => NotifySidebarProps();
     partial void OnIsRunningChanged(bool value) => NotifySidebarProps();
     partial void OnCardHighlightedChanged(bool value)
     {
@@ -100,12 +135,12 @@ public partial class GameCardViewModel
 
     // ── Derived display ───────────────────────────────────────────────────────────
 
-    public string WikiStatusLabel => WikiStatus == "✅" ? "✅ Working"
-                                   : WikiStatus == "🚧" ? "🚧 In Progress"
-                                   : WikiStatus == "?"  ? "⚠️ May Work"
-                                   : WikiStatus == "💬" ? "💬 Discord"
-                                   : WikiStatus == "🌐" ? "🌐 Nexus"
-                                   : WikiStatus == "—" && IsGenericMod ? "⚠️ May Work"
+    public string WikiStatusLabel => WikiStatus == "✅" ? L("✅ Working")
+                                   : WikiStatus == "🚧" ? L("🚧 In Progress")
+                                   : WikiStatus == "?"  ? L("⚠️ May Work")
+                                   : WikiStatus == "💬" ? L("💬 Discord")
+                                   : WikiStatus == "🌐" ? L("🌐 Nexus")
+                                   : WikiStatus == "—" && IsGenericMod ? L("⚠️ May Work")
                                    : "";
 
     /// <summary>
@@ -191,7 +226,6 @@ public partial class GameCardViewModel
 
     public string InstalledFileLabel  => InstalledAddonFileName != null ? $"📦 {InstalledAddonFileName}" : "";
     public bool HasNotes              => !string.IsNullOrWhiteSpace(Notes);
-    public bool IsUnityGeneric        => IsGenericMod && EngineHint.Contains("Unity");
     public bool HasDualBitMod         => Mod?.HasBothBitVersions == true;
     public bool HasExtraLinks         => NexusUrl != null || (DiscordUrl != null && EffectiveLumaMode) || IsExternalOnly;
     public bool HasNexusModsUrl       => !string.IsNullOrEmpty(NexusModsUrl);
@@ -199,7 +233,7 @@ public partial class GameCardViewModel
     public bool HasUwFixUrl        => !string.IsNullOrEmpty(UwFixUrl);
     public bool HasUltraPlusUrl    => !string.IsNullOrEmpty(UltraPlusUrl);
     public bool HasNameUrl            => !string.IsNullOrEmpty(NameUrl);
-    public string HideButtonLabel     => IsHidden ? "👁 Show" : "🚫 Hide";
+    public string HideButtonLabel     => IsHidden ? L("👁 Show") : L("🚫 Hide");
     public string StarForeground       => IsFavourite ? "#FFD700" : "#282840";
     public Visibility IsFavouriteVisibility      => IsFavourite ? Visibility.Visible : Visibility.Collapsed;
     public Visibility IsNotFavouriteVisibility   => IsFavourite ? Visibility.Collapsed : Visibility.Visible;
@@ -208,7 +242,6 @@ public partial class GameCardViewModel
 
     public Visibility SourceBadgeVisibility      => string.IsNullOrEmpty(Source) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility GenericBadgeVisibility     => IsGenericMod ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility EngineBadgeVisibility      => !string.IsNullOrEmpty(EngineHint) ? Visibility.Visible : Visibility.Collapsed;
     public string GraphicsApiLabel               => GraphicsApiDetector.GetMultiLabel(DetectedApis, GraphicsApi);
     public bool HasGraphicsApiBadge              => GraphicsApi != GraphicsApiType.Unknown;
     public Visibility NotesButtonVisibility      => HasNotes ? Visibility.Visible : Visibility.Collapsed;
@@ -216,15 +249,13 @@ public partial class GameCardViewModel
     public Visibility MessageVisibility          => string.IsNullOrEmpty(ActionMessage) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility ExternalBtnVisibility      => IsExternalOnly && !EffectiveLumaMode && CombinedRowVisibility == Visibility.Collapsed ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ExtraLinkVisibility        => HasExtraLinks ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility InstalledFileLabelVisible  => !string.IsNullOrEmpty(InstalledAddonFileName) && (!EffectiveLumaMode || LumaRenodxCompatible) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility InstalledFileLabelVisible  => !string.IsNullOrEmpty(InstalledAddonFileName) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility InstallOnlyBtnVisibility   => (!IsExternalOnly && Mod?.SnapshotUrl != null
                                                       && Status == GameStatus.Available
-                                                      && Is32BitUeWipVisibility == Visibility.Collapsed
-                                                      && (!EffectiveLumaMode || LumaRenodxCompatible))
+                                                      && Is32BitUeWipVisibility == Visibility.Collapsed)
                                                       ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ReinstallRowVisibility     => (!IsExternalOnly && Mod?.SnapshotUrl != null
-                                                      && (Status == GameStatus.Installed || Status == GameStatus.UpdateAvailable)
-                                                      && (!EffectiveLumaMode || LumaRenodxCompatible))
+                                                      && (Status == GameStatus.Installed || Status == GameStatus.UpdateAvailable))
                                                       ? Visibility.Visible : Visibility.Collapsed;
     public Visibility DualBitInstallVisibility   => Visibility.Collapsed;
     public Visibility UpdateBadgeVisibility      => ((Status == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllRenoDx && (!string.IsNullOrEmpty(RdxInstalledVersion) || !string.IsNullOrEmpty(InstalledAddonFileName) || IsExternalOnly || IsEmulator))
@@ -233,13 +264,12 @@ public partial class GameCardViewModel
                                                       || (DcStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllDc)
                                                       || (OsStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllOs)
                                                       || (DxvkStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllDxvk)
-                                                      || (LumaStatus == GameStatus.UpdateAvailable)
+                                                      || (LumaStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllLuma)
                                                       || (RefStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllRef)
                                                       || (DofFixStatus == GameStatus.UpdateAvailable && !ExcludeFromUpdateAllDofFix))
                                                       ? Visibility.Visible : Visibility.Collapsed;
     public Visibility IsHiddenVisibility         => IsHidden ? Visibility.Visible : Visibility.Collapsed;
     public Visibility IsNotHiddenVisibility      => IsHidden ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility NameLinkVisibility         => HasNameUrl ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NoModVisibility            => Visibility.Collapsed;
     public Visibility SwitchToLumaVisibility     => (Mod == null && string.IsNullOrEmpty(InstalledAddonFileName)
                                                       && !EffectiveLumaMode
@@ -294,18 +324,48 @@ public partial class GameCardViewModel
         ["Bit Viper"] = "https://ko-fi.com/bitviper",
     };
 
+    /// <summary>Patreon page URLs keyed by display name (manifest "patreonUrls").</summary>
+    private static readonly Dictionary<string, string> AuthorPatreonUrls =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>What each author is known for, keyed by display name. Shown in the Donate dialog.</summary>
+    internal static readonly Dictionary<string, string> AuthorRoles =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Returns the donation URL for the given author display name, or null if none is known.</summary>
-    public static string? GetAuthorDonationUrl(string displayName) =>
-        AuthorDonationUrls.TryGetValue(displayName, out var url) ? url : null;
+    public static string? GetAuthorDonationUrl(string displayName)
+    {
+        // Strip "RenoDX: " or "Luma: " prefix before lookup
+        var name = displayName;
+        var colonIdx = displayName.IndexOf(": ", StringComparison.Ordinal);
+        if (colonIdx >= 0) name = displayName.Substring(colonIdx + 2);
+        // Ko-fi first; an author with only a Patreon gets that
+        if (AuthorDonationUrls.TryGetValue(name, out var url)) return url;
+        return AuthorPatreonUrls.TryGetValue(name, out var patreon) ? patreon : null;
+    }
+
+    /// <summary>Returns all known author → Patreon URL pairs (manifest-merged).</summary>
+    public static IReadOnlyDictionary<string, string> GetAllPatreonUrls()
+        => AuthorPatreonUrls;
+
+    /// <summary>Returns a snapshot of all known author → donation URL pairs (manifest-merged).</summary>
+    public static IReadOnlyDictionary<string, string> GetAllDonationUrls()
+        => AuthorDonationUrls;
 
     /// <summary>
-    /// Merges manifest-provided donation URLs and display-name overrides into the
-    /// hardcoded dictionaries. Manifest entries take priority over hardcoded ones.
+    /// Merges manifest-provided donation URLs, display-name overrides, and author roles
+    /// into the in-memory dictionaries. Manifest entries take priority over hardcoded ones.
     /// </summary>
     public static void MergeManifestAuthorData(
         Dictionary<string, string>? donationUrls,
-        Dictionary<string, string>? displayNames)
+        Dictionary<string, string>? displayNames,
+        Dictionary<string, string>? authorRoles,
+        Dictionary<string, string>? patreonUrls = null)
     {
+        if (patreonUrls != null)
+            foreach (var (key, value) in patreonUrls)
+                AuthorPatreonUrls[key] = value;
+
         if (displayNames != null)
             foreach (var (key, value) in displayNames)
                 AuthorDisplayNames[key] = value;
@@ -313,6 +373,10 @@ public partial class GameCardViewModel
         if (donationUrls != null)
             foreach (var (key, value) in donationUrls)
                 AuthorDonationUrls[key] = value;
+
+        if (authorRoles != null)
+            foreach (var (key, value) in authorRoles)
+                AuthorRoles[key] = value;
     }
 
     /// <summary>Splits an author string on '&amp;' or ' and ' (case-insensitive), trims, and drops empties.</summary>
@@ -335,26 +399,46 @@ public partial class GameCardViewModel
     {
         get
         {
-            // Luma mode: show the Luma mod author instead of the RenoDX author
-            if (EffectiveLumaMode && LumaMod != null && !string.IsNullOrWhiteSpace(LumaMod.Author))
-                return SplitAuthors(LumaMod.Author).ToArray();
+            bool lumaInstalled = LumaStatus is GameStatus.Installed or GameStatus.UpdateAvailable;
+            bool lumaAvailable = LumaMod != null && !string.IsNullOrWhiteSpace(LumaMod.Author);
 
-            // UE-Extended overrides everything — credit goes to Marat alone
+            // Determine the RenoDX author string (null if none)
+            string? rdxAuthor = null;
             if (UseUeExtended || IsManifestUeExtended)
-                return new[] { "Marat" };
-
-            // Named mod with a maintainer from the wiki — resolve display names
-            if (!string.IsNullOrWhiteSpace(Maintainer))
-                return SplitAuthors(Maintainer).Select(ResolveAuthorName).ToArray();
-
-            // Generic engine mods without a named maintainer
-            if (IsGenericMod)
+                rdxAuthor = "Marat";
+            else if (!string.IsNullOrWhiteSpace(Maintainer))
+                rdxAuthor = string.Join(", ", SplitAuthors(Maintainer).Select(ResolveAuthorName));
+            else if (IsGenericMod)
             {
                 if (EngineHint?.Contains("Unreal", StringComparison.OrdinalIgnoreCase) == true)
-                    return new[] { "ShortFuse" };
-                if (EngineHint?.Contains("Unity", StringComparison.OrdinalIgnoreCase) == true)
-                    return new[] { "Voosh" };
+                    rdxAuthor = "ShortFuse";
+                else if (EngineHint?.Contains("Unity", StringComparison.OrdinalIgnoreCase) == true)
+                    rdxAuthor = "Voosh";
             }
+
+            string? lumaAuthor = lumaAvailable ? LumaMod!.Author : null;
+
+            // Both present: prefix both so the user knows which is which
+            if (rdxAuthor != null && lumaAuthor != null && (lumaInstalled || lumaAvailable))
+            {
+                return new[]
+                {
+                    $"RenoDX: {rdxAuthor}",
+                    $"Luma: {lumaAuthor}",
+                };
+            }
+
+            // Luma installed but no RenoDX author, or Luma author with no RenoDX
+            if (lumaInstalled && lumaAuthor != null)
+                return new[] { $"Luma: {lumaAuthor}" };
+
+            // Luma available only (not installed) — show Luma author when no RenoDX author
+            if (lumaAvailable && rdxAuthor == null)
+                return new[] { $"Luma: {lumaAuthor}" };
+
+            // RenoDX only: prefixed too, so the badge says what the name is
+            if (rdxAuthor != null)
+                return new[] { $"RenoDX: {rdxAuthor}" };
 
             return Array.Empty<string>();
         }

@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -35,7 +36,7 @@ public class ReShadeNightlyService
         CrashReporter.Log("[ReShadeNightlyService.EnsureLatestAsync] Started");
         Directory.CreateDirectory(CacheDir);
 
-        progress?.Report(("Checking for nightly ReShade builds...", 5));
+        progress?.Report((L("Checking for nightly ReShade builds..."), 5));
 
         // Get the remote Content-Length to compare against local staged DLL size.
         // If the remote zip size differs from what we last downloaded, there's a new build.
@@ -50,12 +51,12 @@ public class ReShadeNightlyService
             && new FileInfo(AuxInstallService.RsNightlyStagedPath32).Length > AuxInstallService.MinReShadeSize)
         {
             CrashReporter.Log($"[ReShadeNightlyService.EnsureLatestAsync] Remote zip size unchanged ({remote64Size} bytes) — skipping");
-            progress?.Report(("ReShade nightly is current", 100));
+            progress?.Report((L("ReShade nightly is current"), 100));
             return false;
         }
 
         // Download 64-bit artifact
-        progress?.Report(("Downloading ReShade nightly (64-bit)...", 15));
+        progress?.Report((L("Downloading ReShade nightly (64-bit)..."), 15));
         var (success64, downloadedZipSize) = await DownloadAndExtractAsync(Nightly64Url, AuxInstallService.RsNightlyStagedPath64, "ReShade64.dll");
         if (!success64)
         {
@@ -64,7 +65,7 @@ public class ReShadeNightlyService
         }
 
         // Download 32-bit artifact
-        progress?.Report(("Downloading ReShade nightly (32-bit)...", 55));
+        progress?.Report((L("Downloading ReShade nightly (32-bit)..."), 55));
         var (success32, _) = await DownloadAndExtractAsync(Nightly32Url, AuxInstallService.RsNightlyStagedPath32, "ReShade32.dll");
         if (!success32)
         {
@@ -74,8 +75,10 @@ public class ReShadeNightlyService
 
         // Write version marker using current UTC timestamp
         var versionTag = $"nightly-{DateTime.UtcNow:yyyy-MM-dd-HHmm}";
+        var previousVersion = GetStagedVersion();
         try { File.WriteAllText(VersionFile, versionTag); }
         catch (Exception ex) { CrashReporter.Log($"[ReShadeNightlyService.EnsureLatestAsync] Version file write failed — {ex.Message}"); }
+        UpdateHistory.Record("ReShade", "ReShade (Nightly)", previousVersion, versionTag, downloadedZipSize > 0 ? downloadedZipSize : null);
 
         // Persist the zip size for future comparison
         WriteLastKnownZipSize(downloadedZipSize);
@@ -84,11 +87,11 @@ public class ReShadeNightlyService
         try
         {
             foreach (var old in Directory.GetFiles(CacheDir, "ReShade_Setup_*.exe"))
-                try { File.Delete(old); } catch { }
+                try { File.Delete(old); } catch (Exception ex) { CrashReporter.Log($"[ReShadeNightlyService.EnsureLatestAsync] Failed to delete old installer — {ex.Message}"); }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[ReShadeNightlyService.EnsureLatestAsync] Old installer cleanup failed — {ex.Message}"); }
 
-        progress?.Report(($"ReShade nightly ({versionTag}) ready!", 100));
+        progress?.Report((L("ReShade nightly ({0}) ready!", versionTag), 100));
         CrashReporter.Log($"[ReShadeNightlyService.EnsureLatestAsync] Staged {versionTag} successfully (zip size={downloadedZipSize})");
         return true;
     }
@@ -185,7 +188,7 @@ public class ReShadeNightlyService
             }
             finally
             {
-                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch (Exception ex) { CrashReporter.Log($"[ReShadeNightlyService.DownloadAndExtractAsync] Temp zip cleanup failed — {ex.Message}"); }
             }
         }
         catch (Exception ex)
@@ -196,23 +199,29 @@ public class ReShadeNightlyService
     }
 
     /// <summary>
-    /// Gets the Content-Length of the remote zip via a HEAD request.
-    /// Returns the size in bytes, or -1 on failure.
+    /// Gets the size of the remote zip. Returns the size in bytes, or -1 on failure.
+    /// nightly.link answers HEAD with 404, so this sends a GET for the first byte only
+    /// (Range: bytes=0-0). nightly.link redirects to blob storage, which returns
+    /// 206 with "Content-Range: bytes 0-0/{total}". Only headers are read.
     /// </summary>
     private async Task<long> GetRemoteContentLengthAsync(string url)
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Head, url);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             if (!response.IsSuccessStatusCode)
             {
-                CrashReporter.Log($"[ReShadeNightlyService.GetRemoteContentLengthAsync] HEAD returned {response.StatusCode}");
+                CrashReporter.Log($"[ReShadeNightlyService.GetRemoteContentLengthAsync] Size check returned {response.StatusCode}");
                 return -1;
             }
 
-            var length = response.Content.Headers.ContentLength ?? -1;
-            CrashReporter.Log($"[ReShadeNightlyService.GetRemoteContentLengthAsync] Content-Length={length}");
+            // 206 → total from Content-Range; 200 (range ignored) → Content-Length of the full file.
+            var length = response.Content.Headers.ContentRange?.Length
+                ?? (response.StatusCode == System.Net.HttpStatusCode.OK ? response.Content.Headers.ContentLength : null)
+                ?? -1;
+            CrashReporter.Log($"[ReShadeNightlyService.GetRemoteContentLengthAsync] Remote size={length}");
             return length;
         }
         catch (Exception ex)
@@ -233,7 +242,7 @@ public class ReShadeNightlyService
             if (File.Exists(ZipSizeFile) && long.TryParse(File.ReadAllText(ZipSizeFile).Trim(), out var size))
                 return size;
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[ReShadeNightlyService.ReadLastKnownZipSize] Failed to read zip size file — {ex.Message}"); }
         return -1;
     }
 

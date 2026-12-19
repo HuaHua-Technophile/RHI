@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander;
 
@@ -11,7 +12,7 @@ namespace RenoDXCommander;
 /// Builds and shows the shader selection ContentDialog.
 /// Supports both global (Deploy/Cancel) and per-game (Confirm/Cancel) contexts.
 /// </summary>
-public static class ShaderPopupHelper
+public static partial class ShaderPopupHelper
 {
     public enum PopupContext { Global, PerGame }
 
@@ -19,31 +20,35 @@ public static class ShaderPopupHelper
     /// Shows the shader selection popup.
     /// Returns the list of selected pack IDs, or null if cancelled.
     /// Persists per-file exclusions as a side effect on confirm.
+    /// <paramref name="locked"/> packs are shown ticked and can't be changed ("Global + Select": the global packs); they
+    /// aren't in the returned list. <paramref name="note"/> is a line above the packs.
     /// </summary>
     public static async Task<List<string>?> ShowAsync(
         XamlRoot xamlRoot,
         IShaderPackService shaderPackService,
         List<string>? currentSelection,
-        PopupContext context)
+        PopupContext context,
+        IReadOnlyCollection<string>? locked = null,
+        string? note = null)
     {
         var packs = shaderPackService.AvailablePacks;
-        var primaryButtonText = context == PopupContext.Global ? "Deploy" : "Confirm";
+        var primaryButtonText = context == PopupContext.Global ? L("Deploy") : L("Confirm");
 
         // Handle empty packs state
         if (packs.Count == 0)
         {
             var emptyDlg = new ContentDialog
             {
-                Title             = "Select Shader Packs",
+                Title             = L("Select Shader Packs"),
                 Content           = new TextBlock
                 {
-                    Text       = "No shader packs available.",
+                    Text       = L("No shader packs available."),
                     FontSize   = 13,
                     Foreground = Brush(ResourceKeys.TextPrimaryBrush),
                 },
                 PrimaryButtonText      = primaryButtonText,
                 IsPrimaryButtonEnabled = false,
-                CloseButtonText        = "Cancel",
+                CloseButtonText        = L("Cancel"),
                 XamlRoot               = xamlRoot,
                 Background             = Brush(ResourceKeys.SurfaceOverlayBrush),
                 RequestedTheme         = ElementTheme.Dark,
@@ -55,20 +60,60 @@ public static class ShaderPopupHelper
         }
 
         var selected = new HashSet<string>(currentSelection ?? [], StringComparer.OrdinalIgnoreCase);
+        var lockedIds = new HashSet<string>(locked ?? [], StringComparer.OrdinalIgnoreCase);
+        selected.UnionWith(lockedIds);
 
-        // Build the include map once — used for dependency auto-select
-        Dictionary<string, HashSet<string>> includeMap;
-        try { includeMap = shaderPackService.BuildIncludeMap(); }
-        catch { includeMap = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase); }
-
-        // Build a fallback ownership map for uncached packs — filename → packId.
-        var uncachedPackOwnership = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (packId, _, _) in packs)
+        // Pre-compute pack cache state, exclusions, per-pack shader file lists, and custom shader list
+        // in one background pass (single directory scan + single settings snapshot instead of ~200 awaits).
+        var (packCacheState, uncachedPackOwnership, cachedPackFiles, customFiles) = await Task.Run(async () =>
         {
-            if (shaderPackService.IsPackCached(packId)) continue;
-            foreach (var file in shaderPackService.GetPackShaderFiles(new[] { packId }))
-                uncachedPackOwnership.TryAdd(file, packId);
-        }
+            Dictionary<string, (bool IsCached, HashSet<string> Exclusions)> cacheState;
+            if (shaderPackService is ShaderPackService concreteSvc)
+            {
+                cacheState = await concreteSvc.GetAllPackCacheStatesAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                cacheState = new Dictionary<string, (bool IsCached, HashSet<string> Exclusions)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (id, _, _) in packs)
+                {
+                    var cached = await shaderPackService.IsPackCachedAsync(id).ConfigureAwait(false);
+                    var excl   = cached
+                        ? await shaderPackService.GetExcludedFilesAsync(id).ConfigureAwait(false)
+                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    cacheState[id] = (cached, excl);
+                }
+            }
+
+            var uncached = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var cachedFiles = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (packId, _, _) in packs)
+            {
+                var files = shaderPackService.GetPackShaderFiles(new[] { packId });
+                if (cacheState.TryGetValue(packId, out var pcs) && pcs.IsCached)
+                    cachedFiles[packId] = files;
+                else
+                {
+                    foreach (var file in files)
+                        uncached.TryAdd(file, packId);
+                }
+            }
+
+            var custom = ShaderPackService.GetCustomPackFiles();
+            return (cacheState, uncached, cachedFiles, custom);
+        });
+
+        // Build the #include dependency map in the background without blocking the dialog from opening.
+        // It is only needed if the user expands a pack and ticks an individual shader file.
+        var includeMapTask = Task.Run(() =>
+        {
+            try { return shaderPackService.BuildIncludeMap(); }
+            catch (Exception ex)
+            {
+                CrashReporter.Log($"[ShaderPopupHelper] BuildIncludeMap failed: {ex.Message}");
+                return new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            }
+        });
 
         var panel = new StackPanel { Spacing = 4 };
 
@@ -78,8 +123,27 @@ public static class ShaderPopupHelper
         // Per-pack file sub-panels (expand/collapse) and their expand buttons
         var fileSubPanels  = new Dictionary<string, StackPanel>(StringComparer.OrdinalIgnoreCase);
         var expandButtons  = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
-        // Per-pack file checkboxes: packId → list of (filename, checkbox)
+        // Per-pack file checkboxes: packId → list of (filename, checkbox) (populated lazily on expand)
         var fileCheckBoxes = new Dictionary<string, List<(string File, CheckBox Box)>>(StringComparer.OrdinalIgnoreCase);
+        // Lazy builders that materialize a pack's per-file CheckBoxes on first expand/search/dependency
+        var materializeFiles = new Dictionary<string, Action>(StringComparer.OrdinalIgnoreCase);
+        // Tracks exclusions for packs whose per-file CheckBoxes have not been materialized yet
+        var pendingExclusions = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        void EnsureFilesMaterialized(string packId)
+        {
+            if (materializeFiles.Remove(packId, out var build))
+                build();
+        }
+
+        List<string> GetPackExclusions(string id, CheckBox box)
+        {
+            if (fileCheckBoxes.TryGetValue(id, out var fcList) && fcList.Count > 0)
+                return fcList.Where(fc => fc.Box.IsChecked != true).Select(fc => fc.File).ToList();
+            if (box.IsChecked == null && pendingExclusions.TryGetValue(id, out var pe) && pe.Count > 0)
+                return pe.ToList();
+            return new List<string>();
+        }
 
         // Guard flag used by profile-loading to suppress checkbox event re-entrancy
         bool profileLoading = false;
@@ -88,14 +152,14 @@ public static class ShaderPopupHelper
         bool allExpanded = false;
         var expandAllBtn = new Button
         {
-            Content             = "Expand All",
+            Content             = L("Expand All"),
             FontSize            = 12,
             Padding             = new Thickness(8, 4, 8, 4),
             HorizontalAlignment = HorizontalAlignment.Left,
         };
         var deselectAllBtn = new Button
         {
-            Content             = "Deselect All",
+            Content             = L("Deselect All"),
             FontSize            = 12,
             Padding             = new Thickness(8, 4, 8, 4),
             HorizontalAlignment = HorizontalAlignment.Left,
@@ -105,33 +169,13 @@ public static class ShaderPopupHelper
             allExpanded = !allExpanded;
             foreach (var (pid, sp) in fileSubPanels)
             {
+                if (allExpanded) EnsureFilesMaterialized(pid);
                 if (sp.Children.Count == 0) continue;
                 sp.Visibility = allExpanded ? Visibility.Visible : Visibility.Collapsed;
                 if (expandButtons.TryGetValue(pid, out var eb))
-                    eb.Content = allExpanded ? "▼" : "▶";
+                    SetExpanded(eb, allExpanded);
             }
-            expandAllBtn.Content = allExpanded ? "Collapse All" : "Expand All";
-        };
-        deselectAllBtn.Click += (s, ev) =>
-        {
-            profileLoading = true;
-            try
-            {
-                foreach (var (_, box) in checkBoxes)
-                    box.IsChecked = false;
-                foreach (var (_, fcList) in fileCheckBoxes)
-                    foreach (var (_, fcb) in fcList)
-                        fcb.IsChecked = false;
-                foreach (var (pid, sp) in fileSubPanels)
-                {
-                    sp.Visibility = Visibility.Collapsed;
-                    if (expandButtons.TryGetValue(pid, out var eb))
-                        eb.Content = "▶";
-                }
-                allExpanded = false;
-                expandAllBtn.Content = "Expand All";
-            }
-            finally { profileLoading = false; }
+            expandAllBtn.Content = allExpanded ? L("Collapse All") : L("Expand All");
         };
         var topButtonRow = new StackPanel
         {
@@ -145,7 +189,7 @@ public static class ShaderPopupHelper
         // ── Search box (right of Deselect All) ───────────────────────────────
         var searchBox = new TextBox
         {
-            PlaceholderText = "Search packs or shaders...",
+            PlaceholderText = L("Search packs or shaders..."),
             FontSize        = 12,
             MinWidth        = 220,
             Background      = Brush(ResourceKeys.SurfaceInputBrush),
@@ -161,6 +205,22 @@ public static class ShaderPopupHelper
         topButtonRow.Children.Add(searchBox);
 
         panel.Children.Add(topButtonRow);
+        if (!string.IsNullOrEmpty(note))
+            panel.Children.Add(new TextBlock
+            {
+                Text         = note,
+                FontSize     = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin       = new Thickness(2, -4, 0, 4),
+                Foreground   = Brush(ResourceKeys.TextSecondaryBrush),
+            });
+        var selectionSummary = new TextBlock
+        {
+            FontSize   = 12,
+            Margin     = new Thickness(2, -2, 0, 2),
+            Foreground = Brush(ResourceKeys.TextSecondaryBrush),
+        };
+        panel.Children.Add(selectionSummary);
 
         // ── Search filter action — wired after rows are built ─────────────────
         // packRows tracks (id, displayName, packCb, fileSubPanel) for filtering
@@ -171,15 +231,188 @@ public static class ShaderPopupHelper
         // ── Group packs by category ───────────────────────────────────────────
         var groups = packs
             .GroupBy(p => p.Category)
-            .OrderBy(g => g.Key);
+            .OrderBy(g => g.Key)
+            .ToList();
+
+        // Custom exclusions (customFiles already prefetched off UI thread above)
+        var customId       = ShaderPackService.CustomFilePackId;
+        var customExcl     = customFiles.Count > 0
+            ? await shaderPackService.GetExcludedFilesAsync(customId)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // customSelected is used for per-folder initial state — check if any custom folder ID is selected
+        var customSelected = selected.Any(s => s.StartsWith(customId + "_", StringComparison.OrdinalIgnoreCase) || s.Equals(customId, StringComparison.OrdinalIgnoreCase));
+        bool customSectionBuilt = false;
+
+        void BuildCustomShaderSection()
+        {
+            if (customSectionBuilt || customFiles.Count == 0) return;
+            customSectionBuilt = true;
+
+            // ── "Custom Shaders" plain section header (no checkbox, no expand) ──
+            panel.Children.Add(new TextBlock
+            {
+                Text       = L("Custom Shaders"),
+                FontSize   = 14,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = Brush(ResourceKeys.TextPrimaryBrush),
+                Margin     = new Thickness(0, checkBoxes.Count > 0 ? 10 : 4, 0, 4),
+            });
+            // No category header tracking needed — section header is decorative only
+            var customGrid = NewCardGrid();
+            panel.Children.Add(customGrid);
+
+            // ── Group files by first-level subfolder (or "General" for root files) ──
+            // Files look like "Shaders\VHS\HandHeld.fx" or "Textures\VHS\vhs_osd.png"
+            // or "Shaders\MyShader.fx" (root-level, no subfolder → "General")
+            var folderGroups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var relPath in customFiles)
+            {
+                // Strip leading "Shaders\" or "Textures\" prefix, then get first segment
+                var withoutBase = relPath;
+                if (withoutBase.StartsWith("Shaders" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    withoutBase = withoutBase[(("Shaders" + Path.DirectorySeparatorChar).Length)..];
+                else if (withoutBase.StartsWith("Textures" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    withoutBase = withoutBase[(("Textures" + Path.DirectorySeparatorChar).Length)..];
+
+                var segments = withoutBase.Split(Path.DirectorySeparatorChar, 2);
+                var folderName = segments.Length > 1 ? segments[0] : "General";
+                if (!folderGroups.ContainsKey(folderName))
+                    folderGroups[folderName] = new List<string>();
+                folderGroups[folderName].Add(relPath);
+            }
+
+            // ── Build one pack row per folder ──
+            foreach (var (folderName, folderFiles) in folderGroups.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                var folderId = $"{ShaderPackService.CustomFilePackId}_{folderName}";
+
+                // Per-folder sub-panel
+                var folderSubPanel = new StackPanel
+                {
+                    Orientation = Orientation.Vertical,
+                    Margin      = new Thickness(24, 0, 0, 0),
+                    Visibility  = Visibility.Collapsed,
+                };
+                var folderFileCbList = new List<(string File, CheckBox Box)>();
+                bool folderSelected = folderFiles.All(f => customSelected && !customExcl.Contains(Path.GetFileName(f)));
+
+                foreach (var relPath in folderFiles)
+                {
+                    var leafName = Path.GetFileName(relPath);
+                    var fileCb  = new CheckBox
+                    {
+                        Content   = new TextBlock
+                        {
+                            Text       = relPath,
+                            FontSize   = 12,
+                            Foreground = Brush(ResourceKeys.TextPrimaryBrush),
+                        },
+                        Margin    = new Thickness(0, 1, 0, 1),
+                        IsChecked = customSelected && !customExcl.Contains(leafName),
+                    };
+                    folderFileCbList.Add((leafName, fileCb));
+                    folderSubPanel.Children.Add(fileCb);
+                }
+
+                fileSubPanels[folderId]  = folderSubPanel;
+                fileCheckBoxes[folderId] = folderFileCbList;
+
+                bool? folderInitialState;
+                var folderAnySelected = folderFileCbList.Any(f => f.Box.IsChecked == true);
+                var folderAllSelected = folderFileCbList.All(f => f.Box.IsChecked == true);
+                if (!folderAnySelected)
+                    folderInitialState = false;
+                else if (!folderAllSelected)
+                    folderInitialState = null;
+                else
+                    folderInitialState = true;
+
+                var folderPackCb = new CheckBox
+                {
+                    IsThreeState = folderFileCbList.Count > 0,
+                    IsChecked    = folderInitialState,
+                    Margin       = new Thickness(0, 2, 0, 2),
+                };
+
+                var folderExpandBtn = MakeExpandButton(folderFileCbList.Count);
+                folderExpandBtn.Margin = new Thickness(0, 2, 0, 0);
+                ToolTipService.SetToolTip(folderExpandBtn, L("Show or hide the shader files in this folder."));
+                var capturedFolderSubPanel = folderSubPanel;
+                var capturedExpandBtn = folderExpandBtn;
+                folderExpandBtn.Click += (s, ev) =>
+                {
+                    bool nowExpanded = capturedFolderSubPanel.Visibility == Visibility.Collapsed;
+                    capturedFolderSubPanel.Visibility = nowExpanded ? Visibility.Visible : Visibility.Collapsed;
+                    SetExpanded(capturedExpandBtn, nowExpanded);
+                };
+                expandButtons[folderId] = folderExpandBtn;
+
+                var folderInnerPanel = new StackPanel { Spacing = 3 };
+                folderInnerPanel.Children.Add(MakeCardTitle(folderName, L("Your files"), good: true));
+                folderInnerPanel.Children.Add(folderExpandBtn);
+                folderPackCb.Content = folderInnerPanel;
+
+                bool folderCbInitializing = false;
+                var capturedFolderFileCbList = folderFileCbList;
+                var capturedFolderPackCb = folderPackCb;
+
+                folderPackCb.Checked += (s, ev) =>
+                {
+                    if (profileLoading || folderCbInitializing) return;
+                    folderCbInitializing = true;
+                    foreach (var (_, fcb) in capturedFolderFileCbList) fcb.IsChecked = true;
+                    folderCbInitializing = false;
+                };
+                folderPackCb.Unchecked += (s, ev) =>
+                {
+                    if (profileLoading || folderCbInitializing) return;
+                    folderCbInitializing = true;
+                    foreach (var (_, fcb) in capturedFolderFileCbList) fcb.IsChecked = false;
+                    folderCbInitializing = false;
+                };
+
+                foreach (var (_, fileCb) in capturedFolderFileCbList)
+                {
+                    fileCb.Checked += (s, ev) =>
+                    {
+                        if (profileLoading || folderCbInitializing) return;
+                        folderCbInitializing = true;
+                        bool allC = capturedFolderFileCbList.All(f => f.Box.IsChecked == true);
+                        bool anyC = capturedFolderFileCbList.Any(f => f.Box.IsChecked == true);
+                        capturedFolderPackCb.IsChecked = allC ? true : anyC ? null : false;
+                        folderCbInitializing = false;
+                    };
+                    fileCb.Unchecked += (s, ev) =>
+                    {
+                        if (profileLoading || folderCbInitializing) return;
+                        folderCbInitializing = true;
+                        bool allC = capturedFolderFileCbList.All(f => f.Box.IsChecked == true);
+                        bool anyC = capturedFolderFileCbList.Any(f => f.Box.IsChecked == true);
+                        capturedFolderPackCb.IsChecked = allC ? true : anyC ? null : false;
+                        folderCbInitializing = false;
+                    };
+                }
+
+                // Register with the shared checkBoxes/packRows using folderId so the confirm
+                // loop can collect excluded files per folder
+                checkBoxes.Add((folderId, folderPackCb));
+                packRows.Add((folderId, folderName, folderPackCb, folderSubPanel));
+
+                customGrid.Children.Add(MakePackCard(folderPackCb, folderSubPanel, lockedIds.Contains(folderId)));
+            }
+        }
 
         foreach (var group in groups)
         {
+            // Inject Custom Shaders before the Extra group
+            if (group.Key == ShaderPackService.PackCategory.Extra)
+                BuildCustomShaderSection();
+
             var headerText = group.Key switch
             {
-                ShaderPackService.PackCategory.Essential   => "Essential",
-                ShaderPackService.PackCategory.Recommended => "Recommended",
-                _                                          => "Extra",
+                ShaderPackService.PackCategory.Essential   => L("Essential"),
+                ShaderPackService.PackCategory.Recommended => L("Recommended"),
+                _                                          => L("Extra"),
             };
 
             var headerTextBlock = new TextBlock
@@ -191,6 +424,8 @@ public static class ShaderPopupHelper
                 Margin     = new Thickness(0, checkBoxes.Count > 0 ? 10 : 4, 0, 4),
             };
             panel.Children.Add(headerTextBlock);
+            var categoryGrid = NewCardGrid();
+            panel.Children.Add(categoryGrid);
             var categoryPackIds = new List<string>();
             categoryHeaders.Add((headerText, headerTextBlock, categoryPackIds));
 
@@ -198,13 +433,13 @@ public static class ShaderPopupHelper
             {
                 var capturedId  = id;
                 var description = shaderPackService.GetPackDescription(id);
-                var isCached    = shaderPackService.IsPackCached(id);
-
+                packCacheState.TryGetValue(id, out var packCs);
+                var isCached          = packCs.IsCached;
                 var initialExclusions = isCached
-                    ? shaderPackService.GetExcludedFiles(id)
+                    ? packCs.Exclusions
                     : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                // ── Build per-file sub-panel ──────────────────────────────────
+                // ── Build per-file sub-panel (populated lazily on first expand) ──
                 var fileSubPanel = new StackPanel
                 {
                     Orientation = Orientation.Vertical,
@@ -212,29 +447,10 @@ public static class ShaderPopupHelper
                     Visibility  = Visibility.Collapsed,
                 };
 
-                var fileCbList = new List<(string File, CheckBox Box)>();
-
-                if (isCached)
-                {
-                    var shaderFiles    = shaderPackService.GetPackShaderFiles(new[] { id });
-                    var packIsSelected = selected.Contains(id);
-                    foreach (var fileName in shaderFiles)
-                    {
-                        var fileCb = new CheckBox
-                        {
-                            Content   = new TextBlock
-                            {
-                                Text       = fileName,
-                                FontSize   = 12,
-                                Foreground = Brush(ResourceKeys.TextPrimaryBrush),
-                            },
-                            Margin    = new Thickness(0, 1, 0, 1),
-                            IsChecked = packIsSelected && !initialExclusions.Contains(fileName),
-                        };
-                        fileCbList.Add((fileName, fileCb));
-                        fileSubPanel.Children.Add(fileCb);
-                    }
-                }
+                var fileCbList  = new List<(string File, CheckBox Box)>();
+                var shaderFiles = isCached && cachedPackFiles.TryGetValue(id, out var cf) ? cf : Array.Empty<string>();
+                if (initialExclusions.Count > 0)
+                    pendingExclusions[id] = new HashSet<string>(initialExclusions, StringComparer.OrdinalIgnoreCase);
 
                 fileSubPanels[id]  = fileSubPanel;
                 fileCheckBoxes[id] = fileCbList;
@@ -249,68 +465,62 @@ public static class ShaderPopupHelper
 
                 var packCb = new CheckBox
                 {
-                    IsThreeState = isCached && fileCbList.Count > 0,
+                    IsThreeState = isCached && shaderFiles.Count > 0,
                     IsChecked    = packInitialState,
                     Margin       = new Thickness(0, 2, 0, 2),
                 };
 
-                var innerPanel = new StackPanel { Spacing = 0, MaxWidth = 490 };
-                var nameRow    = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                nameRow.Children.Add(new TextBlock
-                {
-                    Text              = displayName,
-                    FontSize          = 13,
-                    Foreground        = Brush(ResourceKeys.TextPrimaryBrush),
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                if (isCached)
-                {
-                    nameRow.Children.Add(new TextBlock
-                    {
-                        Text              = "✓",
-                        FontSize          = 13,
-                        Foreground        = Brush(ResourceKeys.AccentGreenBrush),
-                        VerticalAlignment = VerticalAlignment.Center,
-                    });
-                }
-
-                if (isCached && fileCbList.Count > 0)
-                {
-                    var expandBtn = new Button
-                    {
-                        Content           = "▶",
-                        FontSize          = 10,
-                        Padding           = new Thickness(4, 0, 4, 0),
-                        Margin            = new Thickness(4, 0, 0, 0),
-                        Visibility        = Visibility.Visible,
-                        VerticalAlignment = VerticalAlignment.Center,
-                    };
-                    expandButtons[id] = expandBtn;
-                    nameRow.Children.Add(expandBtn);
-
-                    expandBtn.Click += (s, ev) =>
-                    {
-                        var isExpanded = fileSubPanels[capturedId].Visibility == Visibility.Visible;
-                        fileSubPanels[capturedId].Visibility = isExpanded
-                            ? Visibility.Collapsed
-                            : Visibility.Visible;
-                        expandBtn.Content = isExpanded ? "▶" : "▼";
-                    };
-                }
-
-                innerPanel.Children.Add(nameRow);
-
+                // Card content: name + status, description, what it also selects, then the shader list link
+                var innerPanel = new StackPanel { Spacing = 3 };
+                innerPanel.Children.Add(MakeCardTitle(displayName, isCached ? L("Downloaded") : L("Downloads on deploy"), good: isCached));
                 if (!string.IsNullOrEmpty(description))
-                {
+                    innerPanel.Children.Add(MakeCardDescription(description));
+                var requiredNames = shaderPackService.GetRequiredPacks(id)
+                    .Select(r => packs.FirstOrDefault(p => p.Id.Equals(r, StringComparison.OrdinalIgnoreCase)).DisplayName ?? r)
+                    .ToList();
+                if (requiredNames.Count > 0)
                     innerPanel.Children.Add(new TextBlock
                     {
-                        Text         = description,
+                        Text         = L("Also selects {0}", string.Join(", ", requiredNames)),
                         FontSize     = 11,
-                        Opacity      = 0.6,
-                        Foreground   = Brush(ResourceKeys.TextPrimaryBrush),
                         TextWrapping = TextWrapping.Wrap,
-                        Width        = 340,
+                        Foreground   = Brush(ResourceKeys.TextSecondaryBrush),
+                        Opacity      = 0.8,
                     });
+
+                var repoUrl = shaderPackService.GetPackRepoUrl(id);
+                var hasExpand = isCached && shaderFiles.Count > 0;
+                if (hasExpand || repoUrl != null)
+                {
+                    var linksRow = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Spacing     = 14,
+                        Margin      = new Thickness(0, 2, 0, 0),
+                    };
+
+                    if (hasExpand)
+                    {
+                        var expandBtn = MakeExpandButton(shaderFiles.Count);
+                        ToolTipService.SetToolTip(expandBtn, L("Show or hide the shader files in this pack."));
+                        expandButtons[id] = expandBtn;
+                        linksRow.Children.Add(expandBtn);
+
+                        expandBtn.Click += (s, ev) =>
+                        {
+                            EnsureFilesMaterialized(capturedId);
+                            var isExpanded = fileSubPanels[capturedId].Visibility == Visibility.Visible;
+                            fileSubPanels[capturedId].Visibility = isExpanded
+                                ? Visibility.Collapsed
+                                : Visibility.Visible;
+                            SetExpanded(expandBtn, !isExpanded);
+                        };
+                    }
+
+                    if (repoUrl != null)
+                        linksRow.Children.Add(MakeDetailsButton(repoUrl));
+
+                    innerPanel.Children.Add(linksRow);
                 }
 
                 packCb.Content = innerPanel;
@@ -327,11 +537,12 @@ public static class ShaderPopupHelper
                     {
                         var depBox = checkBoxes.FirstOrDefault(c =>
                             c.Id.Equals(reqId, StringComparison.OrdinalIgnoreCase)).Box;
-                        if (depBox != null && depBox.IsChecked != true)
+                        if (depBox is { IsEnabled: true } && depBox.IsChecked != true)
                             depBox.IsChecked = true;
                     }
 
-                    if (fileCheckBoxes.TryGetValue(capturedId, out var fcList))
+                    pendingExclusions.Remove(capturedId);
+                    if (fileCheckBoxes.TryGetValue(capturedId, out var fcList) && fcList.Count > 0)
                     {
                         foreach (var (_, fcb) in fcList)
                             fcb.IsChecked = true;
@@ -341,7 +552,8 @@ public static class ShaderPopupHelper
                 packCb.Unchecked += (s, ev) =>
                 {
                     if (packCbInitializing || profileLoading) return;
-                    if (fileCheckBoxes.TryGetValue(capturedId, out var fcList))
+                    pendingExclusions.Remove(capturedId);
+                    if (fileCheckBoxes.TryGetValue(capturedId, out var fcList) && fcList.Count > 0)
                     {
                         foreach (var (_, fcb) in fcList)
                             fcb.IsChecked = false;
@@ -351,7 +563,7 @@ public static class ShaderPopupHelper
                         if (fileSubPanels.TryGetValue(capturedId, out var sp))
                         {
                             sp.Visibility = Visibility.Collapsed;
-                            eb.Content    = "▶";
+                            SetExpanded(eb, false);
                         }
                     }
                 };
@@ -359,58 +571,151 @@ public static class ShaderPopupHelper
                 checkBoxes.Add((id, packCb));
                 packRows.Add((id, displayName, packCb, fileSubPanel));
                 categoryPackIds.Add(id);
-                panel.Children.Add(packCb);
+                categoryGrid.Children.Add(MakePackCard(packCb, hasExpand ? fileSubPanel : null, lockedIds.Contains(id)));
 
-                if (fileCbList.Count > 0)
-                    panel.Children.Add(fileSubPanel);
-
-                // ── Wire file checkbox Checked/Unchecked → update pack tri-state
-                if (fileCbList.Count > 0)
+                // Register lazy builder for this pack's per-file checkboxes
+                if (hasExpand)
                 {
                     var capturedPackCb     = packCb;
                     var capturedFileCbList = fileCbList;
-                    var capturedIncMap     = includeMap;
+                    var capturedSubPanel   = fileSubPanel;
+                    var capturedFiles      = shaderFiles;
+                    var isLockedPack       = lockedIds.Contains(id);
 
-                    foreach (var (fileName, fileCb) in fileCbList)
+                    materializeFiles[id] = () =>
                     {
-                        var capturedFileName = fileName;
+                        var packState = capturedPackCb.IsChecked;
+                        var excl = pendingExclusions.TryGetValue(capturedId, out var pe)
+                            ? pe
+                            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                        fileCb.Checked += (s, ev) =>
+                        foreach (var fileName in capturedFiles)
                         {
-                            if (profileLoading) return;
-                            packCbInitializing = true;
-                            UpdatePackTriState(capturedPackCb, capturedFileCbList);
-                            packCbInitializing = false;
+                            var capturedFileName = fileName;
+                            var fileCb = new CheckBox
+                            {
+                                Content   = new TextBlock
+                                {
+                                    Text       = fileName,
+                                    FontSize   = 12,
+                                    Foreground = Brush(ResourceKeys.TextPrimaryBrush),
+                                },
+                                Margin    = new Thickness(0, 1, 0, 1),
+                                IsChecked = packState == true || (packState == null && !excl.Contains(fileName)),
+                                IsEnabled = !isLockedPack,
+                            };
 
-                            AutoSelectDependencies(capturedFileName, capturedId,
-                                capturedIncMap, checkBoxes, fileCheckBoxes,
-                                uncachedPackOwnership, shaderPackService);
-                        };
+                            fileCb.Checked += (s, ev) =>
+                            {
+                                if (profileLoading) return;
+                                packCbInitializing = true;
+                                UpdatePackTriState(capturedPackCb, capturedFileCbList);
+                                packCbInitializing = false;
 
-                        fileCb.Unchecked += (s, ev) =>
-                        {
-                            if (profileLoading) return;
-                            packCbInitializing = true;
-                            UpdatePackTriState(capturedPackCb, capturedFileCbList);
-                            packCbInitializing = false;
-                        };
-                    }
+                                var incMap = includeMapTask.IsCompletedSuccessfully ? includeMapTask.Result : null;
+                                if (incMap != null)
+                                    AutoSelectDependencies(capturedFileName, capturedId,
+                                        incMap, checkBoxes, fileCheckBoxes, cachedPackFiles,
+                                        EnsureFilesMaterialized, uncachedPackOwnership, shaderPackService);
+                            };
+
+                            fileCb.Unchecked += (s, ev) =>
+                            {
+                                if (profileLoading) return;
+                                packCbInitializing = true;
+                                UpdatePackTriState(capturedPackCb, capturedFileCbList);
+                                packCbInitializing = false;
+                            };
+
+                            capturedFileCbList.Add((fileName, fileCb));
+                            capturedSubPanel.Children.Add(fileCb);
+                        }
+                    };
                 }
             }
         }
 
+        // If no Extra group existed (all packs are Essential/Recommended), inject Custom at the end
+        BuildCustomShaderSection();
+
+        // The global packs of a "Global + Select" game: ticked, not changeable (their files neither)
+        foreach (var (id, box) in checkBoxes)
+        {
+            if (!lockedIds.Contains(id)) continue;
+            box.IsEnabled = false;
+            if (fileCheckBoxes.TryGetValue(id, out var lockedFiles))
+                foreach (var (_, fcb) in lockedFiles)
+                    fcb.IsEnabled = false;
+        }
+
+        // "N selected" on each category heading and at the top, kept up to date in O(P)
+        var checkBoxById = new Dictionary<string, CheckBox>(checkBoxes.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, box) in checkBoxes) checkBoxById[id] = box;
+        var packRowById = new Dictionary<string, CheckBox>(packRows.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, _, packCb, _) in packRows) packRowById[id] = packCb;
+
+        void UpdateSelectionCounts()
+        {
+            if (profileLoading) return;
+            foreach (var (category, header, ids) in categoryHeaders)
+            {
+                int on = 0;
+                foreach (var pid in ids)
+                    if (checkBoxById.TryGetValue(pid, out var b) && b.IsChecked != false) on++;
+                header.Text = HeadingText(category, on, ids.Count);
+            }
+            int total = 0;
+            foreach (var (_, box) in checkBoxes)
+                if (box.IsChecked != false) total++;
+            selectionSummary.Text = total == 0 ? L("Nothing selected yet. Tick the packs you want.")
+                : Plural(total, "1 selected", "{0} selected");
+        }
+        foreach (var (_, box) in checkBoxes)
+        {
+            box.Checked       += (_, _) => UpdateSelectionCounts();
+            box.Unchecked     += (_, _) => UpdateSelectionCounts();
+            box.Indeterminate += (_, _) => UpdateSelectionCounts();
+        }
+        deselectAllBtn.Click += (s, ev) =>
+        {
+            profileLoading = true;
+            try
+            {
+                foreach (var (id, box) in checkBoxes)
+                    if (!lockedIds.Contains(id))
+                    {
+                        box.IsChecked = false;
+                        pendingExclusions.Remove(id);
+                    }
+                foreach (var (id, fcList) in fileCheckBoxes)
+                    if (!lockedIds.Contains(id))
+                        foreach (var (_, fcb) in fcList)
+                            fcb.IsChecked = false;
+                foreach (var (pid, sp) in fileSubPanels)
+                {
+                    sp.Visibility = Visibility.Collapsed;
+                    if (expandButtons.TryGetValue(pid, out var eb))
+                        SetExpanded(eb, false);
+                }
+                allExpanded = false;
+                expandAllBtn.Content = L("Expand All");
+            }
+            finally { profileLoading = false; }
+            UpdateSelectionCounts();
+        };
+        UpdateSelectionCounts();
+
         var packScrollViewer = new ScrollViewer
         {
             Content                     = panel,
-            MaxHeight                   = 700,
+            MaxHeight                   = Math.Max(420, xamlRoot.Size.Height - 280), // as tall as the window allows
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Padding                     = new Thickness(0, 0, 8, 0),
+            Padding                     = new Thickness(0, 0, 12, 0),
         };
 
-        // ── Wire search box filter ────────────────────────────────────────────
-        searchBox.TextChanged += (s, ev) =>
+        // ── Wire search box filter (debounced 120 ms so rapid typing doesn't toggle hundreds of CheckBoxes per keystroke) ──
+        void ApplyShaderSearch()
         {
-            VisualStateManager.GoToState(searchBox, "ButtonVisible", true);
             var query = searchBox.Text.Trim();
             bool hasQuery = !string.IsNullOrEmpty(query);
 
@@ -429,20 +734,29 @@ public static class ShaderPopupHelper
                 // Match pack name
                 bool nameMatch = displayName.Contains(query, StringComparison.OrdinalIgnoreCase);
 
-                // Match any individual shader file name
+                // Match any individual shader file name (check raw string lists first so we only materialize matching packs)
                 bool fileMatch = false;
-                if (!nameMatch && fileCheckBoxes.TryGetValue(id, out var fcList))
+                if (!nameMatch)
                 {
-                    fileMatch = fcList.Any(fc => fc.File.Contains(query, StringComparison.OrdinalIgnoreCase));
-                    // Hide individual file rows that don't match the query
-                    if (fileMatch)
+                    if (fileCheckBoxes.TryGetValue(id, out var fcList) && fcList.Count > 0)
                     {
-                        foreach (var (file, fileCb) in fcList)
+                        fileMatch = fcList.Any(fc => fc.File.Contains(query, StringComparison.OrdinalIgnoreCase));
+                    }
+                    else if (cachedPackFiles.TryGetValue(id, out var rawFiles) && rawFiles.Count > 0)
+                    {
+                        fileMatch = rawFiles.Any(f => f.Contains(query, StringComparison.OrdinalIgnoreCase));
+                        if (fileMatch) EnsureFilesMaterialized(id);
+                    }
+
+                    // Hide individual file rows that don't match the query
+                    if (fileMatch && fileCheckBoxes.TryGetValue(id, out var matList))
+                    {
+                        foreach (var (file, fileCb) in matList)
                             fileCb.Visibility = file.Contains(query, StringComparison.OrdinalIgnoreCase)
                                 ? Visibility.Visible : Visibility.Collapsed;
                     }
                 }
-                else if (nameMatch && fileCheckBoxes.TryGetValue(id, out var allFcList))
+                else if (nameMatch && fileCheckBoxes.TryGetValue(id, out var allFcList) && allFcList.Count > 0)
                 {
                     // Pack name matched — show all file rows
                     foreach (var (_, fileCb) in allFcList)
@@ -459,20 +773,37 @@ public static class ShaderPopupHelper
                 {
                     sp.Visibility = Visibility.Visible;
                     if (expandButtons.TryGetValue(id, out var eb))
-                        eb.Content = "▼";
+                        SetExpanded(eb, true);
                 }
             }
 
             // Show/hide category headers based on whether any pack in that category is visible
             foreach (var (_, header, packIds) in categoryHeaders)
             {
-                bool anyVisible = packIds.Any(pid =>
-                {
-                    var row = packRows.FirstOrDefault(r => r.Id.Equals(pid, StringComparison.OrdinalIgnoreCase));
-                    return row.PackCb?.Visibility == Visibility.Visible;
-                });
+                bool anyVisible = false;
+                foreach (var pid in packIds)
+                    if (packRowById.TryGetValue(pid, out var cb) && cb.Visibility == Visibility.Visible) { anyVisible = true; break; }
                 header.Visibility = anyVisible ? Visibility.Visible : Visibility.Collapsed;
             }
+        }
+
+        DispatcherTimer? shaderSearchTimer = null;
+        searchBox.TextChanged += (s, ev) =>
+        {
+            VisualStateManager.GoToState(searchBox, "ButtonVisible", true);
+            if (string.IsNullOrEmpty(searchBox.Text))
+            {
+                shaderSearchTimer?.Stop();
+                ApplyShaderSearch();
+                return;
+            }
+            if (shaderSearchTimer == null)
+            {
+                shaderSearchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+                shaderSearchTimer.Tick += (_, _) => { shaderSearchTimer.Stop(); ApplyShaderSearch(); };
+            }
+            shaderSearchTimer.Stop();
+            shaderSearchTimer.Start();
         };
 
         // Enter key unfocuses the search box without moving cursor elsewhere
@@ -501,7 +832,7 @@ public static class ShaderPopupHelper
         // Header
         profilePanel.Children.Add(new TextBlock
         {
-            Text       = "Profiles",
+            Text       = L("Profiles"),
             FontSize   = 13,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = Brush(ResourceKeys.TextPrimaryBrush),
@@ -521,7 +852,7 @@ public static class ShaderPopupHelper
         // Inline rename TextBox for new profile (hidden until "New" is clicked)
         var newProfileBox = new TextBox
         {
-            PlaceholderText = "Profile name",
+            PlaceholderText = L("Profile name"),
             FontSize        = 12,
             Margin          = new Thickness(0, 2, 0, 2),
             Visibility      = Visibility.Collapsed,
@@ -553,11 +884,7 @@ public static class ShaderPopupHelper
             foreach (var (id, box) in checkBoxes)
             {
                 if (box.IsChecked == false) continue;
-                if (!fileCheckBoxes.TryGetValue(id, out var fcList) || fcList.Count == 0) continue;
-                var excl = fcList
-                    .Where(fc => fc.Box.IsChecked != true)
-                    .Select(fc => fc.File)
-                    .ToList();
+                var excl = GetPackExclusions(id, box);
                 if (excl.Count > 0)
                     result[id] = excl;
             }
@@ -575,20 +902,22 @@ public static class ShaderPopupHelper
 
                 foreach (var (id, box) in checkBoxes)
                 {
+                    if (lockedIds.Contains(id)) continue;
                     bool isSelected = profileSelected.Contains(id);
 
                     // Determine file-level state
                     if (!isSelected)
                     {
                         box.IsChecked = false;
-                        if (fileCheckBoxes.TryGetValue(id, out var fcList2))
+                        pendingExclusions.Remove(id);
+                        if (fileCheckBoxes.TryGetValue(id, out var fcList2) && fcList2.Count > 0)
                             foreach (var (_, fcb) in fcList2)
                                 fcb.IsChecked = false;
                         // Collapse sub-panel
                         if (fileSubPanels.TryGetValue(id, out var sp2))
                             sp2.Visibility = Visibility.Collapsed;
                         if (expandButtons.TryGetValue(id, out var eb2))
-                            eb2.Content = "▶";
+                            SetExpanded(eb2, false);
                     }
                     else
                     {
@@ -597,30 +926,36 @@ public static class ShaderPopupHelper
                         if (profile.FileExclusions.TryGetValue(id, out var exclList))
                             excl = new HashSet<string>(exclList, StringComparer.OrdinalIgnoreCase);
 
-                        if (fileCheckBoxes.TryGetValue(id, out var fcList))
+                        if (fileCheckBoxes.TryGetValue(id, out var fcList) && fcList.Count > 0)
                         {
                             foreach (var (fileName, fcb) in fcList)
                                 fcb.IsChecked = excl == null || !excl.Contains(fileName);
 
-                            // Set tri-state based on file states
-                            bool hasFiles = fcList.Count > 0;
-                            if (hasFiles)
+                            int checkedCount = fcList.Count(fc => fc.Box.IsChecked == true);
+                            if (checkedCount == fcList.Count)
+                                box.IsChecked = true;
+                            else if (checkedCount == 0)
+                                box.IsChecked = false;
+                            else
+                                box.IsChecked = null;
+                        }
+                        else if (cachedPackFiles.TryGetValue(id, out var rawFiles) && rawFiles.Count > 0)
+                        {
+                            if (excl != null && excl.Count > 0)
                             {
-                                int checkedCount = fcList.Count(fc => fc.Box.IsChecked == true);
-                                if (checkedCount == fcList.Count)
-                                    box.IsChecked = true;
-                                else if (checkedCount == 0)
-                                    box.IsChecked = false;
-                                else
-                                    box.IsChecked = null;
+                                pendingExclusions[id] = excl;
+                                int checkedCount = rawFiles.Count(f => !excl.Contains(f));
+                                box.IsChecked = checkedCount == rawFiles.Count ? true : checkedCount == 0 ? false : null;
                             }
                             else
                             {
+                                pendingExclusions.Remove(id);
                                 box.IsChecked = true;
                             }
                         }
                         else
                         {
+                            pendingExclusions.Remove(id);
                             box.IsChecked = true;
                         }
                     }
@@ -630,6 +965,7 @@ public static class ShaderPopupHelper
             {
                 profileLoading = false;
             }
+            UpdateSelectionCounts();
         }
 
         // ── Helper: rebuild the profile list rows ─────────────────────────────
@@ -677,6 +1013,7 @@ public static class ShaderPopupHelper
                     HorizontalContentAlignment = HorizontalAlignment.Left,
                     MinWidth            = 0,
                 };
+                ToolTipService.SetToolTip(nameBtn, L("Load this profile's shader selection."));
                 int nameBtnWidth = context == PopupContext.Global ? 120 : 170;
 
                 nameBtn.Click += (s, ev) =>
@@ -700,6 +1037,7 @@ public static class ShaderPopupHelper
                         VerticalAlignment = VerticalAlignment.Center,
                         Opacity           = 0.6,
                     };
+                    ToolTipService.SetToolTip(editBtn, L("Rename profile."));
                     editBtn.Click += (s, ev) =>
                     {
                         // Replace name button with inline TextBox in the row
@@ -753,8 +1091,32 @@ public static class ShaderPopupHelper
                         Padding           = new Thickness(4, 2, 4, 2),
                         VerticalAlignment = VerticalAlignment.Center,
                     };
+                    // Inline confirm (this list lives inside a ContentDialog, so no second dialog):
+                    // first click arms the button, a second click deletes. Moving the pointer away
+                    // or leaving the button disarms it, so doing nothing means Cancel.
+                    var delTip = L("Delete this profile.");
+                    bool delArmed = false;
+                    ToolTipService.SetToolTip(delBtn, delTip);
+                    void DisarmDelete()
+                    {
+                        if (!delArmed) return;
+                        delArmed = false;
+                        delBtn.Content = "X";
+                        delBtn.ClearValue(Control.ForegroundProperty);
+                        ToolTipService.SetToolTip(delBtn, delTip);
+                    }
+                    delBtn.PointerExited += (s, ev) => DisarmDelete();
+                    delBtn.LostFocus     += (s, ev) => DisarmDelete();
                     delBtn.Click += (s, ev) =>
                     {
+                        if (!delArmed)
+                        {
+                            delArmed = true;
+                            delBtn.Content    = L("Delete?");
+                            delBtn.Foreground = Brush(ResourceKeys.AccentRedBrush);
+                            ToolTipService.SetToolTip(delBtn, L("Click again to delete this profile."));
+                            return;
+                        }
                         CrashReporter.Log($"[ShaderPopupHelper.ShowAsync] Deleted profile '{profiles[capturedIdx].Name}'");
                         profiles.RemoveAt(capturedIdx);
                         if (activeProfileIdx == capturedIdx)
@@ -780,7 +1142,7 @@ public static class ShaderPopupHelper
             // Save button
             var saveBtn = new Button
             {
-                Content  = "Save",
+                Content  = L("Save"),
                 FontSize = 12,
                 Padding  = new Thickness(8, 4, 8, 4),
                 Margin   = new Thickness(0, 6, 0, 2),
@@ -819,10 +1181,10 @@ public static class ShaderPopupHelper
                 rebuildProfileList!();
             };
             profilePanel.Children.Add(saveBtn);
-            ToolTipService.SetToolTip(saveBtn, "Save the current shader selection into the highlighted profile. If no profile is selected, a new one is created automatically.");
+            ToolTipService.SetToolTip(saveBtn, L("Save the current shader selection into the highlighted profile. If no profile is selected, a new one is created automatically."));
             var newBtn = new Button
             {
-                Content  = "New",
+                Content  = L("New"),
                 FontSize = 12,
                 Padding  = new Thickness(8, 4, 8, 4),
                 Margin   = new Thickness(0, 2, 0, 2),
@@ -840,7 +1202,7 @@ public static class ShaderPopupHelper
                 newProfileBox.SelectAll();
             };
             profilePanel.Children.Add(newBtn);
-            ToolTipService.SetToolTip(newBtn, "Create a new profile from the current shader selection. You'll be prompted to enter a name.");
+            ToolTipService.SetToolTip(newBtn, L("Create a new profile from the current shader selection. You'll be prompted to enter a name."));
             profilePanel.Children.Add(newProfileBox);
 
             // Confirm new profile on Enter or focus lost
@@ -887,7 +1249,7 @@ public static class ShaderPopupHelper
             // Export button
             var exportBtn = new Button
             {
-                Content  = "Export",
+                Content  = L("Export"),
                 FontSize = 12,
                 Padding  = new Thickness(8, 4, 8, 4),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -902,13 +1264,9 @@ public static class ShaderPopupHelper
                     foreach (var (id, box) in checkBoxes)
                     {
                         if (box.IsChecked == false) continue;
-                        if (!fileCheckBoxes.TryGetValue(id, out var fcList) || fcList.Count == 0) continue;
-                        var excl = fcList
-                            .Where(fc => fc.Box.IsChecked != true)
-                            .Select(fc => fc.File)
-                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var excl = GetPackExclusions(id, box);
                         if (excl.Count > 0)
-                            exclDict[id] = excl;
+                            exclDict[id] = excl.ToHashSet(StringComparer.OrdinalIgnoreCase);
                     }
 
                     var zipPath = ShaderProfileService.BuildExportZip(packIds, exclDict, shaderPackService,
@@ -922,7 +1280,7 @@ public static class ShaderPopupHelper
 
                     CrashReporter.Log($"[ShaderPopupHelper.ShowAsync] Exported shaders zip to clipboard: {zipPath}");
 
-                    exportStatusLabel.Text       = "Copied to clipboard";
+                    exportStatusLabel.Text       = L("Copied to clipboard");
                     exportStatusLabel.Visibility = Visibility.Visible;
 
                     // Clear after 3 seconds
@@ -944,19 +1302,19 @@ public static class ShaderPopupHelper
                 }
             };
             profilePanel.Children.Add(exportBtn);
-            ToolTipService.SetToolTip(exportBtn, "Zip the currently selected shader files and copy the archive to your clipboard. Paste directly into Discord to share.");
+            ToolTipService.SetToolTip(exportBtn, L("Zip the currently selected shader files and copy the archive to your clipboard. Paste directly into Discord to share."));
             profilePanel.Children.Add(exportStatusLabel);
 
             // Import button
             var importBtn = new Button
             {
-                Content  = "Import",
+                Content  = L("Import"),
                 FontSize = 12,
                 Padding  = new Thickness(8, 4, 8, 4),
                 Margin   = new Thickness(0, 2, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
             };
-            ToolTipService.SetToolTip(importBtn, "Import a shader profile from a .zip archive exported by RHI.");
+            ToolTipService.SetToolTip(importBtn, L("Import a shader profile from a .zip archive exported by RHI."));
 
             var importStatusLabel = new TextBlock
             {
@@ -983,14 +1341,14 @@ public static class ShaderPopupHelper
                         ofn.filter     = "ZIP Archives (*.zip)\0*.zip\0All Files (*.*)\0*.*\0";
                         ofn.file       = new string(new char[260]);
                         ofn.maxFile    = ofn.file.Length;
-                        ofn.title      = "Import Shader Profile";
+                        ofn.title      = L("Import Shader Profile");
                         ofn.flags      = 0x00080000 | 0x00001000; // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
                         return NativeInterop.GetOpenFileName(ref ofn) ? ofn.file.TrimEnd('\0') : null;
                     });
                     if (string.IsNullOrEmpty(zipPath)) return;
 
                     importBtn.IsEnabled = false;
-                    importStatusLabel.Text       = "Importing...";
+                    importStatusLabel.Text       = L("Importing...");
                     importStatusLabel.Foreground = Brush(ResourceKeys.AccentGreenBrush);
                     importStatusLabel.Visibility = Visibility.Visible;
 
@@ -998,7 +1356,7 @@ public static class ShaderPopupHelper
 
                     if (result == null)
                     {
-                        importStatusLabel.Text       = "Invalid archive — not an RHI shader profile.";
+                        importStatusLabel.Text       = L("Invalid archive — not an RHI shader profile.");
                         importStatusLabel.Foreground = Brush(ResourceKeys.AccentRedBrush);
                         importStatusLabel.Visibility = Visibility.Visible;
                     }
@@ -1020,8 +1378,8 @@ public static class ShaderPopupHelper
                         ApplyProfileToPanel(importedProfile);
 
                         var msg = extractedPackIds.Count > 0
-                            ? $"Imported — {extractedPackIds.Count} pack(s) extracted from archive."
-                            : "Imported.";
+                            ? L("Imported — {0} pack(s) extracted from archive.", extractedPackIds.Count)
+                            : L("Imported.");
                         importStatusLabel.Text       = msg;
                         importStatusLabel.Foreground = Brush(ResourceKeys.AccentGreenBrush);
                         importStatusLabel.Visibility = Visibility.Visible;
@@ -1047,6 +1405,31 @@ public static class ShaderPopupHelper
 
             profilePanel.Children.Add(importBtn);
             profilePanel.Children.Add(importStatusLabel);
+
+            // ── Open Custom Folder button ──────────────────────────────────────
+            profilePanel.Children.Add(new Border { Height = 1, Background = Brush(ResourceKeys.BorderDefaultBrush), Margin = new Thickness(0, 10, 0, 10) });
+            var openCustomBtn = new Button
+            {
+                Content             = L("Open Custom Folder"),
+                FontSize            = 12,
+                Padding             = new Thickness(8, 4, 8, 4),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            ToolTipService.SetToolTip(openCustomBtn, L("Open your Custom shader folder — place .fx files in Shaders\\ and textures in Textures\\ to add them to the picker above."));
+            openCustomBtn.Click += async (s, ev) =>
+            {
+                try
+                {
+                    Directory.CreateDirectory(ShaderPackService.CustomShadersDir);
+                    Directory.CreateDirectory(ShaderPackService.CustomTexturesDir);
+                    await Windows.System.Launcher.LaunchFolderPathAsync(ShaderPackService.CustomDir);
+                }
+                catch (Exception ex)
+                {
+                    CrashReporter.Log($"[ShaderPopupHelper] Failed to open Custom folder — {ex.Message}");
+                }
+            };
+            profilePanel.Children.Add(openCustomBtn);
         }
 
         // ── Two-column layout grid ─────────────────────────────────────────────
@@ -1075,42 +1458,47 @@ public static class ShaderPopupHelper
 
         var dlg = new ContentDialog
         {
-            Title             = "Select Shader Packs",
+            Title             = L("Select Shader Packs"),
             Content           = contentGrid,
             PrimaryButtonText = primaryButtonText,
-            CloseButtonText   = "Cancel",
+            CloseButtonText   = L("Cancel"),
             XamlRoot          = xamlRoot,
             Background        = Brush(ResourceKeys.SurfaceOverlayBrush),
             RequestedTheme    = ElementTheme.Dark,
-            MinWidth          = 920,
+            MinWidth          = Math.Min(1180, Math.Max(600, xamlRoot.Size.Width - 80)),
         };
-        dlg.Resources["ContentDialogMaxWidth"] = 980.0;
+        // Wide and tall enough for two columns of pack cards (ContentDialog caps both unless raised)
+        dlg.Resources["ContentDialogMaxWidth"] = Math.Min(1240.0, Math.Max(640, xamlRoot.Size.Width - 40));
+        dlg.Resources["ContentDialogMaxHeight"] = Math.Max(500, xamlRoot.Size.Height - 40);
 
         var dialogResult = await DialogService.ShowSafeAsync(dlg);
         if (dialogResult != ContentDialogResult.Primary)
             return null;
 
         // ── Build confirmed selection and persist per-file exclusions ─────────
+        // SetExcludedFiles calls _settingsLock.Wait() synchronously — offload to background
+        // thread so the UI thread isn't blocked while the lock may be held by a download.
         var confirmed = new List<string>();
+        var exclusionsToWrite = new List<(string Id, IEnumerable<string> Excluded)>();
+
         foreach (var (id, box) in checkBoxes)
         {
-            if (box.IsChecked == false) continue;
+            if (box.IsChecked == false || lockedIds.Contains(id)) continue;
             confirmed.Add(id);
 
-            if (!fileCheckBoxes.TryGetValue(id, out var fcList) || fcList.Count == 0)
-            {
-                shaderPackService.SetExcludedFiles(id, Array.Empty<string>());
-                continue;
-            }
-
-            var excludedFiles = fcList
-                .Where(fc => fc.Box.IsChecked != true)
-                .Select(fc => fc.File)
-                .ToList();
-
-            shaderPackService.SetExcludedFiles(id, excludedFiles);
-            CrashReporter.Log($"[ShaderPopupHelper.ShowAsync] Pack '{id}': {excludedFiles.Count} file(s) excluded");
+            var excludedFiles = GetPackExclusions(id, box);
+            exclusionsToWrite.Add((id, excludedFiles));
+            if (excludedFiles.Count > 0)
+                CrashReporter.Log($"[ShaderPopupHelper.ShowAsync] Pack '{id}': {excludedFiles.Count} file(s) excluded");
         }
+
+        // Write exclusions off the UI thread
+        var capturedExclusions = exclusionsToWrite;
+        _ = Task.Run(() =>
+        {
+            foreach (var (id, excluded) in capturedExclusions)
+                shaderPackService.SetExcludedFiles(id, excluded);
+        });
 
         return confirmed;
     }
@@ -1135,6 +1523,8 @@ public static class ShaderPopupHelper
         Dictionary<string, HashSet<string>> includeMap,
         List<(string Id, CheckBox Box)> checkBoxes,
         Dictionary<string, List<(string File, CheckBox Box)>> fileCheckBoxes,
+        Dictionary<string, IReadOnlyList<string>> cachedPackFiles,
+        Action<string> ensureFilesMaterialized,
         Dictionary<string, string> uncachedPackOwnership,
         IShaderPackService shaderPackService)
     {
@@ -1147,6 +1537,16 @@ public static class ShaderPopupHelper
 
             foreach (var (packId, fcList) in fileCheckBoxes)
             {
+                // Never auto-select custom user files as dependencies — the user must select them explicitly.
+                if (packId.StartsWith(ShaderPackService.CustomFilePackId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (fcList.Count == 0 && cachedPackFiles.TryGetValue(packId, out var rawFiles)
+                    && rawFiles.Any(f => f.Equals(dep, StringComparison.OrdinalIgnoreCase)))
+                {
+                    ensureFilesMaterialized(packId);
+                }
+
                 var match = fcList.FirstOrDefault(fc =>
                     fc.File.Equals(dep, StringComparison.OrdinalIgnoreCase));
                 if (match.Box != null)
@@ -1161,6 +1561,7 @@ public static class ShaderPopupHelper
                 uncachedPackOwnership.TryGetValue(dep, out depPackId);
 
             if (depPackId == null) continue;
+            if (checkBoxes.Any(c => !c.Box.IsEnabled && c.Id.Equals(depPackId, StringComparison.OrdinalIgnoreCase))) continue; // a locked global pack
 
             var packBox = checkBoxes.FirstOrDefault(c =>
                 c.Id.Equals(depPackId, StringComparison.OrdinalIgnoreCase)).Box;

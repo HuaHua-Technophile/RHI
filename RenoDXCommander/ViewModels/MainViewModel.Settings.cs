@@ -1,21 +1,15 @@
-﻿// MainViewModel.Settings.cs -- Settings persistence, name mappings, overrides, and per-game configuration.
+// MainViewModel.Settings.cs -- Settings persistence, name mappings, overrides, and per-game configuration.
 
 using Microsoft.Extensions.DependencyInjection;
 using System.Text.Json;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
 public partial class MainViewModel
 {
-    /// <summary>Returns the persisted Vulkan rendering path for a game, or "DirectX" if none set.</summary>
-    public string GetVulkanRenderingPath(string gameName, string store = "")
-    {
-        var key = GameKey.From(gameName, store).ToKey();
-        return _vulkanRenderingPaths.TryGetValue(key, out var path) ? path : "DirectX";
-    }
-
     /// <summary>Sets the per-game Vulkan rendering path preference. "DirectX" removes the override (default).</summary>
     public void SetVulkanRenderingPath(string gameName, string renderingPath, string store = "")
     {
@@ -126,13 +120,17 @@ public partial class MainViewModel
     }
 
     /// <summary>Returns true if the channel value is a legacy version string (not null, not "Stable", not "Nightly", not "Custom").</summary>
-    public static bool IsLegacyVersion(string? channel)
+    public static bool IsLegacyVersion(string? channel) => AuxInstallService.IsLegacyVersion(channel);
+
+    /// <summary>
+    /// The channel to install ReShade from for this game: null for No Addons (the latest build without add-on
+    /// support), except a legacy version without add-on support, which is passed on with the No Addons flag.
+    /// </summary>
+    internal string? ReShadeInstallChannel(GameCardViewModel card)
     {
-        if (string.IsNullOrEmpty(channel)) return false;
-        if (string.Equals(channel, "Stable", StringComparison.OrdinalIgnoreCase)) return false;
-        if (string.Equals(channel, "Nightly", StringComparison.OrdinalIgnoreCase)) return false;
-        if (string.Equals(channel, "Custom", StringComparison.OrdinalIgnoreCase)) return false;
-        return true;
+        var channel = ResolveReShadeChannel(card.GameName, card.Source ?? "");
+        if (!card.UseNormalReShade) return channel;
+        return AuxInstallService.IsLegacyNoAddonChannel(channel) ? channel : null;
     }
 
     /// <summary>
@@ -201,37 +199,240 @@ public partial class MainViewModel
                 _ => DxvkVariant.Development,
             };
         }
-        return _dxvkService.SelectedVariant;
+        return GlobalDxvkVariant();
     }
+
+    /// <summary>The global DXVK variant saved in settings (Lilium HDR when nothing is saved).</summary>
+    public DxvkVariant GlobalDxvkVariant() => _settingsViewModel.DxvkVariant switch
+    {
+        "Stable" => DxvkVariant.Stable,
+        "Development" => DxvkVariant.Development,
+        _ => DxvkVariant.LiliumHdr,
+    };
 
     // ── OptiScaler Variant Override ───────────────────────────────────────────
 
-    /// <summary>Returns the OptiScaler variant for a game. "Stable" or "Nightly". Defaults to "Stable".</summary>
+    /// <summary>
+    /// Returns the OptiScaler variant for a game: "Stable", "Nightly", "DlssNr", "F5" or a custom
+    /// build ("Custom:&lt;slug&gt;", see <see cref="OsVariants"/>). A game
+    /// without its own choice uses the Settings default (<see cref="SettingsViewModel.OsDefaultVariant"/>).
+    /// </summary>
     public string GetOsVariant(string gameName, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
         if (_gameNameService.OsVariantOverrides.TryGetValue(key, out var v)) return v;
         // name-only fallback for legacy
         if (_gameNameService.OsVariantOverrides.TryGetValue(gameName, out var v2)) return v2;
-        return "Stable";
+        // A default that points at a custom build the user has since removed falls back to Stable
+        return string.IsNullOrEmpty(Settings.OsDefaultVariant) || !OsVariants.IsKnown(Settings.OsDefaultVariant)
+            ? "Stable" : Settings.OsDefaultVariant;
     }
 
-    /// <summary>Sets the OptiScaler variant for a game. Null or "Stable" removes the override.</summary>
+    /// <summary>Sets the OptiScaler variant for a game ("Stable" is kept as an explicit choice). Null removes it, so the game follows the Settings default.</summary>
     public void SetOsVariant(string gameName, string? value, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
-        if (value == null || value == "Stable")
+        if (value == null)
             _gameNameService.OsVariantOverrides.Remove(key);
         else
             _gameNameService.OsVariantOverrides[key] = value;
         SaveNameMappings();
     }
 
+    /// <summary>
+    /// Changes the default OptiScaler version for new installs. Games that already have OptiScaler
+    /// keep the version they have: theirs is saved as their own choice first, so the new default
+    /// only applies to games without OptiScaler.
+    /// </summary>
+    public void SetOsDefaultVariant(string value)
+    {
+        if (!OsVariants.IsKnown(value) || value == Settings.OsDefaultVariant) return;
+        int pinned = 0;
+        foreach (var card in _allCards.ToList())
+        {
+            if (!card.IsOsInstalled) continue;
+            var key = GameKey.From(card.GameName, card.Source ?? "").ToKey();
+            if (_gameNameService.OsVariantOverrides.ContainsKey(key) || _gameNameService.OsVariantOverrides.ContainsKey(card.GameName)) continue;
+            _gameNameService.OsVariantOverrides[key] = GetOsVariant(card.GameName, card.Source ?? "");
+            pinned++;
+        }
+        CrashReporter.Log($"[MainViewModel.SetOsDefaultVariant] {Settings.OsDefaultVariant} -> {value}; kept the current version for {pinned} installed game(s)");
+        Settings.OsDefaultVariant = value;
+        SaveSettingsPublic();
+        SaveNameMappings();
+    }
+
+    // ── OptiScaler Nightly cleanup ────────────────────────────────────────────
+
+    /// <summary>Install folders of hidden games (background syncs leave them alone). Snapshot; safe off the UI thread.</summary>
+    internal IReadOnlyCollection<string>? HiddenInstallPaths()
+    {
+        try
+        {
+            return _allCards.ToArray()
+                .Where(c => c.IsHidden && !string.IsNullOrEmpty(c.InstallPath))
+                .Select(c => c.InstallPath!)
+                .ToList();
+        }
+        catch (InvalidOperationException ex) // list changed while copying
+        {
+            _crashReporter.Log($"[MainViewModel.HiddenInstallPaths] {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The nightly builds to keep when old ones are removed: every build a game is pinned to (its
+    /// OptiScaler ⚙, Control's UE fix). Null when Settings › Remove old Nightly builds is off.
+    /// </summary>
+    internal IReadOnlyCollection<string>? NightlyBuildsToKeep()
+    {
+        if (!Settings.OsNightlyCleanup) return null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                return _gameNameService.OsNightlyBuild.Values
+                    .Where(v => !string.IsNullOrEmpty(v))
+                    .ToHashSet(StringComparer.Ordinal);
+            }
+            catch (InvalidOperationException) { } // the pins changed while copying: try again
+        }
+        CrashReporter.Log("[MainViewModel.NightlyBuildsToKeep] Pins kept changing — skipping cleanup");
+        return null;
+    }
+
+    /// <summary>
+    /// Removes old nightly builds now when the setting is on (background thread). Returns what was
+    /// removed, or (0, 0).
+    /// </summary>
+    internal (int Removed, long Bytes) CleanUpOldNightlyBuilds()
+    {
+        if (NightlyBuildsToKeep() is not { } keep) return (0, 0);
+        return _optiScalerService.RemoveOldNightlyBuilds(keep);
+    }
+
+    // ── OptiScaler Nightly Build ──────────────────────────────────────────────
+
+    /// <summary>Returns the pinned nightly build date for a game. Empty string = "Latest" (auto-update).</summary>
+    public string GetOsNightlyBuild(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.OsNightlyBuild.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.OsNightlyBuild.TryGetValue(gameName, out var v2) && !string.IsNullOrEmpty(v2)) return v2;
+        return ""; // absent = Latest
+    }
+
+    /// <summary>
+    /// The release a game is pinned to for a Stable / DLSS NR / F5 / fork install (OptiScaler ⚙ › Release),
+    /// or null. Shares the per-game pin value with Nightly; an 8-digit nightly date isn't a release pin.
+    /// </summary>
+    public string? GetOsPinnedRelease(string gameName, string store = "")
+    {
+        var variant = GetOsVariant(gameName, store);
+        if (!OsReleaseService.SupportsPinning(variant)) return null;
+        var pin = GetOsNightlyBuild(gameName, store);
+        if (string.IsNullOrEmpty(pin) || (pin.Length == 8 && pin.All(char.IsDigit))) return null;
+        return pin;
+    }
+
+    /// <summary>Sets the pinned nightly build date for a game. Null or empty = Latest (removes pin and auto-update exemption).</summary>
+    public void SetOsNightlyBuild(string gameName, string? buildDate, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(buildDate))
+        {
+            _gameNameService.OsNightlyBuild.Remove(key);
+            _gameNameService.OsNightlyBuild.Remove(gameName);
+            // Remove auto-update exemption when reverting to Latest
+            _gameNameService.UpdateAllExcludedOs.Remove(key);
+            _gameNameService.UpdateAllExcludedOs.Remove(gameName);
+        }
+        else
+        {
+            _gameNameService.OsNightlyBuild[key] = buildDate;
+            // Pin a specific build → exempt this game from OptiScaler auto-updates
+            _gameNameService.UpdateAllExcludedOs.Add(key);
+        }
+        SaveNameMappings();
+    }
+
+    // ── ReLimiter version pin ─────────────────────────────────────────────────
+
+    /// <summary>The ReLimiter release a game is pinned to (e.g. "v3.3.4"), or null = Latest (auto-update).</summary>
+    public string? GetUlPinnedVersion(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.UlPinnedVersion.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        return null;
+    }
+
+    /// <summary>Pins a game to a ReLimiter release. Null or empty = Latest. Pinned games are skipped by updates.</summary>
+    public void SetUlPinnedVersion(string gameName, string? tag, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(tag)) _gameNameService.UlPinnedVersion.Remove(key);
+        else _gameNameService.UlPinnedVersion[key] = tag;
+        CrashReporter.Log($"[MainViewModel.SetUlPinnedVersion] '{key}' → {(string.IsNullOrEmpty(tag) ? "Latest" : tag)}");
+        SaveNameMappings();
+    }
+
+    // ── Custom screenshot folder ──────────────────────────────────────────────
+
+    /// <summary>The folder the user chose for a game's screenshots (Steam, NVIDIA App…), or null = ReShade's folder.</summary>
+    public string? GetScreenshotFolder(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.ScreenshotFolderOverrides.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        return null;
+    }
+
+    /// <summary>Sets a game's screenshot folder. Null or empty = back to ReShade's folder.</summary>
+    public void SetScreenshotFolder(string gameName, string? folder, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(folder)) _gameNameService.ScreenshotFolderOverrides.Remove(key);
+        else _gameNameService.ScreenshotFolderOverrides[key] = folder;
+        CrashReporter.Log($"[MainViewModel.SetScreenshotFolder] '{key}' → {(string.IsNullOrEmpty(folder) ? "Default" : folder)}");
+        SaveNameMappings();
+    }
+
+    /// <summary>
+    /// Version shown on a card with ReLimiter installed: the game's own addon file version, else the pinned release,
+    /// else the global installed version (old builds without a version resource).
+    /// </summary>
+    private string? UlVersionForCard(string gameName, string? store, bool is32Bit, string? installPath) =>
+        ReadUlAddonVersion(FindUlAddon(installPath, is32Bit)) is { } fileVer ? UlV4Rules.DisplayVersion(fileVer)
+        : GetUlPinnedVersion(gameName, store ?? "")?.TrimStart('v', 'V') ?? ReadUlInstalledVersion(is32Bit);
+
+    // ── NR Runtime ────────────────────────────────────────────────────────────
+
+    /// <summary>Returns the NR runtime version for a game. Empty string = use newest from manifest.</summary>
+    public string GetOsNrRuntime(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.OsNrRuntime.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.OsNrRuntime.TryGetValue(gameName, out var vL) && !string.IsNullOrEmpty(vL)) return vL;
+        return ""; // absent = use newest from manifest
+    }
+
+    /// <summary>Sets the NR runtime version for a game. Null or empty clears the override (use newest).</summary>
+    public void SetOsNrRuntime(string gameName, string? version, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(version))
+        {
+            _gameNameService.OsNrRuntime.Remove(key);
+            _gameNameService.OsNrRuntime.Remove(gameName);
+        }
+        else
+            _gameNameService.OsNrRuntime[key] = version;
+        SaveNameMappings();
+    }
+
     // ── Deploy Streamline ─────────────────────────────────────────────────────
 
-    // ── Neural Rendering Method ───────────────────────────────────────────────
-
-    /// <summary>Returns the persisted NR method for a game. Null = not set (auto-detect from game state).</summary>
+    // ── Neural Rendering Method ───────────────────────────────────────────────    /// <summary>Returns the persisted NR method for a game. Null = not set (auto-detect from game state).</summary>
     public string? GetNrMethodOverride(string gameName, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
@@ -251,6 +452,78 @@ public partial class MainViewModel
         }
         else
             _gameNameService.NrMethodOverrides[key] = value;
+        SaveNameMappings();
+    }
+
+    // ── NR Addon Version ──────────────────────────────────────────────────────
+
+    /// <summary>Returns the persisted NR addon version for a game. Empty string = use latest.</summary>
+    public string GetNrAddonVersion(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.NrAddonVersion.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.NrAddonVersion.TryGetValue(gameName, out var vL) && !string.IsNullOrEmpty(vL)) return vL;
+        return ""; // absent = use latest
+    }
+
+    /// <summary>Sets the persisted NR addon version for a game. Null or empty clears the override (use latest).</summary>
+    public void SetNrAddonVersion(string gameName, string? version, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(version))
+        {
+            _gameNameService.NrAddonVersion.Remove(key);
+            _gameNameService.NrAddonVersion.Remove(gameName);
+        }
+        else
+            _gameNameService.NrAddonVersion[key] = version;
+        SaveNameMappings();
+    }
+
+    /// <summary>Returns the persisted NR DLL version for a game. Empty string = use latest.</summary>
+    public string GetNrDllVersion(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.NrDllVersion.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.NrDllVersion.TryGetValue(gameName, out var vL) && !string.IsNullOrEmpty(vL)) return vL;
+        return "";
+    }
+
+    /// <summary>Sets the persisted NR DLL version for a game. Null or empty clears the override (use latest).</summary>
+    public void SetNrDllVersion(string gameName, string? version, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(version))
+        {
+            _gameNameService.NrDllVersion.Remove(key);
+            _gameNameService.NrDllVersion.Remove(gameName);
+        }
+        else
+            _gameNameService.NrDllVersion[key] = version;
+        SaveNameMappings();
+    }
+
+    /// <summary>Returns the persisted NR pack version (Feeder or Bridge) for a game. Empty string = use latest.</summary>
+    public string GetNrPackVersion(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.NrPackVersion.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.NrPackVersion.TryGetValue(gameName, out var vL) && !string.IsNullOrEmpty(vL)) return vL;
+        return "";
+    }
+
+    /// <summary>Sets the persisted NR pack version (Feeder or Bridge) for a game. Null or empty clears the override (use latest).</summary>
+    public void SetNrPackVersion(string gameName, string? version, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(version))
+        {
+            _gameNameService.NrPackVersion.Remove(key);
+            _gameNameService.NrPackVersion.Remove(gameName);
+        }
+        else
+            _gameNameService.NrPackVersion[key] = version;
+        CrashReporter.Log($"[MainViewModel.SetNrPackVersion] {gameName}|{store} = '{version ?? "(cleared)"}', dict count={_gameNameService.NrPackVersion.Count}");
         SaveNameMappings();
     }
 
@@ -330,11 +603,57 @@ public partial class MainViewModel
         SaveNameMappings();
     }
 
+    // ── dgVoodoo2 Standalone ─────────────────────────────────────────────────
+
+    /// <summary>Returns whether dgVoodoo2 has been standalone-installed for this game via the Extras panel.</summary>
+    public bool GetDgVoodooStandalone(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.DgVoodooStandaloneGames.Contains(key)
+            || _gameNameService.DgVoodooStandaloneGames.Contains(gameName);
+    }
+
+    /// <summary>Sets whether dgVoodoo2 has been standalone-installed for this game.</summary>
+    public void SetDgVoodooStandalone(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value)
+            _gameNameService.DgVoodooStandaloneGames.Add(key);
+        else
+        {
+            _gameNameService.DgVoodooStandaloneGames.Remove(key);
+            _gameNameService.DgVoodooStandaloneGames.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    /// <summary>Returns the per-game dgVoodoo2 version override, or null if using the latest.</summary>
+    public string? GetDgVoodooVersion(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.DgVoodooVersionOverride.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.DgVoodooVersionOverride.TryGetValue(gameName, out var v2) && !string.IsNullOrEmpty(v2)) return v2;
+        return null;
+    }
+
+    /// <summary>Sets the per-game dgVoodoo2 version override. Null or empty clears it (use latest).</summary>
+    public void SetDgVoodooVersion(string gameName, string? version, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(version))
+        {
+            _gameNameService.DgVoodooVersionOverride.Remove(key);
+            _gameNameService.DgVoodooVersionOverride.Remove(gameName);
+        }
+        else
+            _gameNameService.DgVoodooVersionOverride[key] = version;
+        SaveNameMappings();
+    }
+
     // ── Dilated Motion Vectors ────────────────────────────────────────────────
 
     /// <summary>Returns whether Dilated Motion Vectors is set to Off for a game.</summary>
-    public bool GetOsDilatedMotionVectorsOff(string gameName, string store = "")
-    {
+    public bool GetOsDilatedMotionVectorsOff(string gameName, string store = "")    {
         var key = GameKey.From(gameName, store).ToKey();
         return _gameNameService.OsDilatedMotionVectorsOff.Contains(key)
             || _gameNameService.OsDilatedMotionVectorsOff.Contains(gameName);
@@ -377,6 +696,41 @@ public partial class MainViewModel
         SaveNameMappings();
     }
 
+    // ── OptiScaler.ini edits (cog › All Settings) ─────────────────────────────
+
+    /// <summary>A copy of the game's saved OptiScaler.ini edits ("Section|Key" → value).</summary>
+    public Dictionary<string, string> GetOsIniEdits(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.OsIniEdits.TryGetValue(key, out var v)
+            ? new Dictionary<string, string>(v, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Replaces the game's saved OptiScaler.ini edits. Null or empty clears them.</summary>
+    public void SetOsIniEdits(string gameName, IDictionary<string, string>? edits, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (edits == null || edits.Count == 0) _gameNameService.OsIniEdits.Remove(key);
+        else _gameNameService.OsIniEdits[key] = new Dictionary<string, string>(edits, StringComparer.OrdinalIgnoreCase);
+        SaveNameMappings();
+    }
+
+    /// <summary>The saved OptiScaler.ini (OsIniLibrary name) this game uses, or null for RHI's template.</summary>
+    public string? GetOsIniProfile(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.OsIniProfile.TryGetValue(key, out var v) ? v : null;
+    }
+
+    public void SetOsIniProfile(string gameName, string? name, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(name)) _gameNameService.OsIniProfile.Remove(key);
+        else _gameNameService.OsIniProfile[key] = name;
+        SaveNameMappings();
+    }
+
     // ── FG Input ──────────────────────────────────────────────────────────────
 
     public string GetOsFgInput(string gameName, string store = "")
@@ -387,10 +741,10 @@ public partial class MainViewModel
         return "auto";
     }
 
-    public void SetOsFgInput(string gameName, string value, string store = "")
+    public void SetOsFgInput(string gameName, string? value, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
-        if (value == "auto") { _gameNameService.OsFgInput.Remove(key); _gameNameService.OsFgInput.Remove(gameName); }
+        if (string.IsNullOrEmpty(value) || value == "auto") { _gameNameService.OsFgInput.Remove(key); _gameNameService.OsFgInput.Remove(gameName); }
         else _gameNameService.OsFgInput[key] = value;
         SaveNameMappings();
     }
@@ -405,10 +759,10 @@ public partial class MainViewModel
         return "auto";
     }
 
-    public void SetOsFgOutput(string gameName, string value, string store = "")
+    public void SetOsFgOutput(string gameName, string? value, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
-        if (value == "auto") { _gameNameService.OsFgOutput.Remove(key); _gameNameService.OsFgOutput.Remove(gameName); }
+        if (string.IsNullOrEmpty(value) || value == "auto") { _gameNameService.OsFgOutput.Remove(key); _gameNameService.OsFgOutput.Remove(gameName); }
         else _gameNameService.OsFgOutput[key] = value;
         SaveNameMappings();
     }
@@ -423,10 +777,10 @@ public partial class MainViewModel
         return "None";
     }
 
-    public void SetOsFgNvngxReplacement(string gameName, string value, string store = "")
+    public void SetOsFgNvngxReplacement(string gameName, string? value, string store = "")
     {
         var key = GameKey.From(gameName, store).ToKey();
-        if (value == "None") { _gameNameService.OsFgNvngxReplacement.Remove(key); _gameNameService.OsFgNvngxReplacement.Remove(gameName); }
+        if (string.IsNullOrEmpty(value) || value == "None") { _gameNameService.OsFgNvngxReplacement.Remove(key); _gameNameService.OsFgNvngxReplacement.Remove(gameName); }
         else _gameNameService.OsFgNvngxReplacement[key] = value;
         SaveNameMappings();
     }
@@ -485,7 +839,598 @@ public partial class MainViewModel
         SaveNameMappings();
     }
 
-    // ── DLL Naming Override ───────────────────────────────────────────────────────
+    // ── Ultimate ASI Loader ───────────────────────────────────────────────────
+
+    public string? GetUalInstalledAs(string gameName, string store)
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.UalInstalledAs.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.UalInstalledAs.TryGetValue(gameName, out var vLegacy) && !string.IsNullOrEmpty(vLegacy)) return vLegacy;
+        return null;
+    }
+
+    public void SetUalInstalledAs(string gameName, string? dllName, string store)
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(dllName))
+        {
+            _gameNameService.UalInstalledAs.Remove(key);
+            _gameNameService.UalInstalledAs.Remove(gameName);
+        }
+        else
+            _gameNameService.UalInstalledAs[key] = dllName;
+        SaveNameMappings();
+    }
+
+    // ── Standalone DLSS Enabler ───────────────────────────────────────────────
+
+    public string? GetDeInstalledAs(string gameName, string store)
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.DeInstalledAs.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.DeInstalledAs.TryGetValue(gameName, out var vLegacy) && !string.IsNullOrEmpty(vLegacy)) return vLegacy;
+        return null;
+    }
+
+    public void SetDeInstalledAs(string gameName, string? dllName, string store)
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (string.IsNullOrEmpty(dllName))
+        {
+            _gameNameService.DeInstalledAs.Remove(key);
+            _gameNameService.DeInstalledAs.Remove(gameName);
+        }
+        else
+            _gameNameService.DeInstalledAs[key] = dllName;
+        SaveNameMappings();
+    }
+
+    // ── ShortFuse Auto-Config ─────────────────────────────────────────────────
+
+    /// <summary>Returns true when ShortFuse auto-config is enabled for this game (default: disabled when absent).</summary>
+    public bool GetSfAutoConfigEnabled(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        // Absent = disabled by default. Use SfAutoConfigEnabled (opt-in set) instead.
+        return _gameNameService.SfAutoConfigEnabled.Contains(key)
+            || _gameNameService.SfAutoConfigEnabled.Contains(gameName);
+    }
+
+    public void SetSfAutoConfigEnabled(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value) // enabled → add to opt-in set
+            _gameNameService.SfAutoConfigEnabled.Add(key);
+        else // disabled → remove from opt-in set
+        {
+            _gameNameService.SfAutoConfigEnabled.Remove(key);
+            _gameNameService.SfAutoConfigEnabled.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    public bool GetNrCostScalerEnabled(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.DlssNrCostScalerEnabled.Contains(key)
+            || _gameNameService.DlssNrCostScalerEnabled.Contains(gameName);
+    }
+
+    public void SetNrCostScalerEnabled(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value) _gameNameService.DlssNrCostScalerEnabled.Add(key);
+        else
+        {
+            _gameNameService.DlssNrCostScalerEnabled.Remove(key);
+            _gameNameService.DlssNrCostScalerEnabled.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    // ── GITC Uplift: iMMERSE Launchpad motion ─────────────────────────────────
+
+    /// <summary>
+    /// Whether GITC Uplift gets iMMERSE Launchpad (motion vectors from ReShade) in this game: the
+    /// user's choice, else on in games without DLSS (no motion vectors of their own).
+    /// </summary>
+    public bool GetUpliftLaunchpad(string gameName, bool hasDlss, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.UpliftLaunchpad.TryGetValue(key, out var v)) return v;
+        if (_gameNameService.UpliftLaunchpad.TryGetValue(gameName, out var v2)) return v2;
+        return !hasDlss;
+    }
+
+    public void SetUpliftLaunchpad(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        _gameNameService.UpliftLaunchpad.Remove(gameName);
+        _gameNameService.UpliftLaunchpad[key] = value;
+        SaveNameMappings();
+    }
+
+    // ── VRAM Evict add-on (Game Suspend) per-game opt-in / opt-out ────────────
+
+    /// <summary>Returns the per-game override (true = On, false = Off, null = Global).</summary>
+    public bool? GetVramEvictAddonOverride(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.VramEvictAddonOverrides.TryGetValue(key, out var v)) return v;
+        if (_gameNameService.VramEvictAddonOverrides.TryGetValue(gameName, out var v2)) return v2;
+        return null;
+    }
+
+    /// <summary>Effective VRAM Evict add-on state for a game: per-game override if set, else global setting.</summary>
+    public bool ResolveVramEvictAddon(string gameName, string store = "")
+        => GetVramEvictAddonOverride(gameName, store) ?? Settings.QuickSwitchVramAddon;
+
+    /// <summary>Sets the per-game override (null = back to Global) and persists settings.</summary>
+    public void SetVramEvictAddonOverride(string gameName, bool? value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        _gameNameService.VramEvictAddonOverrides.Remove(gameName);
+        if (value.HasValue)
+            _gameNameService.VramEvictAddonOverrides[key] = value.Value;
+        else
+            _gameNameService.VramEvictAddonOverrides.Remove(key);
+        SaveNameMappings();
+    }
+
+    // ── ShortFuse ZZZ Mode (load order rename) ────────────────────────────────
+
+    /// <summary>Returns true when the ShortFuse addon should be deployed as zzz_renodx-dlss.addon64.</summary>
+    public bool GetSfZzzMode(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.SfZzzMode.Contains(key)
+            || _gameNameService.SfZzzMode.Contains(gameName);
+    }
+
+    /// <summary>Sets whether the ShortFuse addon should be deployed as zzz_renodx-dlss.addon64.</summary>
+    public void SetSfZzzMode(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value) _gameNameService.SfZzzMode.Add(key);
+        else
+        {
+            _gameNameService.SfZzzMode.Remove(key);
+            _gameNameService.SfZzzMode.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    // ── DLSS5 Tool Foveated build ─────────────────────────────────────────────
+
+    /// <summary>True when the DLSS5 Tool methods should use the Foveated build (maximedgoulet/FoveatedDLSS5).</summary>
+    public bool GetNrFoveated(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.NrFoveated.Contains(key)
+            || _gameNameService.NrFoveated.Contains(gameName);
+    }
+
+    /// <summary>Sets whether the DLSS5 Tool methods use the Foveated build.</summary>
+    public void SetNrFoveated(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value) _gameNameService.NrFoveated.Add(key);
+        else
+        {
+            _gameNameService.NrFoveated.Remove(key);
+            _gameNameService.NrFoveated.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    // ── RHI overlay per game ──────────────────────────────────────────────────
+
+    /// <summary>True when the RHI overlay is switched off for this game (Spotlight's Game settings panel).</summary>
+    public bool IsOverlayDisabled(string gameName, string store = "") =>
+        _overlayDisabledGames.Contains(GameKey.From(gameName, store).ToKey());
+
+    /// <summary>True when any game has the RHI overlay switched off.</summary>
+    public bool AnyOverlayDisabled => _overlayDisabledGames.Count > 0;
+
+    /// <summary>Switches the RHI overlay off (or back on) for this game.</summary>
+    public void SetOverlayDisabled(string gameName, bool disabled, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        bool changed = disabled ? _overlayDisabledGames.Add(key) : _overlayDisabledGames.Remove(key);
+        if (!changed) return;
+        CrashReporter.Log($"[MainViewModel.SetOverlayDisabled] RHI overlay {(disabled ? "off" : "on")} for '{key}'");
+        SaveNameMappings();
+    }
+
+    // ── RTX 40 MFG Unlock ─────────────────────────────────────────────────────
+
+    public bool GetRtx40MfgInstalled(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.Rtx40MfgInstalledAs.ContainsKey(key)
+            || _gameNameService.Rtx40MfgInstalledAs.ContainsKey(gameName);
+    }
+
+    public string? GetRtx40MfgInstalledAs(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.Rtx40MfgInstalledAs.TryGetValue(key, out var v)) return v;
+        if (_gameNameService.Rtx40MfgInstalledAs.TryGetValue(gameName, out var v2)) return v2;
+        return null;
+    }
+
+    /// <summary>(InstallPath, InstalledAs) for every game card with RTX 40 MFG installed.</summary>
+    /// <summary>MFG Ada Unlock: give games with the mod Intel's XeSS files, take RHI's copies back where it was removed.</summary>
+    private void ReconcileMfgAdaXessFiles()
+    {
+        var games = _allCards.ToList()
+            .Where(c => !c.IsHidden && !string.IsNullOrEmpty(c.InstallPath)) // hidden games are left alone
+            // Before taking files back, check the disk too, in case the card's flag is out of date
+            .Select(c => (c.InstallPath!, c.MfgAdaInstalled
+                || (Rtx40MfgService.HasAdaXessMarker(c.InstallPath!) && MfgAdaAddonPresent(c.InstallPath!))))
+            .ToList();
+        _rtx40MfgService.ReconcileAdaXessFiles(games);
+    }
+
+    /// <summary>
+    /// RTX Encore catch-up for games that already have it: Intel's XeSS SDK files are set up (or brought up to
+    /// what RHI now does: libxess.dll, the licence, the game's own copies replaced in place) and refreshed when a
+    /// game update put old copies back; RHI-deployed NR DLLs older than 310.9.16 are moved to it, and moved beside
+    /// the mod for .asi installs. The NVIDIA files for games without DLSS (RtxEncoreService.NoDlssRuntimes) are
+    /// installed or removed to match the game. Hidden games are left alone.
+    /// </summary>
+    private void ReconcileRtxEncoreFiles()
+    {
+        var svc = App.Services.GetRequiredService<RtxEncoreService>();
+        var games = new List<(string InstallPath, string InstalledAs, string ModDir, bool NrDeployed, bool Is32Bit, bool OsInstalled, bool KeepGameIntel)>();
+        foreach (var c in _allCards.ToList())
+        {
+            if (c.IsHidden || string.IsNullOrEmpty(c.InstallPath)) continue;
+            var installedAs = GetRtxEncoreInstalledAs(c.GameName, c.Source ?? "");
+            if (string.IsNullOrEmpty(installedAs) || !svc.IsInstalledIn(c.InstallPath, installedAs)) continue;
+            games.Add((c.InstallPath, installedAs, svc.ModDir(c.InstallPath, installedAs), GetRtxEncoreNrDllDeployed(c.GameName, c.Source ?? ""), c.Is32Bit, c.IsOsInstalled,
+                GetRtxEncoreKeepGameIntel(c.GameName, c.Source ?? "")));
+        }
+        if (games.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var needXess = games.Where(g => Rtx40MfgService.NeedsEncoreIntelFiles(g.InstallPath, g.ModDir, g.KeepGameIntel)).ToList();
+                if (needXess.Count > 0 && await _rtx40MfgService.EnsureEncoreIntelStagingAsync().ConfigureAwait(false))
+                {
+                    foreach (var g in needXess)
+                        if (_rtx40MfgService.DeployEncoreIntelFiles(g.InstallPath, g.ModDir, g.KeepGameIntel))
+                            _crashReporter.Log($"[MainViewModel.ReconcileRtxEncoreFiles] Set up Intel XeSS files for RTX Encore in '{g.InstallPath}'");
+                }
+
+                var nrGames = games.Where(g => g.NrDeployed).ToList();
+                if (nrGames.Count > 0 && await svc.EnsureNrDllCachedAsync(_dlssStreamlineService).ConfigureAwait(false) != null)
+                    foreach (var g in nrGames)
+                    {
+                        svc.MoveNrDllBesideMod(g.InstallPath, g.InstalledAs);
+                        svc.UpgradeNrDllIfOlder(g.InstallPath, g.InstalledAs);
+                    }
+
+                // NVIDIA files for games without DLSS: installed where the game has none of its own (existing installs,
+                // or OptiScaler / HSF removed since), removed where it now has its own or OptiScaler / HSF came in
+                foreach (var g in games)
+                {
+                    try
+                    {
+                        await svc.ReconcileNoDlssRuntimesAsync(g.InstallPath, g.Is32Bit, g.OsInstalled, _dlssStreamlineService).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or TaskCanceledException)
+                    {
+                        _crashReporter.Log($"[MainViewModel.ReconcileRtxEncoreFiles] NVIDIA files for '{g.InstallPath}' — {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException)
+            {
+                _crashReporter.Log($"[MainViewModel.ReconcileRtxEncoreFiles] Failed — {ex.Message}");
+            }
+        });
+    }
+
+    private static bool MfgAdaAddonPresent(string installPath)
+    {
+        const string addon = "renodx-mfgunlock.addon64";
+        return File.Exists(Path.Combine(ModInstallService.GetAddonDeployPath(installPath), addon))
+            || File.Exists(Path.Combine(installPath, addon));
+    }
+
+    private List<(string InstallPath, string InstalledAs)> GetRtx40MfgInstalls()
+    {
+        var installs = new List<(string, string)>();
+        foreach (var c in _allCards.ToList())
+        {
+            if (string.IsNullOrEmpty(c.InstallPath)) continue;
+            if (c.IsHidden) continue; // hidden games are left alone
+            var installedAs = GetRtx40MfgInstalledAs(c.GameName, c.Source ?? "");
+            if (!string.IsNullOrEmpty(installedAs)) installs.Add((c.InstallPath, installedAs));
+        }
+        return installs;
+    }
+
+    public void SetRtx40MfgInstalledAs(string gameName, string? dllName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (!string.IsNullOrEmpty(dllName))
+            _gameNameService.Rtx40MfgInstalledAs[key] = dllName;
+        else
+        {
+            _gameNameService.Rtx40MfgInstalledAs.Remove(key);
+            _gameNameService.Rtx40MfgInstalledAs.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    // ── 20/30 FG Unlock ───────────────────────────────────────────────────────
+
+    public bool GetDlssg2030Installed(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.Dlssg2030InstalledAs.ContainsKey(key)
+            || _gameNameService.Dlssg2030InstalledAs.ContainsKey(gameName);
+    }
+
+    public string? GetDlssg2030InstalledAs(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.Dlssg2030InstalledAs.TryGetValue(key, out var v)) return v;
+        if (_gameNameService.Dlssg2030InstalledAs.TryGetValue(gameName, out var v2)) return v2;
+        return null;
+    }
+
+    public void SetDlssg2030InstalledAs(string gameName, string? dllName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (!string.IsNullOrEmpty(dllName))
+            _gameNameService.Dlssg2030InstalledAs[key] = dllName;
+        else
+        {
+            _gameNameService.Dlssg2030InstalledAs.Remove(key);
+            _gameNameService.Dlssg2030InstalledAs.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    /// <summary>
+    /// Brings every game with 20/30 FG Unlock up to the staged package. Compares files rather
+    /// than relying on "an update was just downloaded", so installs from before the 0.4.0
+    /// package layout and games that were running during an update are fixed too.
+    /// Safe to call from a background thread.
+    /// </summary>
+    internal void UpdateDlssg2030Installs()
+    {
+        if (!_dlssg2030Service.IsStagingReady) return;
+        foreach (var c in _allCards.ToList())
+        {
+            if (string.IsNullOrEmpty(c.InstallPath)) continue;
+            if (c.IsHidden) continue; // hidden games are left alone
+            var installedAs = GetDlssg2030InstalledAs(c.GameName, c.Source ?? "");
+            if (string.IsNullOrEmpty(installedAs) || !File.Exists(Path.Combine(c.InstallPath, installedAs))) continue;
+            if (!_dlssg2030Service.NeedsUpdate(c.InstallPath, installedAs)) continue;
+
+            var nowAs = _dlssg2030Service.Update(c.InstallPath, installedAs, c.GameName);
+            if (nowAs != null && !nowAs.Equals(installedAs, StringComparison.OrdinalIgnoreCase))
+            {
+                var game = c.GameName; var store = c.Source ?? "";
+                DispatcherQueue?.TryEnqueue(() => SetDlssg2030InstalledAs(game, nowAs, store));
+            }
+        }
+    }
+
+    // ── RTX Encore ────────────────────────────────────────────────────────────
+
+    public string? GetRtxEncoreInstalledAs(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (_gameNameService.RtxEncoreInstalledAs.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v)) return v;
+        if (_gameNameService.RtxEncoreInstalledAs.TryGetValue(gameName, out var v2) && !string.IsNullOrEmpty(v2)) return v2;
+        return null;
+    }
+
+    public void SetRtxEncoreInstalledAs(string gameName, string? dllName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (!string.IsNullOrEmpty(dllName))
+            _gameNameService.RtxEncoreInstalledAs[key] = dllName;
+        else
+        {
+            _gameNameService.RtxEncoreInstalledAs.Remove(key);
+            _gameNameService.RtxEncoreInstalledAs.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    public bool GetRtxEncoreNrDllDeployed(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        return _gameNameService.RtxEncoreNrDllDeployed.Contains(key)
+            || _gameNameService.RtxEncoreNrDllDeployed.Contains(gameName);
+    }
+
+    public void SetRtxEncoreNrDllDeployed(string gameName, bool value, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        if (value)
+            _gameNameService.RtxEncoreNrDllDeployed.Add(key);
+        else
+        {
+            _gameNameService.RtxEncoreNrDllDeployed.Remove(key);
+            _gameNameService.RtxEncoreNrDllDeployed.Remove(gameName);
+        }
+        SaveNameMappings();
+    }
+
+    /// <summary>
+    /// Post-ShortFuse-install auto-config: renames ReShade → Reshade64.asi,
+    /// installs UAL (winmm → version → dinput8 priority), writes [INSTALL] keys to reshade.ini.
+    /// Respects GetSfAutoConfigEnabled and GetKeepRsIniUpdated per-game settings.
+    /// </summary>
+    public async Task ApplySfAutoConfigAsync(GameCardViewModel card)
+    {
+        if (string.IsNullOrEmpty(card.InstallPath)) return;
+        var installPath = card.InstallPath;
+        var gameName    = card.GameName;
+        var store       = card.Source ?? "";
+
+        // ── Step 1: Rename ReShade DLL to Reshade64.asi ───────────────────────
+        const string asiName = "Reshade64.asi";
+        var rsRecord = card.RsRecord;
+        if (rsRecord != null && !string.IsNullOrEmpty(rsRecord.InstalledAs)
+            && !rsRecord.InstalledAs.Equals(asiName, StringComparison.OrdinalIgnoreCase))
+        {
+            var currentPath = System.IO.Path.Combine(installPath, rsRecord.InstalledAs);
+            var asiPath     = System.IO.Path.Combine(installPath, asiName);
+            try
+            {
+                if (System.IO.File.Exists(currentPath))
+                {
+                    if (System.IO.File.Exists(asiPath)) System.IO.File.Delete(asiPath);
+                    System.IO.File.Move(currentPath, asiPath);
+                    rsRecord.InstalledAs = asiName;
+                    if (card.RsRecord != null) card.RsRecord.InstalledAs = asiName;
+                    _auxInstaller.SaveAuxRecord(rsRecord);
+                    _crashReporter.Log($"[SfAutoConfig] Renamed ReShade to '{asiName}' for '{gameName}'");
+                }
+            }
+            catch (Exception ex) { _crashReporter.Log($"[SfAutoConfig] ReShade rename failed — {ex.Message}"); }
+        }
+
+        // ── Step 2: Auto-install ASI Loader (winmm → version → dinput8) ───────
+        var ualSvc = App.Services.GetRequiredService<UltimateAsiLoaderService>();
+        bool ualAlreadyInstalled = !string.IsNullOrEmpty(GetUalInstalledAs(gameName, store));
+
+        if (!ualAlreadyInstalled)
+        {
+            string[] preferenceOrder = { "winmm.dll", "version.dll", "dinput8.dll" };
+            string? chosenName = null;
+            foreach (var candidate in preferenceOrder)
+            {
+                var candidatePath = System.IO.Path.Combine(installPath, candidate);
+                // A name another RHI component holds (RE Framework's dinput8.dll, ...) is never used;
+                // ASI Loader would refuse it anyway
+                if (UltimateAsiLoaderService.FixedRhiDllOwner(card, candidate) != null) continue;
+                if (ReservedDllNames.IsReserved(card.GameName, candidate)) continue; // CET / RED4ext in Cyberpunk 2077
+                bool takenByOther = System.IO.File.Exists(candidatePath);
+                if (!takenByOther) { chosenName = candidate; break; }
+            }
+
+            if (chosenName != null)
+            {
+                try
+                {
+                    var (success, hookedOriginal) = await ualSvc.InstallAsync(card, chosenName).ConfigureAwait(false);
+                    if (success)
+                    {
+                        SetUalInstalledAs(gameName, chosenName, store);
+                        if (hookedOriginal != null) OnUalChainedFile(card, chosenName, hookedOriginal);
+                        _crashReporter.Log($"[SfAutoConfig] Installed UAL as '{chosenName}' for '{gameName}'" +
+                            (hookedOriginal != null ? $" (chained '{hookedOriginal}')" : ""));
+                    }
+                }
+                catch (Exception ex) { _crashReporter.Log($"[SfAutoConfig] UAL install failed — {ex.Message}"); }
+            }
+            else
+                _crashReporter.Log($"[SfAutoConfig] No suitable UAL name available for '{gameName}'");
+        }
+        else
+            _crashReporter.Log($"[SfAutoConfig] UAL already installed for '{gameName}' — skipping");
+
+        // ── Step 3: Write [INSTALL] HookStreamline=1 + HookDirectX=1 ─────────
+        if (GetKeepRsIniUpdated(gameName, store))
+        {
+            var iniPath = System.IO.Path.Combine(installPath, "reshade.ini");
+            if (System.IO.File.Exists(iniPath))
+            {
+                try
+                {
+                    var ini = AuxInstallService.ParseIni(System.IO.File.ReadAllLines(iniPath));
+                    if (!ini.ContainsKey("INSTALL"))
+                        ini["INSTALL"] = new AuxInstallService.OrderedDict();
+                    ini["INSTALL"]["HookStreamline"] = "1";
+                    ini["INSTALL"]["HookDirectX"]    = "1";
+                    AuxInstallService.WriteIni(iniPath, ini);
+                    _crashReporter.Log($"[SfAutoConfig] Wrote [INSTALL] keys to reshade.ini for '{gameName}'");
+                }
+                catch (Exception ex) { _crashReporter.Log($"[SfAutoConfig] reshade.ini write failed — {ex.Message}"); }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reverts the ShortFuse auto-config applied during install:
+    /// renames Reshade64.asi back to the API-correct default DLL name, and
+    /// uninstalls ASI Loader if RHI auto-installed it.
+    /// Called from the Neural Rendering Remove button for the ShortFuse method.
+    /// </summary>
+    public void RevertSfAutoConfig(GameCardViewModel card)
+    {
+        if (string.IsNullOrEmpty(card.InstallPath)) return;
+        var installPath = card.InstallPath;
+        var gameName    = card.GameName;
+        var store       = card.Source ?? "";
+
+        // ── Revert ReShade rename ─────────────────────────────────────────────
+        const string asiName = "Reshade64.asi";
+        var rsRecord = card.RsRecord;
+        if (rsRecord != null
+            && rsRecord.InstalledAs.Equals(asiName, StringComparison.OrdinalIgnoreCase))
+        {
+            var defaultName = ResolveAutoReShadeFilename(card.DetectedApis)
+                           ?? AuxInstallService.RsNormalName;
+            var asiPath     = System.IO.Path.Combine(installPath, asiName);
+            var defaultPath = System.IO.Path.Combine(installPath, defaultName);
+            try
+            {
+                if (System.IO.File.Exists(asiPath))
+                {
+                    if (System.IO.File.Exists(defaultPath)) System.IO.File.Delete(defaultPath);
+                    System.IO.File.Move(asiPath, defaultPath);
+                    rsRecord.InstalledAs = defaultName;
+                    if (card.RsRecord != null) card.RsRecord.InstalledAs = defaultName;
+                    _auxInstaller.SaveAuxRecord(rsRecord);
+                    _crashReporter.Log($"[SfAutoConfig.Revert] Renamed '{asiName}' → '{defaultName}' for '{gameName}'");
+                }
+            }
+            catch (Exception ex) { _crashReporter.Log($"[SfAutoConfig.Revert] ReShade rename failed — {ex.Message}"); }
+        }
+
+        // ── Remove UAL if RHI installed it ────────────────────────────────────
+        var ualInstalled = GetUalInstalledAs(gameName, store);
+        if (!string.IsNullOrEmpty(ualInstalled))
+        {
+            var ualSvc = App.Services.GetRequiredService<UltimateAsiLoaderService>();
+            ualSvc.Uninstall(card);
+            SetUalInstalledAs(gameName, null, store);
+            OnUalReleasedName(card, ualInstalled);
+            _crashReporter.Log($"[SfAutoConfig.Revert] Removed UAL ('{ualInstalled}') for '{gameName}'");
+        }
+
+        // ── Remove [INSTALL] keys from reshade.ini ────────────────────────────
+        var iniPath = System.IO.Path.Combine(installPath, "reshade.ini");
+        if (System.IO.File.Exists(iniPath))
+        {
+            try
+            {
+                var ini = AuxInstallService.ParseIni(System.IO.File.ReadAllLines(iniPath));
+                if (ini.TryGetValue("INSTALL", out var installSection))
+                {
+                    installSection.Remove("HookStreamline");
+                    installSection.Remove("HookDirectX");
+                    // Remove the section entirely if now empty
+                    if (installSection.Count == 0)
+                        ini.Remove("INSTALL");
+                    AuxInstallService.WriteIni(iniPath, ini);
+                    _crashReporter.Log($"[SfAutoConfig.Revert] Removed [INSTALL] keys from reshade.ini for '{gameName}'");
+                }
+            }
+            catch (Exception ex) { _crashReporter.Log($"[SfAutoConfig.Revert] reshade.ini cleanup failed — {ex.Message}"); }
+        }
+    }
 
     /// <summary>Per-game DLL naming overrides — delegated to DllOverrideService.</summary>
     private Dictionary<string, DllOverrideConfig> _dllOverrides => _dllOverrideService.GetAllOverrides();
@@ -508,7 +1453,12 @@ public partial class MainViewModel
     /// <summary>Per-game install folder overrides. Key = game name, Value = "overridePath|originalPath".</summary>
     private Dictionary<string, string> _folderOverrides => _gameNameService.FolderOverrides;
 
-    public void SetFolderOverride(string gameName, string folderPath, string store = "")
+    /// <param name="originalPath">
+    /// The folder RHI detected, captured by the caller before it changed the card (used on the first
+    /// override). Without it the card's current folder is used, which is wrong once the card points at
+    /// the picked folder: Reset install folder then went back to the picked folder.
+    /// </param>
+    public void SetFolderOverride(string gameName, string folderPath, string store = "", string? originalPath = null)
     {
         var key = GameKey.From(gameName, store).ToKey();
         // Preserve the original path if this is the first override
@@ -517,6 +1467,10 @@ public partial class MainViewModel
         {
             var parts = existing.Split('|');
             original = parts.Length > 1 ? parts[1] : parts[0];
+        }
+        else if (!string.IsNullOrEmpty(originalPath))
+        {
+            original = originalPath;
         }
         else
         {
@@ -527,6 +1481,8 @@ public partial class MainViewModel
             original = card?.DetectedGame?.InstallPath ?? card?.InstallPath ?? "";
         }
         _folderOverrides[key] = $"{folderPath}|{original}";
+        // Scans of the old folder mustn't keep the game on the DLSS skip list.
+        _dlssStreamlineService.RecordDlssFound(gameName);
         SaveNameMappings();
         SaveLibrary();
     }
@@ -534,13 +1490,14 @@ public partial class MainViewModel
     /// <summary>
     /// Resets the folder for an auto-detected game back to its original detected path.
     /// For manual games, removes the game entirely.
+    /// Returns the detected game folder it went back to (null when none was stored).
     /// </summary>
-    public void ResetFolderOverride(GameCardViewModel card)
+    public string? ResetFolderOverride(GameCardViewModel card)
     {
         if (card.IsManuallyAdded)
         {
             RemoveManualGameCommand.Execute(card);
-            return;
+            return null;
         }
 
         var key = GameKey.FromCard(card.GameName, card.Source).ToKey();
@@ -553,6 +1510,7 @@ public partial class MainViewModel
         }
 
         _folderOverrides.Remove(key);
+        _dlssStreamlineService.RecordDlssFound(card.GameName);
 
         if (!string.IsNullOrEmpty(originalPath))
         {
@@ -564,17 +1522,7 @@ public partial class MainViewModel
         SaveNameMappings();
         SaveLibrary();
         card.NotifyAll();
-    }
-
-    public string? GetFolderOverride(string gameName, string store = "")
-    {
-        var key = GameKey.From(gameName, store).ToKey();
-        if (_folderOverrides.TryGetValue(key, out var stored))
-        {
-            var parts = stored.Split('|');
-            return parts[0]; // Return just the override path
-        }
-        return null;
+        return string.IsNullOrEmpty(originalPath) ? null : originalPath;
     }
 
     public bool HasDllOverride(string gameName) => _dllOverrideService.HasDllOverride(gameName);
@@ -594,6 +1542,10 @@ public partial class MainViewModel
     /// </summary>
     public void EnableDllOverride(GameCardViewModel card, string reshadeFileName, string dcFileName)
         => _dllOverrideService.EnableDllOverride(card, reshadeFileName, dcFileName);
+
+    /// <summary>Updates the persisted RS and DC filenames without doing any file renames.</summary>
+    public void SetDllOverrideNames(string gameName, string rsFileName, string dcFileName)
+        => _dllOverrideService.SetDllOverride(gameName, rsFileName, dcFileName);
 
     /// <summary>
     /// Called when DLL override is already ON and the filenames are updated —
@@ -675,9 +1627,16 @@ public partial class MainViewModel
     {
         var card = _allCards.FirstOrDefault(c =>
             c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase));
-        if (card == null || string.IsNullOrEmpty(card.InstallPath)) return;
+        if (card != null) _ = DeployAddonsForCardAsync(card);
+    }
 
-        _ = Task.Run(() =>
+    /// <summary>Deploys add-ons for this copy of the game (a name alone can match another store's copy).</summary>
+    public Task DeployAddonsForCardAsync(GameCardViewModel card)
+    {
+        if (string.IsNullOrEmpty(card.InstallPath)) return Task.CompletedTask;
+        var gameName = card.GameName;
+
+        return Task.Run(() =>
         {
             try
             {
@@ -693,48 +1652,20 @@ public partial class MainViewModel
                 var rdx5SvcRef = App.Services.GetRequiredService<Renodx5AddonService>();
                 bool sfWasInstalled = rdx5SvcRef.IsSfInstalledIn(card.InstallPath);
 
-                // Skip addon deployment for normal ReShade games (Req 3.1, 3.2)
-                if (card.UseNormalReShade)
+                // Every managed add-on for this game's mode (empty for Off and for ReShade without add-on support)
+                var selection = ResolveAddonSelection(card);
+                _addonPackService.DeployAddonsForGame(gameName, card.InstallPath, is32Bit, useGlobalSet: true, perGameSelection: selection);
+
+                if (card.UseNormalReShade || GetPerGameAddonMode(gameName, card.Source ?? "") == "Off")
                 {
-                    _addonPackService.DeployAddonsForGame(gameName, card.InstallPath, is32Bit,
-                        useGlobalSet: true, perGameSelection: new List<string>());
                     // Remove DLSS Fix INI settings since no addons are active
-                    ApplyOrRemoveDlssFixIni(card, new List<string>(), true);
+                    ApplyOrRemoveDlssFixIni(card, selection);
                     return;
                 }
-
-                string addonMode = GetPerGameAddonMode(gameName, card.Source ?? "");
-
-                // "Off" mode → deploy with empty list (removes all managed addons)
-                if (addonMode == "Off")
-                {
-                    _addonPackService.DeployAddonsForGame(gameName, card.InstallPath, is32Bit,
-                        useGlobalSet: true, perGameSelection: new List<string>());
-                    // Remove DLSS Fix INI settings since no addons are active
-                    ApplyOrRemoveDlssFixIni(card, new List<string>(), true);
-                    return;
-                }
-
-                bool useGlobalSet = addonMode != "Select";
-
-                List<string>? selection = null;
-                if (useGlobalSet)
-                {
-                    selection = _settingsViewModel.EnabledGlobalAddons;
-                }
-                else
-                {
-                    var key = GameKey.FromCard(gameName, card.Source).ToKey();
-                    _gameNameService.PerGameAddonSelection.TryGetValue(key, out selection);
-                }
-
-                _addonPackService.DeployAddonsForGame(gameName, card.InstallPath, is32Bit,
-                    useGlobalSet, selection);
 
                 // If renodx-dlss5 is in the active selection, ensure nvngx_dlssnr.dll is also present
-                var effectiveSelection = useGlobalSet ? selection : selection;
-                bool rdx5Active = effectiveSelection?.Contains("DLSS5 Tool", StringComparer.OrdinalIgnoreCase) == true
-                               || effectiveSelection?.Contains("RenoDX DLSS5", StringComparer.OrdinalIgnoreCase) == true;
+                bool rdx5Active = selection.Contains("DLSS5 Tool", StringComparer.OrdinalIgnoreCase)
+                               || selection.Contains("RenoDX DLSS5", StringComparer.OrdinalIgnoreCase);
                 if (rdx5Active && !File.Exists(Path.Combine(card.InstallPath, "nvngx_dlssnr.dll")))
                 {
                     _ = Task.Run(async () =>
@@ -767,7 +1698,7 @@ public partial class MainViewModel
 
                 // If SF variant is in the active selection, co-deploy full DLSS+Streamline stack
                 // If it's NOT active but was previously installed, uninstall to restore .original files
-                bool sfActive = effectiveSelection?.Contains("DLSS Tool (ShortFuse)", StringComparer.OrdinalIgnoreCase) == true;
+                bool sfActive = selection.Contains("DLSS Tool (ShortFuse)", StringComparer.OrdinalIgnoreCase);
                 bool sfInstalled = sfWasInstalled;
                 if (sfActive)
                 {
@@ -778,6 +1709,13 @@ public partial class MainViewModel
                             var rdx5Svc = App.Services.GetRequiredService<Renodx5AddonService>();
                             var detection = _dlssStreamlineService.Detect(card.InstallPath);
                             await rdx5Svc.InstallSfAsync(card.InstallPath, detection).ConfigureAwait(false);
+
+                            // Apply SF auto-config (rename ReShade, install UAL, write [INSTALL] keys)
+                            if (GetSfAutoConfigEnabled(card.GameName, card.Source ?? ""))
+                            {
+                                try { await ApplySfAutoConfigAsync(card).ConfigureAwait(false); }
+                                catch (Exception acEx) { _crashReporter.Log($"[MainViewModel.DeployAddonsForCard] SfAutoConfig failed — {acEx.Message}"); }
+                            }
 
                             // Refresh card DLSS state
                             var freshDetection = _dlssStreamlineService.Detect(card.InstallPath);
@@ -803,6 +1741,14 @@ public partial class MainViewModel
                 else if (sfInstalled)
                 {
                     // SF was installed but is no longer selected — restore .original files and clean up
+                    // EXCEPT: when the NR section owns this ShortFuse install, leave it alone
+                    var nrMethod = GetNrMethodOverride(gameName, card.Source ?? "");
+                    bool nrOwnsShortFuse = string.Equals(nrMethod, "ShortFuse", StringComparison.OrdinalIgnoreCase);
+                    if (nrOwnsShortFuse)
+                    {
+                        // NR section manages this — do not uninstall
+                    }
+                    else
                     _ = Task.Run(() =>
                     {
                         try
@@ -831,7 +1777,7 @@ public partial class MainViewModel
                 }
 
                 // Apply/remove DLSS Fix INI settings based on whether DLSS Fix is now deployed
-                ApplyOrRemoveDlssFixIni(card, selection, useGlobalSet);
+                ApplyOrRemoveDlssFixIni(card, selection);
             }
             catch (Exception ex)
             {
@@ -844,7 +1790,7 @@ public partial class MainViewModel
     /// Writes or removes [RENODX-DLSSFIX] section and [ADDON] LoadFromDllMain in reshade.ini
     /// based on whether DLSS Fix is deployed and the game has DLSS/Streamline paths detected.
     /// </summary>
-    private void ApplyOrRemoveDlssFixIni(GameCardViewModel card, List<string>? perGameSelection, bool useGlobalSet)
+    private void ApplyOrRemoveDlssFixIni(GameCardViewModel card, List<string> selection)
     {
         if (string.IsNullOrEmpty(card.InstallPath)) return;
 
@@ -852,23 +1798,23 @@ public partial class MainViewModel
         if (!File.Exists(iniPath)) return;
 
         // Determine if DLSS Fix is in the active addon selection
-        bool dlssFixActive;
-        if (perGameSelection != null)
-            dlssFixActive = perGameSelection.Any(n => n.Contains("DLSS Fix", StringComparison.OrdinalIgnoreCase));
-        else if (useGlobalSet)
-            dlssFixActive = _settingsViewModel.EnabledGlobalAddons?.Any(n => n.Contains("DLSS Fix", StringComparison.OrdinalIgnoreCase)) == true;
-        else
-            dlssFixActive = false;
+        bool dlssFixActive = selection.Any(n => n.Contains("DLSS Fix", StringComparison.OrdinalIgnoreCase));
 
         try
         {
             var ini = AuxInstallService.ParseIni(File.ReadAllLines(iniPath));
 
-            // Resolve DLSS detection — use card's cached result, or fall back to trusted path cache
+            // Resolve DLSS detection — use card's cached result, fall back to trusted path cache,
+            // then fall back to a full scan (covers cases where Streamline was added after BuildCards ran).
             var detection = card.DlssDetection;
             if (detection == null && !string.IsNullOrEmpty(card.InstallPath))
             {
                 try { detection = _dlssStreamlineService.TryFastDetect(card.GameName, card.InstallPath); }
+                catch { /* non-critical fallback */ }
+            }
+            if ((detection == null || !detection.HasAny) && !string.IsNullOrEmpty(card.InstallPath))
+            {
+                try { detection = _dlssStreamlineService.Detect(card.InstallPath); }
                 catch { /* non-critical fallback */ }
             }
 
@@ -876,10 +1822,12 @@ public partial class MainViewModel
 
             if (dlssFixActive && hasStreamline && detection != null)
             {
-                // Add [ADDON] LoadFromDllMain
+                // Add DLSS Fix to [ADDON] LoadFromDllMain, keeping other add-ons listed there
+                // (MFG Unlock adds itself for RTX 20/30 and Add frame generation)
                 if (!ini.ContainsKey("ADDON"))
                     ini["ADDON"] = new AuxInstallService.OrderedDict();
-                ini["ADDON"]["LoadFromDllMain"] = "renodx-dlssfix.addon64";
+                ini["ADDON"].TryGetValue("LoadFromDllMain", out var earlyLoad);
+                ini["ADDON"]["LoadFromDllMain"] = ReShadeEarlyLoad.Add(earlyLoad, "renodx-dlssfix.addon64");
 
                 // Add [RENODX-DLSSFIX] section with paths
                 if (!ini.ContainsKey("RENODX-DLSSFIX"))
@@ -887,11 +1835,27 @@ public partial class MainViewModel
 
                 if (!string.IsNullOrEmpty(detection.DlssPath))
                     ini["RENODX-DLSSFIX"]["DLSSPath"] = detection.DlssPath;
-                if (!string.IsNullOrEmpty(detection.StreamlineInterposerPath))
-                    ini["RENODX-DLSSFIX"]["StreamlinePath"] = detection.StreamlineInterposerPath;
+
+                // StreamlinePath must point to sl.interposer.dll specifically — that is the DLL the
+                // DLSS Fix addon needs to hook into. detection.StreamlineInterposerPath actually holds
+                // sl.common.dll (the version-source DLL) despite the misleading field name, so we
+                // resolve the real interposer path from StreamlineFolder directly.
+                // Fall back to StreamlineInterposerPath if sl.interposer.dll is absent (EA builds etc.)
+                string? slInterposerPath = null;
+                if (!string.IsNullOrEmpty(detection.StreamlineFolder))
+                {
+                    var slExplicitPath = Path.Combine(detection.StreamlineFolder, "sl.interposer.dll");
+                    slInterposerPath = File.Exists(slExplicitPath) ? slExplicitPath : detection.StreamlineInterposerPath;
+                }
+                else
+                {
+                    slInterposerPath = detection.StreamlineInterposerPath;
+                }
+                if (!string.IsNullOrEmpty(slInterposerPath))
+                    ini["RENODX-DLSSFIX"]["StreamlinePath"] = slInterposerPath;
 
                 AuxInstallService.WriteIni(iniPath, ini);
-                _crashReporter.Log($"[ApplyOrRemoveDlssFixIni] Applied DLSS Fix INI settings for '{card.GameName}'");
+                _crashReporter.Log($"[ApplyOrRemoveDlssFixIni] Applied DLSS Fix INI settings for '{card.GameName}' — StreamlinePath={slInterposerPath ?? "(none)"}");
             }
             else
             {
@@ -900,12 +1864,11 @@ public partial class MainViewModel
                 if (ini.Remove("RENODX-DLSSFIX")) changed = true;
                 if (ini.TryGetValue("ADDON", out var addonSection) && addonSection.ContainsKey("LoadFromDllMain"))
                 {
+                    // Remove only DLSS Fix's entry; other add-ons keep early loading
                     var val = addonSection["LoadFromDllMain"];
-                    if (val.Contains("dlssfix", StringComparison.OrdinalIgnoreCase))
-                    {
-                        addonSection.Remove("LoadFromDllMain");
-                        changed = true;
-                    }
+                    var rest = ReShadeEarlyLoad.Remove(val, n => n.Contains("dlssfix", StringComparison.OrdinalIgnoreCase));
+                    if (rest == null) { addonSection.Remove("LoadFromDllMain"); changed = true; }
+                    else if (!string.Equals(rest, val, StringComparison.Ordinal)) { addonSection["LoadFromDllMain"] = rest; changed = true; }
                 }
                 if (changed) AuxInstallService.WriteIni(iniPath, ini);
             }
@@ -930,6 +1893,7 @@ public partial class MainViewModel
                 foreach (var card in cards)
                 {
                     if (string.IsNullOrEmpty(card.InstallPath)) continue;
+                    if (card.IsHidden) continue; // hidden games are left alone
 
                     bool rsInstalled = card.RequiresVulkanInstall
                         ? VulkanFootprintService.Exists(card.InstallPath)
@@ -939,39 +1903,8 @@ public partial class MainViewModel
 
                     bool is32Bit = card.Is32Bit;
 
-                    // Skip addon deployment for normal ReShade games (Req 3.1, 3.2)
-                    if (card.UseNormalReShade)
-                    {
-                        _addonPackService.DeployAddonsForGame(card.GameName, card.InstallPath, is32Bit,
-                            useGlobalSet: true, perGameSelection: new List<string>());
-                        continue;
-                    }
-
-                    string addonMode = GetPerGameAddonMode(card.GameName, card.Source ?? "");
-
-                    // "Off" mode → deploy with empty list (removes all managed addons)
-                    if (addonMode == "Off")
-                    {
-                        _addonPackService.DeployAddonsForGame(card.GameName, card.InstallPath, is32Bit,
-                            useGlobalSet: true, perGameSelection: new List<string>());
-                        continue;
-                    }
-
-                    bool useGlobalSet = addonMode != "Select";
-
-                    List<string>? selection = null;
-                    if (useGlobalSet)
-                    {
-                        selection = _settingsViewModel.EnabledGlobalAddons;
-                    }
-                    else
-                    {
-                        var key = GameKey.FromCard(card.GameName, card.Source).ToKey();
-                        _gameNameService.PerGameAddonSelection.TryGetValue(key, out selection);
-                    }
-
                     _addonPackService.DeployAddonsForGame(card.GameName, card.InstallPath, is32Bit,
-                        useGlobalSet, selection);
+                        useGlobalSet: true, perGameSelection: ResolveAddonSelection(card));
                 }
             }
             catch (Exception ex)
@@ -981,25 +1914,34 @@ public partial class MainViewModel
         });
     }
 
-    public bool AnyUpdateAvailable =>
-        _allCards.Any(c =>
-            !c.IsHidden
-            && !string.IsNullOrEmpty(c.InstallPath)
-            && Directory.Exists(c.InstallPath)
-            && ((c.Status   == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllRenoDx && !c.IsExternalOnly) ||
-                (c.RsStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllReShade && !c.RequiresVulkanInstall) ||
-                (c.UlStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllUl) ||
-                (c.DcStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllDc) ||
-                (c.OsStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllOs) ||
-                (c.DxvkStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllDxvk) ||
-                (c.RefStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllRef) ||
-                (c.LumaStatus == GameStatus.UpdateAvailable) ||
-                (c.DofFixStatus == GameStatus.UpdateAvailable && !c.ExcludeFromUpdateAllDofFix)));
+    public bool AnyUpdateAvailable => UpdateAllItems().Any();
 
-    // Button colours — purple when updates available, dim when idle
-    public string UpdateAllBtnBackground => AnyUpdateAvailable ? "#201838" : "#1E242C";
-    public string UpdateAllBtnForeground  => AnyUpdateAvailable ? "#B898E8" : "#6B7A8E";
-    public string UpdateAllBtnBorder      => AnyUpdateAvailable ? "#3A2860" : "#283240";
+    /// <summary>
+    /// Everything Update All would update, per game and component (button colour, count and tooltip, and the
+    /// list of what's left after a run). Flags first: the folder is only checked for games with an update.
+    /// </summary>
+    internal IEnumerable<UpdateAllItem> UpdateAllItems()
+    {
+        var s = _settingsViewModel;
+        var skips = new UpdateAllSkips(s.GlobalSkipRdxUpdates, s.GlobalSkipRsUpdates, s.GlobalSkipUlUpdates,
+            s.GlobalSkipDcUpdates, s.GlobalSkipOsUpdates, s.GlobalSkipRefUpdates, IsUlPinned,
+            s.GlobalSkipDxvkUpdates, s.GlobalSkipLumaUpdates);
+        foreach (var card in _allCards)
+        {
+            bool? folderExists = null;
+            foreach (var item in UpdateAllList.For(card, skips))
+            {
+                folderExists ??= Directory.Exists(card.InstallPath);
+                if (folderExists == false) break;
+                yield return item;
+            }
+        }
+    }
+
+    // Button colours — purple when updates available, dim when idle (reuses HasUpdatesAvailable computed by NotifyUpdateButtonChanged)
+    public string UpdateAllBtnBackground => HasUpdatesAvailable ? "#201838" : "#1E242C";
+    public string UpdateAllBtnForeground  => HasUpdatesAvailable ? "#B898E8" : "#6B7A8E";
+    public string UpdateAllBtnBorder      => HasUpdatesAvailable ? "#3A2860" : "#283240";
 
     public bool IsUpdateAllExcludedReShade(string gameName, string store = "") => 
         _updateAllExcludedReShade.Contains(GameKey.From(gameName, store).ToKey());
@@ -1013,10 +1955,6 @@ public partial class MainViewModel
         _updateAllExcludedOs.Contains(GameKey.From(gameName, store).ToKey());
     public bool IsUpdateAllExcludedRef(string gameName, string store = "") => 
         _updateAllExcludedRef.Contains(GameKey.From(gameName, store).ToKey());
-
-    /// <summary>Returns true if the game is configured to use normal (non-addon) ReShade.</summary>
-    public bool IsNormalReShadeGame(string gameName, string store = "") => 
-        _normalReShadeGames.Contains(GameKey.From(gameName, store).ToKey());
 
     public void ToggleUpdateAllExclusionReShade(string gameName, string store = "")
     {
@@ -1107,6 +2045,21 @@ public partial class MainViewModel
         NotifyUpdateButtonChanged();
     }
 
+    public bool IsUpdateAllExcludedLuma(string gameName, string store = "") =>
+        _gameNameService.UpdateAllExcludedLuma.Contains(GameKey.From(gameName, store).ToKey());
+
+    public void ToggleUpdateAllExclusionLuma(string gameName, string store = "")
+    {
+        var key = GameKey.From(gameName, store).ToKey();
+        var set = _gameNameService.UpdateAllExcludedLuma;
+        if (!set.Remove(key)) set.Add(key);
+        SaveNameMappings();
+        var card = _allCards.FirstOrDefault(c => c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+            && (c.Source ?? "").Equals(store ?? "", StringComparison.OrdinalIgnoreCase));
+        if (card != null) card.ExcludeFromUpdateAllLuma = set.Contains(key);
+        NotifyUpdateButtonChanged();
+    }
+
     public bool IsUpdateAllExcludedDxvk(string gameName, string store = "")
     {
         var card = _allCards.FirstOrDefault(c => c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
@@ -1134,7 +2087,6 @@ public partial class MainViewModel
             _gameNameService.LoadNameMappings(
                 _dllOverrideService,
                 _settingsViewModel,
-                layout => CurrentViewLayout = layout,
                 val => _filterViewModel.RestoreFilterMode(val),
                 filters =>
                 {
@@ -1142,6 +2094,7 @@ public partial class MainViewModel
                     foreach (var f in filters)
                         _filterViewModel.CustomFilters.Add(f);
                 });
+            RestoreActiveCollection();
             _crashReporter.Log("[MainViewModel.LoadNameMappings] Delegated to GameNameService");
         }
         finally
@@ -1154,17 +2107,31 @@ public partial class MainViewModel
     /// Renames a game everywhere: card, detected game, all settings HashSets/Dicts,
     /// persisted install records (RenoDX, DC, ReShade, Luma), and library file.
     /// Call from the UI thread. Triggers a non-destructive rescan so wiki matching
-    /// picks up the corrected name.
+    /// picks up the corrected name. <paramref name="store"/> says which copy when the game is owned in two stores.
+    /// Returns the renamed card, or null when there is none.
     /// </summary>
-    public void RenameGame(string oldName, string newName)
+    public GameCardViewModel? RenameGame(string oldName, string newName, string store)
     {
-        _gameNameService.RenameGame(oldName, newName, _allCards, _manualGames, _dllOverrideService);
+        var renamed = GameNameService.FindCardToRename(_allCards, oldName, store);
+        bool otherCopy = renamed != null && _allCards.Count(c => c.GameName.Equals(oldName, StringComparison.OrdinalIgnoreCase)) > 1;
+        _gameNameService.RenameGame(oldName, newName, _allCards, _manualGames, _dllOverrideService, store);
+        if (!oldName.Equals(newName, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(newName))
+        {
+            // DXVK, RE Framework and custom DLL records are looked up by name too: move them, or the game loses them
+            string? recordPath = otherCopy ? renamed?.InstallPath : null;
+            _dxvkService.RenameRecords(oldName, newName, recordPath);
+            _refService.RenameRecords(oldName, newName, recordPath);
+            Gyro4AllSvc.RenameRecords(oldName, newName, recordPath);
+            CustomDlls.RenameRecords(oldName, newName, recordPath);
+            if (renamed?.Gyro4AllRecord != null) renamed.Gyro4AllRecord.GameName = newName;
+            if (renamed?.DxvkRecord != null) renamed.DxvkRecord.GameName = newName;
+            if (renamed?.RefRecord != null) renamed.RefRecord.GameName = newName;
+        }
         SaveNameMappings();
         SaveLibrary();
-        var card = _allCards.FirstOrDefault(c =>
-            c.GameName.Equals(newName, StringComparison.OrdinalIgnoreCase));
-        card?.NotifyAll();
+        renamed?.NotifyAll();
         DispatcherQueue?.TryEnqueue(() => { _ = InitializeAsync(forceRescan: false); });
+        return renamed;
     }
 
     /// <summary>
@@ -1184,17 +2151,16 @@ public partial class MainViewModel
         SaveNameMappings();
     }
 
-    private static void MigrateHashSet(HashSet<string> set, string oldName, string newName)
-        => GameNameService.MigrateHashSet(set, oldName, newName);
-
-    private static void MigrateDict<TValue>(Dictionary<string, TValue> dict, string oldName, string newName)
-        => GameNameService.MigrateDict(dict, oldName, newName);
-
     private void ApplyGameRenames(List<DetectedGame> games)
         => _gameNameService.ApplyGameRenames(games);
 
-    private void ApplyFolderOverrides(List<DetectedGame> games)
-        => _gameNameService.ApplyFolderOverrides(games);
+    /// <param name="fromStoreScan">True for lists from a store scan (Refresh / background scan), which still hold
+    /// each game's detected folder; corrected Reset targets are saved.</param>
+    private void ApplyFolderOverrides(List<DetectedGame> games, bool fromStoreScan = false)
+    {
+        if (_gameNameService.ApplyFolderOverrides(games, fromStoreScan) > 0)
+            SaveNameMappings();
+    }
 
     public void AddNameMapping(string detectedName, string wikiKey)
     {
@@ -1230,26 +2196,7 @@ public partial class MainViewModel
     {
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
-        var settingsPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "settings.json");
-
-        if (!File.Exists(settingsPath))
-            return result;
-
-        Dictionary<string, string>? settings;
-        try
-        {
-            settings = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(settingsPath));
-        }
-        catch (Exception ex)
-        {
-            _crashReporter.Log($"[MainViewModel.BuildPackFileLists] Failed to read settings — {ex.Message}");
-            return result;
-        }
-
-        if (settings is null)
-            return result;
+        var settings = SettingsFile.Snapshot();
 
         foreach (var (packId, _, _) in _shaderPackService.AvailablePacks)
         {
@@ -1347,8 +2294,11 @@ public partial class MainViewModel
                 return;
             }
 
-            // 5. Set per-game mode to "Select"
-            SetPerGameShaderMode(gameName, "Select", store);
+            // 5. Set per-game mode to "Select" ("Global + Select" stays: the packs join the game's extras)
+            bool keepGlobal = ReShadeModes.IsGlobalSelect(GetPerGameShaderMode(gameName, store));
+            if (!keepGlobal) SetPerGameShaderMode(gameName, "Select", store);
+            else expandedPackIds = ReShadeModes.Extras(expandedPackIds, _settingsViewModel.GlobalShadersOff || _settingsViewModel.UseCustomShaders
+                ? Array.Empty<string>() : _settingsViewModel.SelectedShaderPacks);
 
             // 6. Merge resolved pack IDs with existing selection (union) — use composite key
             var shaderKey = GameKey.From(gameName, store).ToKey();
@@ -1381,12 +2331,14 @@ public partial class MainViewModel
     /// <summary>Public entry point to persist all settings to disk.</summary>
     public void SaveSettingsPublic() => SaveNameMappings();
 
+    /// <summary>Flush any pending debounced saves. Call on app shutdown.</summary>
+    public void FlushPendingSaves() => _gameNameService.FlushPendingSave();
+
     private void SaveNameMappings()
     {
         _gameNameService.SaveNameMappings(
             _dllOverrideService,
             _settingsViewModel,
-            CurrentViewLayout,
             _isLoadingSettings,
             _filterViewModel.FilterMode,
             _filterViewModel.CustomFilters.ToList());
@@ -1440,15 +2392,21 @@ public partial class MainViewModel
 
         if (!dlssHasNewVersion && !slHasNewVersion) return;
 
+        using var activity = BeginActivity(dlssHasNewVersion && _settingsViewModel.AutoUpdateDlss
+            ? L("Updating DLSS to {0}...", newestDlss)
+            : L("Updating Streamline to {0}...", newestSl));
+
         int dlssUpdated = 0, slUpdated = 0;
 
         foreach (var card in _allCards)
         {
             if (card.DlssDetection == null || !card.HasAnyDlssStreamline) continue;
+            if (card.IsHidden) continue; // hidden games are left alone
 
             // ── DLSS Auto-Update (SR, RR, FG all use the same version set) ──
             if (_settingsViewModel.AutoUpdateDlss && dlssHasNewVersion)
             {
+                bool gameUpdated = false;
                 try
                 {
                     // SR
@@ -1457,8 +2415,8 @@ public partial class MainViewModel
                         && !(card.DlssInstalledVersion?.StartsWith("1.") == true))
                     {
                         await _dlssStreamlineService.SwapDlssAsync(card.DlssDetection.DlssPath, newestDlss);
-                        card.DlssInstalledVersion = _dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssPath);
-                        dlssUpdated++;
+                        card.DlssInstalledVersion = DlssStreamlineService.FormatVersion(_dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssPath));
+                        gameUpdated = true;
                     }
                     // RR
                     if (card.DlssDetection.DlssdPath != null
@@ -1466,7 +2424,8 @@ public partial class MainViewModel
                         && !(card.DlssdInstalledVersion?.StartsWith("1.") == true))
                     {
                         await _dlssStreamlineService.SwapDlssdAsync(card.DlssDetection.DlssdPath, newestDlss);
-                        card.DlssdInstalledVersion = _dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssdPath);
+                        card.DlssdInstalledVersion = DlssStreamlineService.FormatVersion(_dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssdPath));
+                        gameUpdated = true;
                     }
                     // FG
                     if (card.DlssDetection.DlssgPath != null
@@ -1474,7 +2433,8 @@ public partial class MainViewModel
                         && !(card.DlssgInstalledVersion?.StartsWith("1.") == true))
                     {
                         await _dlssStreamlineService.SwapDlssgAsync(card.DlssDetection.DlssgPath, newestDlss);
-                        card.DlssgInstalledVersion = _dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssgPath);
+                        card.DlssgInstalledVersion = DlssStreamlineService.FormatVersion(_dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssgPath));
+                        gameUpdated = true;
                     }
                     // NR (dev-only)
                     if (FeatureFlags.DlssNr
@@ -1482,12 +2442,18 @@ public partial class MainViewModel
                         && string.Equals(card.DlssnrInstalledVersion, previousDlss, StringComparison.OrdinalIgnoreCase))
                     {
                         await _dlssStreamlineService.SwapDlssnrAsync(card.DlssDetection.DlssnrPath, newestDlss);
-                        card.DlssnrInstalledVersion = _dlssStreamlineService.GetFileVersion(card.DlssDetection.DlssnrPath);
+                        card.DlssnrInstalledVersion = DlssStreamlineService.FormatVersion(_dlssStreamlineService.GetFileVersion(DlssNrCostScalerService.ResolveRealNrDllPath(card.DlssDetection.DlssnrPath)));
+                        gameUpdated = true;
                     }
                 }
                 catch (Exception ex)
                 {
                     _crashReporter.Log($"[RunDlssAutoUpdateAsync] DLSS auto-update failed for '{card.GameName}' — {ex.Message}");
+                }
+                if (gameUpdated)
+                {
+                    dlssUpdated++;
+                    UpdateHistory.Record("DLSS", $"{card.GameName} (DLSS)", previousDlss, newestDlss);
                 }
             }
 
@@ -1501,9 +2467,10 @@ public partial class MainViewModel
                         && !(card.StreamlineInstalledVersion?.StartsWith("1.") == true))
                     {
                         await _dlssStreamlineService.SwapStreamlineAsync(card.DlssDetection.StreamlineFolder, newestSl);
-                        card.StreamlineInstalledVersion = _dlssStreamlineService.GetFileVersion(
-                            card.DlssDetection.StreamlineInterposerPath ?? "");
+                        card.StreamlineInstalledVersion = DlssStreamlineService.FormatVersion(_dlssStreamlineService.GetFileVersion(
+                            card.DlssDetection.StreamlineInterposerPath ?? ""));
                         slUpdated++;
+                        UpdateHistory.Record("DLSS", $"{card.GameName} (Streamline)", previousSl, newestSl);
                     }
                 }
                 catch (Exception ex)

@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using NvAPIWrapper;
 using NvAPIWrapper.DRS;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -64,23 +65,19 @@ public partial class DlssPresetService
     /// <summary>ReBAR mode options. Standard = Mode 0, Optimized = Mode 2.</summary>
     public static readonly (string Name, uint Value)[] ReBarModes =
     [
-        ("Standard", 0x00000000),
-        ("Optimized", 0x00000002),
+        (N("Standard"), 0x00000000),
+        (N("Optimized"), 0x00000002),
     ];
 
     /// <summary>ReBAR size limit options. Value is the size in bytes as a 64-bit integer.</summary>
     public static readonly (string Name, ulong Value)[] ReBarSizeLimits =
     [
         ("512MB", 0x0000000020000000),
-        ("1GB (Default)", 0x0000000040000000),
+        (N("1GB (Default)"), 0x0000000040000000),
         ("1.5GB", 0x0000000060000000),
         ("2GB", 0x0000000080000000),
         ("4GB", 0x0000000100000000),
     ];
-
-    /// <summary>Returns true if ReBAR Feature is enabled for this game's NVIDIA profile.</summary>
-    public bool GetReBarEnabled(string gameName, string installPath)
-        => GetPreset(gameName, installPath, REBAR_FEATURE_ID) != 0;
 
     /// <summary>Returns the ReBAR Expr Mode value (0 = Standard, 2 = Optimized).</summary>
     public uint GetReBarMode(string gameName, string installPath)
@@ -106,7 +103,7 @@ public partial class DlssPresetService
                 if (raw.HasValue) return raw.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetReBarEnableMode] Read failed for '{gameName}', using Auto — {ex.Message}"); }
         return 1; // Not set = Auto
     }
 
@@ -127,17 +124,17 @@ public partial class DlssPresetService
             if (mode == 1) // Auto — remove legacy override entirely
             {
                 var profile = FindProfile(gameName, installPath);
-                if (profile != null) { try { profile.DeleteSetting(REBAR_FEATURE_ID); profile.DeleteSetting(REBAR_EXPR_MODES_ID); profile.DeleteSetting(REBAR_SIZE_LIMIT_ID); _session?.Save(); } catch { } }
+                if (profile != null) { try { profile.DeleteSetting(REBAR_FEATURE_ID); profile.DeleteSetting(REBAR_EXPR_MODES_ID); profile.DeleteSetting(REBAR_SIZE_LIMIT_ID); _session?.Save(); } catch (Exception) { /* DeleteSetting throws when the setting isn't in the profile; nothing to remove */ } }
             }
             else if (mode == 0) // Off — delete legacy settings and size limit (no Disabled entry)
             {
                 var profile = FindProfile(gameName, installPath);
-                if (profile != null) { try { profile.DeleteSetting(REBAR_FEATURE_ID); profile.DeleteSetting(REBAR_EXPR_MODES_ID); profile.DeleteSetting(REBAR_SIZE_LIMIT_ID); _session?.Save(); } catch { } }
+                if (profile != null) { try { profile.DeleteSetting(REBAR_FEATURE_ID); profile.DeleteSetting(REBAR_EXPR_MODES_ID); profile.DeleteSetting(REBAR_SIZE_LIMIT_ID); _session?.Save(); } catch (Exception) { /* DeleteSetting throws when the setting isn't in the profile; nothing to remove */ } }
             }
             else // On
                 SetReBarEnabled(gameName, installPath, true, 2u);
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.SetReBarEnableMode] Legacy ReBAR setting sync failed for '{gameName}' — {ex.Message}"); }
         return ok;
     }
 
@@ -159,7 +156,7 @@ public partial class DlssPresetService
                 if (raw.HasValue) return raw.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalReBarEnableMode] Read failed, using Auto — {ex.Message}"); }
         return 1; // Not set = Auto
     }
 
@@ -182,7 +179,7 @@ public partial class DlssPresetService
 
             // Sync legacy REBAR_FEATURE_ID + REBAR_EXPR_MODES_ID + REBAR_SIZE_LIMIT_ID via PS helper
             // (base profile writes for these require elevation on most systems)
-            var nvApiPath  = Path.Combine(AppContext.BaseDirectory, "NvAPIWrapper.dll");
+            var nvApiPath  = AppPaths.InExeDir("NvAPIWrapper.dll");
             var scriptPath = Path.Combine(Path.GetTempPath(), "rhi_global_rebar_enable_mode.ps1");
 
             string featureBlock = mode == 2
@@ -191,10 +188,7 @@ public partial class DlssPresetService
             string exprBlock = mode == 2
                 ? "$base.SetSetting([uint32]0x00C09D09, [uint32]0)"
                 : "try { $base.DeleteSetting([uint32]0x00C09D09) } catch {}";
-            string sizeLimitBlock = mode == 2
-                ? @"[byte[]]$sizeBytes = @(0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00)
-$base.SetSetting([uint32]0x000F00FF, $sizeBytes)"  // 1GB default
-                : "try { $base.DeleteSetting([uint32]0x000F00FF) } catch {}";
+            string sizeLimitBlock = "# size limit written by C# after session reload";
 
             string scriptBody = $@"
 Add-Type -Path '{nvApiPath.Replace("'", "''")}'
@@ -211,22 +205,20 @@ $session.Save()
             {
                 FileName  = "powershell.exe",
                 Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow  = true,
+                Verb = "runas",
+                UseShellExecute = true,
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
             };
-            var process = System.Diagnostics.Process.Start(psi);
-            if (process == null) return false;
-            process.WaitForExit(10000);
-            try { File.Delete(scriptPath); } catch { }
+            var proc = System.Diagnostics.Process.Start(psi);
+            proc?.WaitForExit(10000);
+            try { File.Delete(scriptPath); } catch (Exception) { /* temp file in %TEMP%; a leftover is harmless */ }
             // Reload session
             try
             {
-                _session = DriverSettingsSession.CreateAndLoad();
-                _cachedProfiles = new(StringComparer.OrdinalIgnoreCase);
-                foreach (var p in _session.Profiles) _cachedProfiles.TryAdd(p.Name, p);
-                InvalidateProfileLookupCache();
+                SwapSession(DriverSettingsSession.CreateAndLoad());
+                PopulateProfileCachesFromSession();
             }
-            catch { }
+            catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnableMode] Driver session reload failed — {ex.Message}"); }
             CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnableMode] Set mode={mode}");
             return true;
         }
@@ -276,15 +268,19 @@ $session.Save()
                             {
                                 // Check setting type: offset 4104 (0=DWORD, 1=BINARY)
                                 var settingType = Marshal.ReadInt32(ptr, 4104);
-                                if (settingType == 1) // BINARY
+                                if (settingType == 1) // BINARY — length at 8216, data at 8220
                                 {
-                                    // Binary data at offset 8220, length at offset 8216
                                     var binLen = Marshal.ReadInt32(ptr, 8216);
                                     if (binLen >= 8)
                                     {
                                         var val = (ulong)Marshal.ReadInt64(ptr, 8220);
                                         return val;
                                     }
+                                }
+                                else if (settingType == 4) // QWORD — 64-bit integer directly at 8220
+                                {
+                                    var val = (ulong)Marshal.ReadInt64(ptr, 8220);
+                                    return val;
                                 }
                                 else // DWORD
                                 {
@@ -326,90 +322,8 @@ $session.Save()
         }
     }
 
-    /// <summary>Reads ReBAR Size Limit via a PowerShell helper (fallback for drivers where GetSetting throws).</summary>
-    private ulong ReadReBarSizeLimitViaPs(string gameName)
-    {
-        // If we've previously written a value for this game, use our local cache
-        if (_rebarSizeLimitCache.TryGetValue(gameName, out var cached))
-        {
-            CrashReporter.Log($"[DlssPresetService.ReadReBarSizeLimitViaPs] Using cached value 0x{cached:X16} for '{gameName}'");
-            return cached;
-        }
-        return 0;
-    }
-
     // Local cache for ReBAR size limits written during this session
     private readonly Dictionary<string, ulong> _rebarSizeLimitCache = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Writes ReBAR Size Limit via PowerShell using NvAPIWrapper (fallback when raw NVAPI returns error).</summary>
-    private bool SetReBarSizeLimitViaPs(string? profileName, ulong sizeBytes, bool useBaseProfile)
-    {
-        try
-        {
-            var scriptPath = Path.Combine(Path.GetTempPath(), "rhi_rebar_size_ps.ps1");
-            var nvApiPath = Path.Combine(AppContext.BaseDirectory, "NvAPIWrapper.dll");
-            var hexBytes = BitConverter.ToString(BitConverter.GetBytes(sizeBytes)).Replace("-", ",0x");
-
-            string profileBlock;
-            if (useBaseProfile)
-            {
-                profileBlock = "$profile = $session.BaseProfile";
-            }
-            else
-            {
-                profileBlock = $@"$profile = $null
-foreach ($p in $session.Profiles) {{
-    if ($p.Name -eq '{(profileName ?? "").Replace("'", "''")}') {{ $profile = $p; break }}
-}}
-if ($null -eq $profile) {{ exit 1 }}";
-            }
-
-            var script = $@"
-Add-Type -Path '{nvApiPath.Replace("'", "''")}'
-[NvAPIWrapper.NVIDIA]::Initialize()
-$session = [NvAPIWrapper.DRS.DriverSettingsSession]::CreateAndLoad()
-{profileBlock}
-[byte[]]$bytes = @(0x{hexBytes})
-$profile.SetSetting([uint32]0x000F00FF, $bytes)
-$session.Save()
-";
-            File.WriteAllText(scriptPath, script);
-
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            var process = System.Diagnostics.Process.Start(psi);
-            if (process == null) return false;
-            process.WaitForExit(10000);
-            try { File.Delete(scriptPath); } catch { }
-
-            // Reload session
-            try
-            {
-                _session = DriverSettingsSession.CreateAndLoad();
-                _cachedProfiles = new Dictionary<string, DriverSettingsProfile>(StringComparer.OrdinalIgnoreCase);
-                foreach (var p in _session.Profiles)
-                    _cachedProfiles.TryAdd(p.Name, p);
-                InvalidateProfileLookupCache();
-            }
-            catch { }
-
-            if (profileName != null)
-                _rebarSizeLimitCache[profileName] = sizeBytes;
-
-            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimitViaPs] Set 0x{sizeBytes:X16} via PS helper (profile='{profileName ?? "BaseProfile"}', exitCode={process.ExitCode})");
-            return process.ExitCode == 0;
-        }
-        catch (Exception ex)
-        {
-            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimitViaPs] Failed — {ex.Message}");
-            return false;
-        }
-    }
 
     /// <summary>Enables or disables ReBAR for a game. When enabling, also sets Mode to the specified value.</summary>
     public bool SetReBarEnabled(string gameName, string installPath, bool enabled, uint mode = 0x00000000)
@@ -443,11 +357,10 @@ $session.Save()
                 var existingSize = GetReBarSizeLimit(gameName, installPath);
                 if (existingSize == 0)
                 {
-                    // Use raw binary write (NvAPIWrapper's SetSetting(uint, byte[]) is broken for BINARY)
-                    var sessionH = GetHandlePtr(_session.Handle);
-                    var profileH = GetHandlePtr(profile.Handle);
-                    if (sessionH != IntPtr.Zero && profileH != IntPtr.Zero)
-                        SetBinarySettingRawNvApi(sessionH, profileH, REBAR_SIZE_LIMIT_ID, BitConverter.GetBytes(0x0000000040000000UL));
+                    var sH2 = GetHandlePtr(_session.Handle);
+                    var pH2 = GetHandlePtr(profile.Handle);
+                    if (sH2 != IntPtr.Zero && pH2 != IntPtr.Zero)
+                        SetQwordSettingRawNvApi(sH2, pH2, REBAR_SIZE_LIMIT_ID, 0x0000000040000000UL);
                 }
             }
             else
@@ -488,7 +401,7 @@ $session.Save()
             // Write a temporary script that sets the NVAPI values
             var scriptPath = Path.Combine(Path.GetTempPath(), "rhi_rebar_set.ps1");
             var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? "";
-            var nvApiPath = Path.Combine(AppContext.BaseDirectory, "NvAPIWrapper.dll");
+            var nvApiPath = AppPaths.InExeDir("NvAPIWrapper.dll");
 
             var script = $@"
 Add-Type -Path '{nvApiPath.Replace("'", "''")}'
@@ -497,13 +410,6 @@ $session = [NvAPIWrapper.DRS.DriverSettingsSession]::CreateAndLoad()
 $profile = $null
 foreach ($p in $session.Profiles) {{
     if ($p.Name -eq '{profileName.Replace("'", "''")}') {{ $profile = $p; break }}
-}}
-if ($null -eq $profile) {{
-    foreach ($p in $session.Profiles) {{
-        foreach ($app in $p.Applications) {{
-            # Try to find by install path
-        }}
-    }}
 }}
 if ($null -ne $profile) {{
     $profile.SetSetting([uint32]0x000F00BA, [uint32]{featureVal})
@@ -531,14 +437,11 @@ if ($null -ne $profile) {{
             process.WaitForExit(10000);
 
             // Clean up
-            try { File.Delete(scriptPath); } catch { }
+            try { File.Delete(scriptPath); } catch (Exception) { /* temp file in %TEMP%; a leftover is harmless */ }
 
             // Reload session to reflect changes made by the elevated process
-            _session = DriverSettingsSession.CreateAndLoad();
-            _cachedProfiles = new Dictionary<string, DriverSettingsProfile>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in _session.Profiles)
-                _cachedProfiles.TryAdd(p.Name, p);
-            InvalidateProfileLookupCache();
+            SwapSession(DriverSettingsSession.CreateAndLoad());
+            PopulateProfileCachesFromSession();
 
             // After session reload, set Size Limit to 1GB default via raw binary if enabling and not already set
             if (enabled)
@@ -549,10 +452,10 @@ if ($null -ne $profile) {{
                     var freshProfile = FindProfile(gameName, installPath);
                     if (freshProfile != null)
                     {
-                        var sH = GetHandlePtr(_session.Handle);
-                        var pH = GetHandlePtr(freshProfile.Handle);
-                        if (sH != IntPtr.Zero && pH != IntPtr.Zero)
-                            SetBinarySettingRawNvApi(sH, pH, REBAR_SIZE_LIMIT_ID, BitConverter.GetBytes(0x0000000040000000UL));
+                        var sH3 = GetHandlePtr(_session.Handle);
+                        var pH3 = GetHandlePtr(freshProfile.Handle);
+                        if (sH3 != IntPtr.Zero && pH3 != IntPtr.Zero)
+                            SetQwordSettingRawNvApi(sH3, pH3, REBAR_SIZE_LIMIT_ID, 0x0000000040000000UL);
                     }
                 }
             }
@@ -594,32 +497,19 @@ if ($null -ne $profile) {{
             if (profile == null) return false;
         }
 
-        // Use raw NVAPI binary write (same approach as NVPI) — works on all systems
+        // ReBAR Size Limit is stored as QWORD (type 4 / DRS_DWORD64) by the driver.
+        // NvAPIWrapper encodes it as Binary (type 1) which writes garbage — use raw NVAPI QWORD write.
+        CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimit] Writing 0x{sizeBytes:X16} for '{gameName}' via QWORD raw NVAPI");
         var sessionH = GetHandlePtr(_session.Handle);
         var profileH = GetHandlePtr(profile.Handle);
         if (sessionH == IntPtr.Zero || profileH == IntPtr.Zero)
         {
-            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimit] Failed to get native handles for '{gameName}'");
+            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimit] Failed to get handles for '{gameName}'");
             return false;
         }
-
-        var data = BitConverter.GetBytes(sizeBytes); // 8 bytes, little-endian
-        var success = SetBinarySettingRawNvApi(sessionH, profileH, REBAR_SIZE_LIMIT_ID, data);
-        if (success)
-        {
-            _rebarSizeLimitCache[gameName] = sizeBytes;
-            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimit] Set 0x{sizeBytes:X16} for '{gameName}' via raw binary NVAPI");
-        }
-        else
-        {
-            // Fallback to PS helper (legacy path for edge cases)
-            CrashReporter.Log($"[DlssPresetService.SetReBarSizeLimit] Raw binary write failed for '{gameName}', trying PS helper...");
-            success = SetReBarSizeLimitViaPs(profile.Name, sizeBytes, useBaseProfile: false);
-            if (success) _rebarSizeLimitCache[gameName] = sizeBytes;
-        }
+        var success = SetQwordSettingRawNvApi(sessionH, profileH, REBAR_SIZE_LIMIT_ID, sizeBytes);
+        if (success) _rebarSizeLimitCache[gameName] = sizeBytes;
         return success;
     }
-
-    // (SetReBarSizeLimitElevated removed — all writes go through SetReBarSizeLimitViaPs directly)
 
 }

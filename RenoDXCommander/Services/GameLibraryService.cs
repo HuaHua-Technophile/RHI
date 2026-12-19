@@ -5,9 +5,7 @@ namespace RenoDXCommander.Services;
 
 public class GameLibraryService : IGameLibraryService
 {
-    private static readonly string LibraryPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "game_library.json");
+    private static readonly string LibraryPath = RhiPaths.Combine("game_library.json");
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
     public SavedGameLibrary? Load()
@@ -79,7 +77,8 @@ public class GameLibraryService : IGameLibraryService
         Dictionary<string, string>? updateAvailableSnapshot = null,
         Dictionary<string, DlssPathCache>? dlssPathsCache = null,
         Dictionary<string, string>? rsInstalledVersions = null,
-        Dictionary<string, string>? rdxInstalledVersions = null)
+        Dictionary<string, string>? rdxInstalledVersions = null,
+        Dictionary<string, string>? engineFolderStamps = null)
     {
         var lib = new SavedGameLibrary
         {
@@ -89,7 +88,10 @@ public class GameLibraryService : IGameLibraryService
             FavouriteGames = favouriteGames,
             Games = games.Select(g => new SavedGame
             {
-                Name = g.Name, InstallPath = g.InstallPath, Source = g.Source
+                Name = g.Name, InstallPath = g.InstallPath, Source = g.Source,
+                SteamAppId = g.SteamAppId, EpicCatalogNamespace = g.EpicCatalogNamespace,
+                EpicCatalogItemId = g.EpicCatalogItemId,
+                EpicAppName = g.EpicAppName, XboxAumid = g.XboxAumid,
             }).ToList(),
             ManualGames = manualGames.Select(g => new SavedGame
             {
@@ -97,6 +99,7 @@ public class GameLibraryService : IGameLibraryService
             }).ToList(),
             EngineTypeCache   = engineTypeCache   ?? new(StringComparer.OrdinalIgnoreCase),
             ResolvedPathCache = resolvedPathCache ?? new(StringComparer.OrdinalIgnoreCase),
+            ResolvedPathCacheVersion = SavedGameLibrary.CurrentResolvedPathCacheVersion,
             AddonFileCache    = addonFileCache    ?? new(StringComparer.OrdinalIgnoreCase),
             BitnessCache      = bitnessCache      ?? new(StringComparer.OrdinalIgnoreCase),
             LastSelectedGame  = lastSelectedGame,
@@ -107,17 +110,21 @@ public class GameLibraryService : IGameLibraryService
             DlssPathsCache          = dlssPathsCache          ?? new(StringComparer.OrdinalIgnoreCase),
             RsInstalledVersions     = rsInstalledVersions,
             RdxInstalledVersions    = rdxInstalledVersions,
+            EngineFolderStamps      = engineFolderStamps ?? new(StringComparer.OrdinalIgnoreCase),
         };
         Directory.CreateDirectory(Path.GetDirectoryName(LibraryPath)!);
         var json = JsonSerializer.Serialize(lib, JsonOpts);
 
-        FileHelper.WriteAllTextWithRetry(LibraryPath, json, "GameLibraryService.Save");
+        FileHelper.WriteAllTextAtomic(LibraryPath, json, "GameLibraryService.Save");
     }
 
     public List<DetectedGame> ToDetectedGames(SavedGameLibrary lib) =>
         lib.Games.Select(g => new DetectedGame
         {
-            Name = g.Name, InstallPath = g.InstallPath, Source = g.Source
+            Name = g.Name, InstallPath = g.InstallPath, Source = g.Source,
+            SteamAppId = g.SteamAppId, EpicCatalogNamespace = g.EpicCatalogNamespace,
+            EpicCatalogItemId = g.EpicCatalogItemId,
+            EpicAppName = g.EpicAppName, XboxAumid = g.XboxAumid,
         }).ToList();
 
     public List<DetectedGame> ToManualGames(SavedGameLibrary lib) =>

@@ -1,4 +1,6 @@
 // AuxInstallService.GacSymlink.cs — GAC symlink install/uninstall for XNA Framework games (e.g. Terraria)
+using RenoDXCommander.Models;
+
 namespace RenoDXCommander.Services;
 
 public partial class AuxInstallService
@@ -37,14 +39,14 @@ public partial class AuxInstallService
         if (File.Exists(RsIniPath))
             MergeRsIni(gameInstallPath, screenshotSavePath, overlayHotkey, screenshotHotkey);
 
-        var stagedIniPath = Path.Combine(gameInstallPath, "reshade.ini");
+        var stagedIniPath = Path.Combine(gameInstallPath, "ReShade.ini");
 
         // Write [INSTALL] BasePath pointing to the game folder
         ApplyIniBasePath(stagedIniPath, gameInstallPath);
 
         // ── Create symlinks in the GAC directory ──────────────────────────────
         var gacDllLink = Path.Combine(gacDirectory, dllFileName);
-        var gacIniLink = Path.Combine(gacDirectory, "reshade.ini");
+        var gacIniLink = Path.Combine(gacDirectory, "ReShade.ini");
 
         // Remove existing symlinks or files before creating new ones
         RemoveIfExists(gacDllLink);
@@ -58,6 +60,36 @@ public partial class AuxInstallService
     }
 
     /// <summary>
+    /// The ReShade DLL a GAC symlink install really uses: the name in <paramref name="gacDirectory"/> that
+    /// links to the same name in the game folder, where that file is ReShade. Null when there's none.
+    /// Another ReShade file in the game folder (an old dxgi.dll) isn't loaded by the game.
+    /// </summary>
+    public static string? FindGacReShadeDll(string gameInstallPath, string gacDirectory) =>
+        FindGacReShadeDll(gameInstallPath, gacDirectory, p => new FileInfo(p).LinkTarget, IsReShadeFileStrict);
+
+    internal static string? FindGacReShadeDll(string gameInstallPath, string gacDirectory,
+        Func<string, string?> linkTarget, Func<string, bool> isReShade)
+    {
+        static string Norm(string p) => p.Replace('/', '\\').TrimEnd('\\');
+        foreach (var name in DllOverrideConstants.CommonDllNames)
+        {
+            try
+            {
+                var gameFile = Path.Combine(gameInstallPath, name);
+                if (linkTarget(Path.Combine(gacDirectory, name)) is { } target
+                    && Norm(target).Equals(Norm(gameFile), StringComparison.OrdinalIgnoreCase)
+                    && isReShade(gameFile))
+                    return name;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                CrashReporter.Log($"[AuxInstallService.FindGacReShadeDll] Couldn't read '{name}' in '{gacDirectory}' — {ex.Message}");
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Removes GAC symlinks and the staged DLL/INI from the game folder.
     /// </summary>
     public static void UninstallGacSymlink(
@@ -67,7 +99,7 @@ public partial class AuxInstallService
     {
         // Remove symlinks from GAC directory
         var gacDllLink = Path.Combine(gacDirectory, dllFileName);
-        var gacIniLink = Path.Combine(gacDirectory, "reshade.ini");
+        var gacIniLink = Path.Combine(gacDirectory, "ReShade.ini");
 
         RemoveIfExists(gacDllLink);
         RemoveIfExists(gacIniLink);
@@ -77,15 +109,6 @@ public partial class AuxInstallService
         // Remove staged DLL from game folder
         var stagedDllPath = Path.Combine(gameInstallPath, dllFileName);
         RemoveIfExists(stagedDllPath);
-    }
-
-    /// <summary>
-    /// Checks if GAC symlinks are currently installed for a game.
-    /// </summary>
-    public static bool IsGacSymlinkInstalled(string gacDirectory, string dllFileName)
-    {
-        var gacDllLink = Path.Combine(gacDirectory, dllFileName);
-        return File.Exists(gacDllLink);
     }
 
     /// <summary>

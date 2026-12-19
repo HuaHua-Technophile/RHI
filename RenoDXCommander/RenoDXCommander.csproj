@@ -1,8 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
     <RootNamespace>RenoDXCommander</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Platforms>x86;x64;arm64</Platforms>
@@ -11,16 +12,28 @@
     <EnableMsixTooling>true</EnableMsixTooling>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <NoWarn>NU1902</NoWarn>
     <WindowsPackageType>None</WindowsPackageType>
     <SelfContained>false</SelfContained>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <!-- Precompile Release publish IL to native code (faster cold/warm startup) and trim unused locale satellites -->
+    <PublishReadyToRun Condition="'$(Configuration)' == 'Release'">true</PublishReadyToRun>
+    <SatelliteResourceLanguages>en;de;zh-Hans;zh-CN</SatelliteResourceLanguages>
+    <!-- Program.cs wraps the generated Main to warn when the Windows App Runtime is missing -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <AssemblyName>RHI</AssemblyName>
     <AssemblyTitle>RHI</AssemblyTitle>
-    <AssemblyVersion>2.5.5.0</AssemblyVersion>
-    <FileVersion>2.5.5.0</FileVersion>
+    <AssemblyVersion>2.9.7.1</AssemblyVersion>
+    <FileVersion>2.9.7.1</FileVersion>
+    <!-- Beta builds: set the beta number here (1, 2, ...) and keep the version numbers above at the
+         coming release's (2.9.5.0 for every 2.9.5 beta). Empty = a release. Shown as "2.9.5 beta 1".
+         The 4th number is a real version: 2.9.5.1 is a hotfix after 2.9.5. See docs/beta-channel.md. -->
+    <RhiBeta>1</RhiBeta>
+    <InformationalVersion Condition="'$(RhiBeta)' == ''">$(AssemblyVersion)</InformationalVersion>
+    <InformationalVersion Condition="'$(RhiBeta)' != ''">$(AssemblyVersion)-beta.$(RhiBeta)</InformationalVersion>
+    <!-- Keep the label clean (no "+<commit hash>" added by the SDK) -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,145 +42,78 @@
     </AssemblyAttribute>
   </ItemGroup>
 
+  <!-- UI translations (Services/Localization.cs, docs/localization-plan.md): built into RHI.exe, so single-file
+       publish and the installer need nothing extra. en.json is the English list tools/i18n.py writes: embedded as
+       "template" (only for the translated %), never used as a language. -->
   <ItemGroup>
-    <Content Remove="Assets\manifest.json" />
-    <!-- Exclude backup files from XAML compilation -->
-    <None Remove="original\**" />
-    <Page Remove="original\**" />
-    <Compile Remove="original\**" />
-  </ItemGroup>
-  <ItemGroup>
-    <Content Include="icon.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="7z.exe">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="7z.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="ReShade.ini">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="ReShade.Vulkan.ini">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="ReShade64.json">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="RHI_PatchNotes.md">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="FEATURES.txt">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="relimiter.ini">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="DisplayCommander.ini">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="dxvk.conf">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\steam.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\gog.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\epic.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\ea.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\xbox.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\ubisoft.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\battlenet.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\rockstar.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\unity.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\unrealengine.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\engine.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <Content Include="Assets\icons\Ultra+.png">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
+    <None Remove="Languages\**" />
+    <EmbeddedResource Include="Languages\*.json" Exclude="Languages\en.json" LogicalName="RHI.Languages.%(Filename).json" />
+    <EmbeddedResource Include="Languages\en.json" LogicalName="RHI.Languages.template.json" Condition="Exists('Languages\en.json')" />
   </ItemGroup>
 
+  <!-- Loose files shipped beside RHI.exe (dotnet publish copies them; publish.bat only checks they arrived).
+       Every root *.ini template and every Assets\icons image is picked up by the globs, so a new one ships
+       without touching publish.bat. Anything else the app reads from its install folder goes in this list. -->
   <ItemGroup>
-    <Content Include="OptiScaler.nvidia.ini">
+    <None Remove="*.ini;dxvk.conf;ReShade64.json;RHI_PatchNotes.md;7z.exe;7z.dll;Assets\icons\*.ico;Assets\icons\*.png" />
+    <Content Include="icon.ico;7z.exe;7z.dll;RHI_PatchNotes.md;Assets\icons\*.ico;Assets\icons\*.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
-    <Content Include="OptiScaler.amd-dlss.ini">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <None Include="OptiScaler.amd-nodlss.ini">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    <!-- ini / conf / json templates. None, not Content: as Content the WinAppSDK PRI step reads names like
+         OptiScaler.amd-dlss.ini as resource qualifiers (PRI249 warnings). Always refreshed in bin so a debug
+         run never uses a stale template. -->
+    <None Include="*.ini;dxvk.conf;ReShade64.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
-    <Content Include="OptiScaler_nightly.nvidia.ini">
+    <None Include="RHI.VramEvict.addon64" Condition="Exists('RHI.VramEvict.addon64')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </Content>
-    <None Include="OptiScaler_nightly.amd-dlss.ini">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-    </None>
-    <None Include="OptiScaler_nightly.amd-nodlss.ini">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
   </ItemGroup>
 
 
+  <!-- ClrMD for freeze diagnostics — loaded dynamically at runtime via Assembly.LoadFrom.
+       Not a PackageReference (that crashes WinAppSDK XAML compiler on publish).
+       PackageDownload restores it into the NuGet cache without adding a compiler/XAML reference,
+       and the None item copies it to the output directory as a loose file alongside the EXE. -->
+  <PropertyGroup>
+    <ClrMdVersion>3.1.512801</ClrMdVersion>
+    <!-- NuGetPackageRoot comes from restore (obj\*.nuget.g.props); the fallback is NuGet's default folder. -->
+    <RhiNuGetRoot>$(NuGetPackageRoot)</RhiNuGetRoot>
+    <RhiNuGetRoot Condition="'$(RhiNuGetRoot)' == ''">$(UserProfile)\.nuget\packages\</RhiNuGetRoot>
+    <ClrMdDll>$([MSBuild]::EnsureTrailingSlash('$(RhiNuGetRoot)'))microsoft.diagnostics.runtime\$(ClrMdVersion)\lib\net6.0\Microsoft.Diagnostics.Runtime.dll</ClrMdDll>
+  </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250108002" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.22621.756" />
+    <PackageDownload Include="Microsoft.Diagnostics.Runtime" Version="[$(ClrMdVersion)]" />
+    <None Include="$(ClrMdDll)" Link="Microsoft.Diagnostics.Runtime.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
+
+  <!-- The Windows App SDK brings in unused native runtimes (Windows ML: onnxruntime.dll 20.7 MB, DirectML.dll 17.8 MB;
+       Widgets: Microsoft.Windows.Widgets.dll 2.1 MB). Nothing in RHI uses them, so leave them out of Release publish.
+       Publish only: debug and test output are untouched. -->
+  <Target Name="RhiDropUnusedWindowsMl" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <RhiUnusedMlFile Include="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'onnxruntime.dll' Or '%(Filename)%(Extension)' == 'DirectML.dll' Or '%(Filename)%(Extension)' == 'Microsoft.Windows.Widgets.dll'" />
+      <ResolvedFileToPublish Remove="@(RhiUnusedMlFile)" />
+    </ItemGroup>
+    <Message Importance="high" Text="RHI: left out of the publish: @(RhiUnusedMlFile->'%(Filename)%(Extension)', ', ')" />
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.1" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
     <PackageReference Include="HtmlAgilityPack" Version="1.11.71" />
-    <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
     <PackageReference Include="CommunityToolkit.Labs.WinUI.Controls.MarkdownTextBlock" Version="0.1.251217-build.2433" />
     <PackageReference Include="NvAPIWrapper.Net" Version="0.8.1.101" />
-    <PackageReference Include="SharpCompress" Version="0.37.2" />
+    <PackageReference Include="SharpCompress" Version="1.0.0" />
+    <PackageReference Include="System.Management" Version="8.0.0" />
   </ItemGroup>
 </Project>

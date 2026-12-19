@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -12,11 +13,10 @@ public partial class GameCardViewModel
     public string DcStatusDot => DcStatus == GameStatus.UpdateAvailable ? "🟢"
         : DcStatus == GameStatus.Installed ? "🟢" : "⚪";
 
-    public string DcActionLabel => DcIsInstalling ? "Installing..."
-        : (!IsRsInstalled && !ExcludeFromUpdateAllReShade) ? "⚠  ReShade required"
-        : DcStatus == GameStatus.UpdateAvailable ? "⬆  Update DC"
-        : DcStatus == GameStatus.Installed ? "↺  Reinstall DC"
-        : "⬇  Install DC";
+    public string DcActionLabel => DcIsInstalling ? L("Installing...")
+        : DcStatus == GameStatus.UpdateAvailable ? L("⬆  Update DC")
+        : DcStatus == GameStatus.Installed ? L("↺  Reinstall DC")
+        : L("⬇  Install DC");
 
     public string DcBtnBackground  => DcStatus == GameStatus.UpdateAvailable ? "#201838" : "#182840";
     public string DcBtnForeground  => DcStatus == GameStatus.UpdateAvailable ? "#B898E8" : "#7AACDD";
@@ -27,33 +27,36 @@ public partial class GameCardViewModel
     public Visibility DcDeleteVisibility   => DcStatus == GameStatus.Installed || DcStatus == GameStatus.UpdateAvailable
         ? Visibility.Visible : Visibility.Collapsed;
 
-    public string DcStatusText => DcIsInstalling ? "Installing…"
-        : DcStatus == GameStatus.UpdateAvailable ? "Update"
-        : DcStatus == GameStatus.Installed ? (DcInstalledVersion ?? "Installed")
-        : "Ready";
+    public string DcStatusText => DcIsInstalling ? N("Installing…")
+        : DcStatus == GameStatus.UpdateAvailable ? N("Update")
+        : DcStatus == GameStatus.Installed ? (DcInstalledVersion ?? N("Installed"))
+        : N("Ready");
     public string DcStatusColor => DcIsInstalling ? "#D4A856"
         : DcStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : DcStatus == GameStatus.Installed ? "#5ECB7D"
         : "#A0AABB";
     public string DcShortAction => DcIsInstalling ? "…"
-        : DcStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-        : DcStatus == GameStatus.Installed ? "↺ Reinstall"
-        : "⬇ Install";
+        : DcStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : DcStatus == GameStatus.Installed ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     public bool IsDcNotInstalling => !DcIsInstalling;
     public bool IsDcInstalled => DcStatus == GameStatus.Installed || DcStatus == GameStatus.UpdateAvailable;
 
-    /// <summary>True when DisplayCommander.ini is present in the inis folder — enables the 📋 button.</summary>
-    public bool DcIniExists => File.Exists(Services.AuxInstallService.DcIniPath);
+    // Cached INI existence (populated by RefreshBackupState, called from background threads)
+    private bool _dcIniExists;
 
-    /// <summary>DC install button disabled when installing, when ReLimiter is installed (mutual exclusion), when normal ReShade is active, or when ReShade is not installed.</summary>
-    public bool DcInstallEnabled => !DcIsInstalling && !IsUlInstalled && !UseNormalReShade && (IsRsInstalled || ExcludeFromUpdateAllReShade);
+    /// <summary>True when DisplayCommander.ini is present in the inis folder — enables the 📋 button.</summary>
+    public bool DcIniExists => _dcIniExists;
+
+    /// <summary>DC install button disabled when installing, when ReLimiter is installed (mutual exclusion), or when normal ReShade is active.</summary>
+    public bool DcInstallEnabled => !DcIsInstalling && !IsUlInstalled && !UseNormalReShade;
 
     // ── Card grid properties ──────────────────────────────────────────────────────
     public string CardDcStatusDot => DcIsInstalling ? "#2196F3"
         : DcStatus == GameStatus.UpdateAvailable ? "#4CAF50"
         : DcStatus == GameStatus.Installed ? "#4CAF50" : "#5A6880";
-    public bool CardDcInstallEnabled => !DcIsInstalling && (IsRsInstalled || ExcludeFromUpdateAllReShade);
+    public bool CardDcInstallEnabled => !DcIsInstalling;
 
     /// <summary>
     /// DC row is always visible (available in both standard and Luma modes).

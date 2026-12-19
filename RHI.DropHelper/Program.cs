@@ -28,7 +28,11 @@ static class Program
                 if (lines.Length > 1 && !string.IsNullOrWhiteSpace(lines[1]))
                     watchFolder = lines[1].Trim();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // RHI rewrites the file each time it starts the helper; without it the overlay still works, unparented.
+                System.Diagnostics.Debug.WriteLine($"[DropHelper] Couldn't read {hwndFile} — {ex.Message}");
+            }
         }
 
         Application.Run(new DropOverlayForm(parentHwnd, watchFolder));
@@ -37,6 +41,18 @@ static class Program
 
 class DropOverlayForm : Form
 {
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var createParams = base.CreateParams;
+            createParams.ExStyle |= WS_EX_TOOLWINDOW;
+            return createParams;
+        }
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? cls, string title);
 
@@ -118,13 +134,38 @@ class DropOverlayForm : Form
         int x = r.Left + 12, y = r.Top + 38;
         if (Left != x || Top != y) Location = new Point(x, y);
 
-        // Only bring to front when RHI is the foreground window
+        // Bring to front only when RHI has just become the foreground window. Re-raising on every
+        // tick made Windows re-check the cursor over RHI twice a second, which dropped RHI's hand
+        // cursor back to the arrow while hovering links.
         var fg = GetForegroundWindow();
-        if (fg == _parentHwnd || fg == this.Handle)
+        bool rhiInFront = fg == _parentHwnd || fg == this.Handle;
+        if (rhiInFront && !_rhiWasInFront)
         {
             SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetWindowPos(this.Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        _rhiWasInFront = rhiInFront;
+    }
+
+    private bool _rhiWasInFront;
+
+    /// <summary>
+    /// Notes a file this helper is about to save in the watch folder (time | path, in %TEMP%\rhi_drop_saved.txt),
+    /// so RHI's folder watcher acts on it even when its name doesn't say RenoDX or Luma (HSF builds from Discord).
+    /// Written before the file, because the watcher sees the file as soon as it's created. Last 10 kept.
+    /// </summary>
+    private static void NoteSaved(string path)
+    {
+        try
+        {
+            var log = Path.Combine(Path.GetTempPath(), "rhi_drop_saved.txt");
+            var lines = File.Exists(log) ? new System.Collections.Generic.List<string>(File.ReadAllLines(log)) : new();
+            lines.Add($"{DateTime.UtcNow.Ticks}|{path}");
+            if (lines.Count > 10) lines.RemoveRange(0, lines.Count - 10);
+            File.WriteAllLines(log, lines);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private void OnDragEnter(object? sender, DragEventArgs e)
@@ -152,9 +193,14 @@ class DropOverlayForm : Form
                     {
                         var dest = Path.Combine(_downloadDir, Path.GetFileName(f));
                         if (File.Exists(dest)) File.Delete(dest);
+                        NoteSaved(dest);
                         File.Copy(f, dest);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        // One file failing mustn't stop the rest of the drop.
+                        System.Diagnostics.Debug.WriteLine($"[DropHelper] Couldn't copy {f} — {ex.Message}");
+                    }
                 }
             return;
         }
@@ -177,9 +223,15 @@ class DropOverlayForm : Form
                 if (File.Exists(dest)) File.Delete(dest);
                 using var resp = await _http.GetAsync(uri);
                 resp.EnsureSuccessStatusCode();
-                await File.WriteAllBytesAsync(dest, await resp.Content.ReadAsByteArrayAsync());
+                var bytes = await resp.Content.ReadAsByteArrayAsync();
+                NoteSaved(dest);
+                await File.WriteAllBytesAsync(dest, bytes);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // async void drop handler: anything escaping would crash the helper. Next URL still runs.
+                System.Diagnostics.Debug.WriteLine($"[DropHelper] Couldn't download {url} — {ex.Message}");
+            }
         }
     }
 }

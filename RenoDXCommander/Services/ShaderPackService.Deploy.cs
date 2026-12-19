@@ -61,8 +61,7 @@ public partial class ShaderPackService
         {
             try
             {
-                if (!File.Exists(SettingsPath)) continue;
-                var d = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(SettingsPath));
+                var d = ReadSettings();
                 if (d == null || !d.TryGetValue(FileListKey(pack.Id), out var json) || string.IsNullOrEmpty(json))
                     continue;
                 var files = JsonSerializer.Deserialize<List<string>>(json) ?? new();
@@ -110,6 +109,9 @@ public partial class ShaderPackService
     /// </summary>
     private static readonly string[] ReShadeHeaders = { "ReShade.fxh", "ReShadeUI.fxh" };
 
+    /// <summary>The pack whose ReShade.fxh / ReShadeUI.fxh are copied to the staging root for every pack.</summary>
+    private const string FrameworkHeaderPackId = "CrosireMaster";
+
     /// <summary>
     /// Ensures the ReShade framework headers (reshade.fxh, reshadeui.fxh) are included
     /// in the deploy list whenever any shader pack files are being deployed.
@@ -124,37 +126,6 @@ public partial class ShaderPackService
         }
     }
 
-    /// <summary>
-    /// Collects relative paths for all files belonging to packs matching the given <paramref name="packIds"/>
-    /// plus their transitive dependencies.
-    /// </summary>
-    private (List<string> shaders, List<string> textures) FilesForIds(IEnumerable<string> packIds)
-    {
-        var expandedIds = ExpandDependencies(packIds);
-        var shaders = new List<string>();
-        var textures = new List<string>();
-        try
-        {
-            if (!File.Exists(SettingsPath)) return (shaders, textures);
-            var d = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(SettingsPath));
-            if (d == null) return (shaders, textures);
-            foreach (var pack in PacksForIds(expandedIds))
-            {
-                if (!d.TryGetValue(FileListKey(pack.Id), out var json) || string.IsNullOrEmpty(json)) continue;
-                var files = JsonSerializer.Deserialize<List<string>>(json) ?? new();
-                foreach (var rel in files)
-                {
-                    if (rel.StartsWith("Shaders" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                        shaders.Add(rel.Substring("Shaders".Length + 1));
-                    else if (rel.StartsWith("Textures" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                        textures.Add(rel.Substring("Textures".Length + 1));
-                }
-            }
-        }
-        catch (Exception ex) { CrashReporter.Log($"[ShaderPackService] Operation failed — {ex.Message}"); }
-        return (shaders, textures);
-    }
-
     // ── Marker / ownership helpers ────────────────────────────────────────────────
 
     /// <summary>
@@ -163,8 +134,19 @@ public partial class ShaderPackService
     /// </summary>
     public bool IsManagedByRdxc(string gameDir)
     {
-        var marker = Path.Combine(gameDir, GameReShadeShaders, ManagedMarkerFile);
+        var marker = Path.Combine(gameDir, GameReShadeShaders, ManagedMarkerFileName);
         return File.Exists(marker);
+    }
+
+    /// <summary>
+    /// False (and logged) when the game folder is gone. Deploying would re-create it (CreateDirectory makes the whole
+    /// chain): a deleted game, often a manually added one whose card stays, got its folder back with shaders on every sync.
+    /// </summary>
+    private static bool GameFolderExists(string gameDir, string caller)
+    {
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir)) return true;
+        CrashReporter.Log($"[ShaderPackService.{caller}] Skipping — game folder no longer exists: {gameDir}");
+        return false;
     }
 
     /// <summary>
@@ -176,8 +158,10 @@ public partial class ShaderPackService
         try
         {
             var rsDir = Path.Combine(gameDir, GameReShadeShaders);
-            var marker = Path.Combine(rsDir, ManagedMarkerFile);
+            var marker = Path.Combine(rsDir, ManagedMarkerFileName);
             Directory.CreateDirectory(rsDir);
+            // Skip the write when the marker is already correct (this runs on every sync).
+            if (File.Exists(marker) && File.ReadAllText(marker) == ManagedMarkerContent) return;
             File.WriteAllText(marker, ManagedMarkerContent);
         }
         catch (Exception ex)
@@ -213,22 +197,12 @@ public partial class ShaderPackService
     public void DeployToGameFolder(string gameDir, IEnumerable<string>? packIds = null,
         Dictionary<string, HashSet<string>>? fileExclusions = null)
     {
+        if (!GameFolderExists(gameDir, "DeployToGameFolder")) return;
         var rsDir = Path.Combine(gameDir, GameReShadeShaders);
 
-        // If an existing reshade-shaders folder is NOT ours, preserve it
-        if (Directory.Exists(rsDir) && !IsManagedByRdxc(gameDir))
-        {
-            var origDir = Path.Combine(gameDir, GameReShadeOriginal);
-            try
-            {
-                if (!Directory.Exists(origDir))
-                    Directory.Move(rsDir, origDir);
-                else
-                    CrashReporter.Log($"[ShaderPackService.DeployToGameFolder] reshade-shaders-original already exists in {gameDir}; skipping rename");
-            }
-            catch (Exception ex)
-            { CrashReporter.Log($"[ShaderPackService.DeployToGameFolder] Failed to rename existing reshade-shaders — {ex.Message}"); }
-        }
+        // If an existing reshade-shaders folder is NOT ours, preserve it; if it can't be moved
+        // aside, leave it alone (deploying into it would make it look RHI-managed).
+        if (!PreserveUnmanagedFolder(gameDir, "DeployToGameFolder")) return;
 
         if (packIds != null)
             DeployPacksIfAbsent(packIds, Path.Combine(rsDir, "Shaders"), Path.Combine(rsDir, "Textures"), fileExclusions);
@@ -266,73 +240,66 @@ public partial class ShaderPackService
         }
     }
 
+    /// <summary>
+    /// Before RHI deploys into gameDir\reshade-shaders: when the folder exists and has no RHI
+    /// marker (the user's or the game's own), move it to reshade-shaders-original. Returns false
+    /// when it's still there afterwards (an -original already exists, or the move failed): the
+    /// caller must then not deploy, mirror or write the marker, or the user's files are lost.
+    /// An empty unmanaged folder holds nothing to lose and is taken over.
+    /// </summary>
+    internal bool PreserveUnmanagedFolder(string gameDir, string caller)
+    {
+        var rsDir = Path.Combine(gameDir, GameReShadeShaders);
+        if (!Directory.Exists(rsDir) || IsManagedByRdxc(gameDir)) return true;
+
+        var origDir = Path.Combine(gameDir, GameReShadeOriginal);
+        try
+        {
+            if (!Directory.EnumerateFileSystemEntries(rsDir, "*", SearchOption.AllDirectories)
+                    .Any(e => File.Exists(e)))
+                return true;
+            if (!Directory.Exists(origDir))
+            {
+                Directory.Move(rsDir, origDir);
+                CrashReporter.Log($"[ShaderPackService.{caller}] Moved the existing reshade-shaders to reshade-shaders-original in {gameDir}");
+                return true;
+            }
+            CrashReporter.Log($"[ShaderPackService.{caller}] {gameDir} has its own reshade-shaders and a reshade-shaders-original already; leaving both alone and not deploying shaders");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[ShaderPackService.{caller}] Couldn't move the existing reshade-shaders in {gameDir} aside; not deploying shaders — {ex.Message}");
+        }
+        return false;
+    }
+
     // ── Global sync (called on Refresh) ──────────────────────────────────────────
 
     /// <summary>
-    /// Builds the set of relative paths (relative to ShadersDir / TexturesDir)
-    /// that were ever deployed by RDXC for ANY pack — used to identify stale files
-    /// during sync.
+    /// Files a component needs in a game's reshade-shaders folder whatever its shader selection:
+    /// gameDir → (path inside reshade-shaders, e.g. "Shaders\Uplift.fx", staged source). They're
+    /// added to every sync's plan, so the mirror never prunes them. Set at startup (App.xaml.cs).
     /// </summary>
-    private (HashSet<string> shaders, HashSet<string> textures) AllKnownPackFiles()
-    {
-        var shaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var textures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            if (!File.Exists(SettingsPath)) return (shaders, textures);
-            var d = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(SettingsPath));
-            if (d == null) return (shaders, textures);
-            foreach (var pack in _packs)
-            {
-                if (!d.TryGetValue(FileListKey(pack.Id), out var json) || string.IsNullOrEmpty(json)) continue;
-                var files = JsonSerializer.Deserialize<List<string>>(json) ?? new();
-                foreach (var rel in files)
-                {
-                    if (rel.StartsWith("Shaders" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                        shaders.Add(rel.Substring("Shaders".Length + 1));
-                    else if (rel.StartsWith("Textures" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                        textures.Add(rel.Substring("Textures".Length + 1));
-                }
-            }
-        }
-        catch (Exception ex) { CrashReporter.Log($"[ShaderPackService] Operation failed — {ex.Message}"); }
-        return (shaders, textures);
-    }
-
-    /// <summary>
-    /// Removes from <paramref name="destDir"/> every file in <paramref name="knownFiles"/>
-    /// that is NOT in <paramref name="keepFiles"/>. Leaves directories in place.
-    /// </summary>
-    private void PruneFiles(string destDir, IEnumerable<string> knownFiles, IEnumerable<string> keepFiles)
-    {
-        if (!Directory.Exists(destDir)) return;
-        var keepSet = new HashSet<string>(keepFiles, StringComparer.OrdinalIgnoreCase);
-        foreach (var rel in knownFiles)
-        {
-            if (keepSet.Contains(rel)) continue;
-            var path = Path.Combine(destDir, rel);
-            if (!File.Exists(path)) continue;
-            try { File.Delete(path); }
-            catch (Exception ex) { CrashReporter.Log($"[ShaderPackService.PruneFiles] Failed for '{path}' — {ex.Message}"); }
-        }
-    }
+    public static Func<string, IReadOnlyList<(string Rel, string Source)>>? ExtraGameFiles { get; set; }
 
     /// <summary>
     /// Synchronises the game-local reshade-shaders folder to match the current selection.
     /// Null/empty selection → remove managed shaders and restore originals.
-    /// Custom shader sentinel → deploy from user-managed custom directories.
+    /// Custom shader sentinel → the user-managed custom directories (packs beside it are deployed as well).
     /// Non-empty selection → prune unselected pack files and deploy selected packs.
     /// </summary>
     public void SyncGameFolder(string gameDir, IEnumerable<string>? selectedPackIds = null,
         Dictionary<string, HashSet<string>>? fileExclusions = null)
     {
-        var rsShaders = Path.Combine(gameDir, GameReShadeShaders, "Shaders");
-        var rsTextures = Path.Combine(gameDir, GameReShadeShaders, "Textures");
+        if (!GameFolderExists(gameDir, "SyncGameFolder") || SafeModeService.ShouldSkip(gameDir, "Shader sync")) return;
+        // Shaders a component needs in this game whatever the shader selection (GITC Uplift)
+        IReadOnlyList<(string Rel, string Source)> extras = Array.Empty<(string, string)>();
+        try { extras = ExtraGameFiles?.Invoke(gameDir) ?? extras; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { CrashReporter.Log($"[ShaderPackService.SyncGameFolder] Extra files lookup failed for {gameDir} — {ex.Message}"); }
 
-        var (allKnownShaders, allKnownTextures) = AllKnownPackFiles();
-
-        // Null/empty selection → remove managed shaders and restore originals
-        if (selectedPackIds == null || !selectedPackIds.Any())
+        // Null/empty selection → remove managed shaders and restore originals (unless a component needs some)
+        if ((selectedPackIds == null || !selectedPackIds.Any()) && extras.Count == 0)
         {
             CrashReporter.Log($"[ShaderPackService.SyncGameFolder] No packs selected → removing managed shaders for {gameDir}");
             if (IsManagedByRdxc(gameDir))
@@ -341,86 +308,66 @@ public partial class ShaderPackService
             return;
         }
 
-        // ── Custom shader sentinel → deploy from user-managed directories ─────────
-        if (selectedPackIds.Contains(CustomShaderSentinel))
+        var rsDir = Path.Combine(gameDir, GameReShadeShaders);
+
+        // First time RHI manages this folder: preserve a user's own reshade-shaders as
+        // reshade-shaders-original (checked BEFORE the marker is written — WriteMarker creates
+        // the directory, which would otherwise make a clean install look like a user folder).
+        // If it can't be moved aside, stop: the mirror deletes every file not in its plan.
+        if (!PreserveUnmanagedFolder(gameDir, "SyncGameFolder")) return;
+
+        // Work out exactly which files the folder should hold, then mirror it (copy missing or
+        // changed files, delete the rest). Same result as the old wipe-and-redeploy, but no
+        // writes when nothing changed.
+        selectedPackIds ??= Array.Empty<string>();
+        var plan = new ShaderFolderPlan();
+        if (selectedPackIds.Any())
         {
-            if (CrashReporter.VerboseLogging)
-                CrashReporter.Log($"[ShaderPackService.SyncGameFolder] Effective shader source: Custom directories (gameDir={gameDir})");
-
-            // Ensure custom directories exist (create if missing)
-            Directory.CreateDirectory(CustomShadersDir);
-            Directory.CreateDirectory(CustomTexturesDir);
-
-            // Wipe existing managed shaders completely before deploying custom content.
-            // PruneFiles only knows about pack files — custom files from a previous
-            // deployment would linger.  A full remove + fresh deploy is the clean path.
-            RemoveFromGameFolder(gameDir);
-
-            // Copy custom shaders and textures into the game's reshade-shaders folder
-            DeployFolderIfAbsent(CustomShadersDir, rsShaders);
-            DeployFolderIfAbsent(CustomTexturesDir, rsTextures);
-            WriteMarker(gameDir);
-            return;
-        }
-
-        // Non-empty selection → prune unselected and deploy selected
-        if (CrashReporter.VerboseLogging)
-            CrashReporter.Log($"[ShaderPackService.SyncGameFolder] Effective shader source: Pack-based (gameDir={gameDir})");
-
-        CrashReporter.Log($"[ShaderPackService.SyncGameFolder] gameDir={gameDir}, managed={IsManagedByRdxc(gameDir)}");
-
-        if (IsManagedByRdxc(gameDir))
-        {
-            // Full wipe then redeploy — PruneFiles only knows about pack filenames,
-            // so custom shader files from a previous custom-mode deployment would
-            // linger.  A clean remove + fresh deploy handles the transition cleanly.
-            RemoveFromGameFolder(gameDir);
-            DeployPacksIfAbsent(selectedPackIds, rsShaders, rsTextures, fileExclusions);
-            WriteMarker(gameDir);
-        }
-        else
-        {
-            // Not yet managed — handle rename + marker, then deploy selected packs
-            var rsDir = Path.Combine(gameDir, GameReShadeShaders);
-            if (Directory.Exists(rsDir))
+            bool IsCustomFilePack(string id) => id.Equals(CustomFilePackId, StringComparison.OrdinalIgnoreCase)
+                                             || id.StartsWith(CustomFilePackId + "_", StringComparison.OrdinalIgnoreCase);
+            bool allCustom = selectedPackIds.Contains(CustomShaderSentinel);
+            var normalPacks = selectedPackIds.Where(id => id != CustomShaderSentinel && !IsCustomFilePack(id)).ToList();
+            if (normalPacks.Count > 0)
+                AddPackFiles(plan, normalPacks, fileExclusions);
+            if (allCustom)
             {
-                var origDir = Path.Combine(gameDir, GameReShadeOriginal);
-                try
-                {
-                    if (!Directory.Exists(origDir))
-                        Directory.Move(rsDir, origDir);
-                    else
-                        CrashReporter.Log($"[ShaderPackService.SyncGameFolder] reshade-shaders-original already exists in {gameDir}; skipping rename");
-                }
-                catch (Exception ex)
-                { CrashReporter.Log($"[ShaderPackService.SyncGameFolder] Failed to rename existing reshade-shaders — {ex.Message}"); }
+                // Custom shader source: the user's Custom\Shaders and Custom\Textures folders, whole. Packs can be in the
+                // selection too ("Global + Select" on top of global custom shaders); the user's own files win.
+                Directory.CreateDirectory(CustomShadersDir);
+                Directory.CreateDirectory(CustomTexturesDir);
+                AddCustomFiles(plan, excludedLeafNames: null);
             }
-
-            DeployPacksIfAbsent(selectedPackIds, Path.Combine(rsDir, "Shaders"), Path.Combine(rsDir, "Textures"), fileExclusions);
-            WriteMarker(gameDir);
+            else if (selectedPackIds.Any(IsCustomFilePack))
+                AddCustomFiles(plan, CustomFileExclusions(fileExclusions));
         }
-    }
 
-    /// <summary>
-    /// Synchronises shaders to every game that has ReShade installed.
-    /// Called after ↻ Refresh so selection changes take effect immediately everywhere.
-    /// Per-game overrides are resolved from <paramref name="locations"/> shaderModeOverride;
-    /// otherwise the passed-in <paramref name="selectedPackIds"/> is used.
-    /// </summary>
-    public void SyncShadersToAllLocations(
-        IEnumerable<(string installPath, bool rsInstalled, string? shaderModeOverride)> locations,
-        IEnumerable<string>? selectedPackIds = null)
-    {
-        foreach (var loc in locations)
+        foreach (var (rel, source) in extras)
         {
-            if (string.IsNullOrEmpty(loc.installPath) || !Directory.Exists(loc.installPath))
-                continue;
-
-            if (!loc.rsInstalled)
-                continue;
-
-            SyncGameFolder(loc.installPath, selectedPackIds);
+            var src = source;
+            // Not downloaded yet (fresh, restored or purged RHI folder: the first sync runs before Uplift / HSF
+            // finish staging): keep the game's own copy instead of letting the mirror delete it. A later sync
+            // copies the staged file. Nov 2026: Uplift shaders and HSF.fx were removed until the next launch.
+            if (!File.Exists(src)
+                && FileHelper.SafeCombine(Path.Combine(gameDir, GameReShadeShaders), rel) is { } existing
+                && File.Exists(existing))
+                src = existing;
+            var sub = rel.Split('\\', '/')[0];
+            // A component's own copy of a shared header (URTI ships ReShade.fxh) never replaces a selected pack's
+            if (rel.EndsWith(".fxh", StringComparison.OrdinalIgnoreCase) && plan.ContainsKey(rel.Replace('/', '\\'))) continue;
+            plan.Add(sub, rel.Substring(sub.Length).TrimStart('\\', '/'), src);
         }
+
+        // A component's effect includes ReShade.fxh (FrameWarp's XPAR.addonfx, HSF.fx): with no pack selected the game
+        // would have none, so the staged framework headers come along (a pack's or the component's own copy wins)
+        if (extras.Count > 0)
+            foreach (var header in ReShadeHeaders)
+                if (!plan.ContainsKey(Path.Combine("Shaders", header)))
+                    plan.Add("Shaders", header, Path.Combine(ShadersDir, header));
+
+        if (CrashReporter.VerboseLogging)
+            CrashReporter.Log($"[ShaderPackService.SyncGameFolder] gameDir={gameDir}, {plan.Count} files planned");
+
+        MirrorManagedFolder(gameDir, plan);
     }
 
     // ── Private copy helpers ──────────────────────────────────────────────────────
@@ -472,9 +419,15 @@ public partial class ShaderPackService
         Directory.CreateDirectory(destDir);
         foreach (var rel in relPaths)
         {
-            var src = Path.Combine(sourceDir, rel);
+            // rel comes from a saved file list, so it must stay inside both folders
+            var src = FileHelper.SafeCombine(sourceDir, rel);
+            var dest = FileHelper.SafeCombine(destDir, rel);
+            if (src == null || dest == null)
+            {
+                CrashReporter.Log($"[ShaderPackService.DeployFileListIfAbsent] Skipped '{rel}' — path leaves the shader folder");
+                continue;
+            }
             if (!File.Exists(src)) continue;
-            var dest = Path.Combine(destDir, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
 
             if (File.Exists(dest))
@@ -486,34 +439,13 @@ public partial class ShaderPackService
             }
             else
             {
-                File.Copy(src, dest, overwrite: false);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Full-folder copy fallback: copies all files from sourceDir → destDir,
-    /// skipping any that already exist. Used when per-pack file records are absent.
-    /// </summary>
-    private void DeployFolderIfAbsent(string sourceDir, string destDir)
-    {
-        if (!Directory.Exists(sourceDir)) return;
-        Directory.CreateDirectory(destDir);
-        foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
-        {
-            var rel = Path.GetRelativePath(sourceDir, file);
-            var destFile = Path.Combine(destDir, rel);
-            Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
-
-            if (File.Exists(destFile))
-            {
-                if (!IsFileStale(file, destFile)) continue;
-                try { File.Copy(file, destFile, overwrite: true); }
-                catch (Exception ex) { CrashReporter.Log($"[ShaderPackService.DeployFolderIfAbsent] Update '{rel}' failed — {ex.Message}"); }
-            }
-            else
-            {
-                File.Copy(file, destFile, overwrite: false);
+                // Another sync of the same game can create it between the check and the copy (crash reports
+                // "already exists", Oct 2026): it's there now, which is all this wanted
+                try { File.Copy(src, dest, overwrite: false); }
+                catch (IOException) when (File.Exists(dest))
+                {
+                    CrashReporter.Log($"[ShaderPackService.DeployFileListIfAbsent] '{rel}' was created meanwhile by another sync — kept");
+                }
             }
         }
     }

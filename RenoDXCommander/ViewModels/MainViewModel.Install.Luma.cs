@@ -1,8 +1,10 @@
 // MainViewModel.Install.Luma.cs -- ReShade install/uninstall, RE Framework, and Luma commands.
 
 using CommunityToolkit.Mvvm.Input;
+using Microsoft.Extensions.DependencyInjection;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -30,25 +32,64 @@ public partial class MainViewModel
         return null; // fall through to default dxgi.dll
     }
 
+    private Task FlushUiQueueAsync()
+    {
+        var dq = DispatcherQueue;
+        if (dq == null) return Task.CompletedTask;
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dq.TryEnqueue(() => tcs.TrySetResult()))
+            tcs.TrySetResult();
+        return tcs.Task;
+    }
+
+    /// <summary>
+    /// Ensures ReShade (and RE Framework on RE Engine games) is installed before installing a
+    /// component that relies on it, unless the user explicitly excluded ReShade for this game.
+    /// Returns true when the prerequisite is met (already installed, excluded, or just installed).
+    /// </summary>
+    internal async Task<bool> EnsureReShadePrerequisiteAsync(GameCardViewModel card, Action<string>? setStatus = null)
+    {
+        if (card.IsRsInstalled || card.ExcludeFromUpdateAllReShade)
+            return true;
+        setStatus?.Invoke(L("Installing ReShade..."));
+        await InstallReShadeInternalAsync(card, null);
+        // InstallReShadeInternalAsync sets card.RsStatus inside DispatcherQueue.TryEnqueue —
+        // flush the FIFO queue so card.IsRsInstalled reflects the completed install.
+        await FlushUiQueueAsync();
+        return card.IsRsInstalled;
+    }
+
     [RelayCommand]
     public async Task InstallReShadeAsync(GameCardViewModel? card)
+    {
+        if (card == null) return;
+        await InstallReShadeInternalAsync(card, null);
+    }
+
+    internal async Task InstallReShadeInternalAsync(GameCardViewModel? card, string? forceFilename)
     {
         if (card == null) return;
 
         if (string.IsNullOrEmpty(card.InstallPath) || !Directory.Exists(card.InstallPath))
         {
-            card.RsActionMessage = "No install path — use 📁 to pick the game folder.";
+            card.RsActionMessage = L("No install path — use 📁 to pick the game folder.");
             return;
         }
 
-        // RE Engine games require REFramework before ReShade (unless in Luma mode
-        // or user has excluded REF via Update Inclusion toggle)
+        // RE Engine games require REFramework before ReShade — install it automatically first
+        // (unless in Luma mode or user has excluded REF via Update Inclusion toggle)
         if (card.IsREEngineGame && !card.IsRefInstalled
             && !(card.LumaFeatureEnabled && card.IsLumaMode)
             && !card.ExcludeFromUpdateAllRef)
         {
-            card.RsActionMessage = "⚠ Install RE Framework first.";
-            return;
+            card.RsActionMessage = L("Installing RE Framework...");
+            await InstallREFrameworkAsync(card);
+            await FlushUiQueueAsync();
+            if (!card.IsRefInstalled)
+            {
+                card.RsActionMessage = L("⚠ RE Framework install failed.");
+                return;
+            }
         }
 
         // Check for manifest-driven install warning
@@ -69,41 +110,67 @@ public partial class MainViewModel
             return;
         }
 
-        // Check for foreign dxgi.dll before overwriting
+        var rsFilenameOverride = forceFilename
+                ?? (card.DllOverrideEnabled
+                    ? (GetDllOverride(card.GameName)?.ReShadeFileName)
+                    : (GetManifestDllNames(card.GameName)?.ReShade is { Length: > 0 } mRs
+                        ? mRs
+                        : card.Mod?.IsGenericSource == true
+                            ? SourceEngineSetup.ReShadeDll // Source mod: ReShade proxies DXVK's d3d9.dll
+                            : ResolveAutoReShadeFilename(card.DetectedApis)));
+
+        // When dgVoodoo2 is present in the game folder (wrapping DX9/DX8 -> DX11), ReShade must hook
+        // dxgi.dll rather than competing with dgVoodoo2 for d3d9.dll / d3d8.dll.
+        if (forceFilename == null && !card.DllOverrideEnabled
+            && (string.Equals(rsFilenameOverride, "d3d9.dll", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rsFilenameOverride, "d3d8.dll", StringComparison.OrdinalIgnoreCase))
+            && File.Exists(Path.Combine(card.InstallPath, "dgVoodoo.conf")))
         {
-            var dxgiPath = Path.Combine(card.InstallPath, "dxgi.dll");
-            if (File.Exists(dxgiPath))
+            rsFilenameOverride = "dxgi.dll";
+        }
+
+        // Check for a foreign DLL at the name ReShade will actually use (after the ASI mode and
+        // the OptiScaler / Display Commander coexistence renames), before overwriting it.
+        {
+            var destName = _auxInstaller.ResolveReShadeDestName(card.GameName, card.InstallPath,
+                               rsFilenameOverride, card.Is32Bit, card.Source)
+                           ?? (string.IsNullOrWhiteSpace(rsFilenameOverride) ? AuxInstallService.RsNormalName : rsFilenameOverride);
+            var destPath = Path.Combine(card.InstallPath, destName);
+            var otherOwner = OtherReShadeDllOwner(card.GameName, card.InstallPath, destName);
+            if (otherOwner != null)
             {
-                // Skip the warning entirely if OptiScaler is installed for this game —
-                // the dxgi.dll is OptiScaler's and ReShade will be deployed as ReShade64.dll
-                var osRecord = _auxInstaller.FindRecord(card.GameName, card.InstallPath, OptiScalerService.AddonType);
-                if (osRecord == null)
+                _crashReporter.Log($"[InstallReShadeAsync] {card.GameName}: '{destName}' is used by {otherOwner} — not installing");
+                card.RsActionMessage = L("Skipped: {0} is used by {1}. Choose another DLL name for ReShade, or remove {1} first.", destName, otherOwner);
+                return;
+            }
+            if (AuxInstallService.IsForeignForReShade(destPath))
+            {
+                if (AuxInstallService.HasRealBackup(destPath))
                 {
-                    var fileType = AuxInstallService.IdentifyDxgiFile(dxgiPath);
-                    // Skip the warning for known managed files (ReShade, OptiScaler)
-                    if (fileType == AuxInstallService.DxgiFileType.Unknown)
+                    // The install would refuse anyway: it never replaces a real .original backup
+                    _crashReporter.Log($"[InstallReShadeAsync] {card.GameName}: foreign '{destName}' and a non-empty '{destName}.original' — not installing");
+                    card.RsActionMessage = L("⚠ Skipped — {0} isn't ReShade and {0}.original already exists. Move one of them out of the game folder.", destName);
+                    return;
+                }
+                if (ConfirmForeignDxgiOverwrite != null)
+                {
+                    var confirmed = await ConfirmForeignDxgiOverwrite(card, destPath);
+                    if (!confirmed)
                     {
-                        if (ConfirmForeignDxgiOverwrite != null)
-                        {
-                            var confirmed = await ConfirmForeignDxgiOverwrite(card, dxgiPath);
-                            if (!confirmed)
-                            {
-                                card.RsActionMessage = "⚠ Skipped — unknown dxgi.dll found. Use Overrides to proceed.";
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            card.RsActionMessage = "⚠ Skipped — unknown dxgi.dll found.";
-                            return;
-                        }
+                        card.RsActionMessage = L("⚠ Skipped — unknown {0} found. Use Overrides to proceed.", destName);
+                        return;
                     }
+                }
+                else
+                {
+                    card.RsActionMessage = L("⚠ Skipped — unknown {0} found.", destName);
+                    return;
                 }
             }
         }
 
         card.RsIsInstalling  = true;
-        card.RsActionMessage = "Starting ReShade download...";
+        card.RsActionMessage = L("Starting ReShade download...");
         try
         {
             var progress = new Progress<(string msg, double pct)>(p =>
@@ -116,14 +183,10 @@ public partial class MainViewModel
             if (selectedPacks != null)
                 await _shaderPackService.EnsurePacksAsync(selectedPacks);
 
-            var rsFilenameOverride = card.DllOverrideEnabled
-                    ? (GetDllOverride(card.GameName)?.ReShadeFileName)
-                    : (GetManifestDllNames(card.GameName)?.ReShade is { Length: > 0 } mRs
-                        ? mRs
-                        : ResolveAutoReShadeFilename(card.DetectedApis));
-            var effectiveChannel = card.UseNormalReShade ? "(Normal/NoAddons)" : ResolveReShadeChannel(card.GameName, card.Source ?? "");
-            var filenameSource = card.DllOverrideEnabled ? "UserDllOverride"
-                : (GetManifestDllNames(card.GameName)?.ReShade is { Length: > 0 } ? "ManifestDllOverride" : "AutoDetect");
+            var effectiveChannel = ReShadeInstallChannel(card) ?? "(Normal/NoAddons)";
+            var filenameSource = forceFilename != null ? "Forced"
+                : (card.DllOverrideEnabled ? "UserDllOverride"
+                : (GetManifestDllNames(card.GameName)?.ReShade is { Length: > 0 } ? "ManifestDllOverride" : "AutoDetect"));
             _crashReporter.Log($"[InstallReShadeAsync] {card.GameName}: " +
                 $"channel={effectiveChannel}, useNormalReShade={card.UseNormalReShade}, " +
                 $"DllOverrideEnabled={card.DllOverrideEnabled}, filenameSource={filenameSource}, " +
@@ -140,7 +203,7 @@ public partial class MainViewModel
                 useNormalReShade: card.UseNormalReShade,
                 overlayHotkey: _settingsViewModel.OverlayHotkey,
                 screenshotHotkey: _settingsViewModel.ScreenshotHotkey,
-                channel: card.UseNormalReShade ? null : ResolveReShadeChannel(card.GameName, card.Source ?? ""),
+                channel: ReShadeInstallChannel(card),
                 store: card.Source,
                 mergeIni: GetKeepRsIniUpdated(card.GameName, card.Source ?? ""));
 
@@ -150,20 +213,35 @@ public partial class MainViewModel
                 card.RsInstalledFile    = record.InstalledAs;
                 card.RsInstalledVersion = AuxInstallService.ReadInstalledVersion(record.InstallPath, record.InstalledAs);
                 card.RsStatus           = GameStatus.Installed;
-                card.RsActionMessage    = "✅ ReShade installed!";
+                card.RsActionMessage    = L("✅ ReShade installed!");
                 card.NotifyAll();
                 card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
+                _filterViewModel.UpdateCounts();
+                RefreshStatusBarText();
 
                 // Deploy managed addons now that ReShade is present
                 DeployAddonsForCard(card.GameName);
+                // Sync bundled VRAM Evict add-on (for Game Suspend) according to global + per-game setting
+                VramEvictClient.SyncSingleFolder(card.InstallPath,
+                    !card.UseNormalReShade && ResolveVramEvictAddon(card.GameName, card.Source ?? ""));
             });
+        }
+        catch (ReShadeInstallRefusedException ex)
+        {
+            // Nothing was changed; not a crash
+            _crashReporter.Log($"[InstallReShadeAsync] {card.GameName}: refused — {ex.Message}");
+            card.RsActionMessage = L("Skipped: {0}", ex.Message);
         }
         catch (Exception ex)
         {
-            card.RsActionMessage = $"❌ ReShade Failed: {ex.Message}";
+            card.RsActionMessage = L("❌ ReShade Failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallReShadeAsync", ex, note: $"Game: {card.GameName}");
         }
-        finally { card.RsIsInstalling = false; }
+        finally
+        {
+            if (DispatchUiAction != null) DispatchUiAction(() => card.RsIsInstalling = false);
+            else DispatcherQueue?.TryEnqueue(() => card.RsIsInstalling = false);
+        }
     }
 
     /// <summary>
@@ -176,13 +254,16 @@ public partial class MainViewModel
         if (IsVulkanLayerInstalledFunc())
         {
             card.RsIsInstalling  = true;
-            card.RsActionMessage = "Installing Vulkan ReShade...";
+            card.RsActionMessage = L("Installing Vulkan ReShade...");
             try
             {
+                // The layer is shared: make sure it holds the chosen channel's build, not whatever was there before
+                await SyncVulkanLayerAsync(card);
                 AuxInstallService.MergeRsVulkanIni(card.InstallPath, card.GameName, BuildScreenshotSavePath(card.GameName), _settingsViewModel.OverlayHotkey, _settingsViewModel.ScreenshotHotkey);
                 VulkanFootprintService.Create(card.InstallPath);
                 var selVk1 = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
-                var exclVk1 = selVk1?.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase);
+                var exclVk1 = selVk1 == null ? null : await Task.Run(() =>
+                    selVk1.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase));
                 _shaderPackService.SyncGameFolder(card.InstallPath, selVk1, exclVk1);
 
                 var vulkanVersion = AuxInstallService.ReadInstalledVersion(
@@ -191,22 +272,30 @@ public partial class MainViewModel
                 {
                     card.RsInstalledVersion = vulkanVersion;
                     card.RsStatus        = GameStatus.Installed;
-                    card.RsActionMessage = "✅ Vulkan ReShade installed!";
+                    card.RsActionMessage = L("✅ Vulkan ReShade installed!");
                     card.NotifyAll();
                     card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
+                    _filterViewModel.UpdateCounts();
+                    RefreshStatusBarText();
 
                     // Deploy managed addons now that ReShade is present
                     DeployAddonsForCard(card.GameName);
                 };
+                // Refresh cached VulkanRsIniExists before notifying UI — panel reads this directly
+                await Task.Run(() => card.RefreshBackupState());
                 if (DispatchUiAction != null) DispatchUiAction(updateCard);
                 else DispatcherQueue?.TryEnqueue(() => updateCard());
             }
             catch (Exception ex)
             {
-                card.RsActionMessage = $"❌ Vulkan ReShade Failed: {ex.Message}";
+                card.RsActionMessage = L("❌ Vulkan ReShade Failed: {0}", ex.Message);
                 _crashReporter.WriteCrashReport("InstallReShadeVulkanAsync", ex, note: $"Game: {card.GameName}");
             }
-            finally { card.RsIsInstalling = false; }
+            finally
+            {
+                if (DispatchUiAction != null) DispatchUiAction(() => card.RsIsInstalling = false);
+                else DispatcherQueue?.TryEnqueue(() => card.RsIsInstalling = false);
+            }
             return;
         }
 
@@ -218,7 +307,7 @@ public partial class MainViewModel
             if (ShowVulkanAdminRequiredDialog != null)
                 await ShowVulkanAdminRequiredDialog();
             else
-                card.RsActionMessage = "⚠ Administrator privileges are required for Vulkan layer installation. Restart RHI as admin.";
+                card.RsActionMessage = L("⚠ Administrator privileges are required for Vulkan layer installation. Restart RHI as admin.");
             return;
         }
 
@@ -230,18 +319,20 @@ public partial class MainViewModel
                 var proceed = await ShowVulkanLayerWarningDialog();
                 if (!proceed)
                 {
-                    card.RsActionMessage = "Vulkan layer install cancelled.";
+                    card.RsActionMessage = L("Vulkan layer install cancelled.");
                     return;
                 }
             }
         }
 
         card.RsIsInstalling  = true;
-        card.RsActionMessage = "Installing Vulkan ReShade layer...";
+        card.RsActionMessage = L("Installing Vulkan ReShade layer...");
         try
         {
             // 3. Install the global Vulkan layer (copies DLL, writes manifest, registers in registry)
             await Task.Run(() => InstallLayerAction());
+            // InstallLayer copies Stable; switch it to the chosen channel (Nightly / legacy)
+            await SyncVulkanLayerAsync(card);
 
             // 4. Deploy reshade.vulkan.ini (as reshade.ini) to game directory
             AuxInstallService.MergeRsVulkanIni(card.InstallPath, card.GameName, BuildScreenshotSavePath(card.GameName), _settingsViewModel.OverlayHotkey, _settingsViewModel.ScreenshotHotkey);
@@ -251,7 +342,8 @@ public partial class MainViewModel
 
             // 5c. Deploy shaders locally to the game folder
             var selVk2 = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
-            var exclVk2 = selVk2?.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase);
+            var exclVk2 = selVk2 == null ? null : await Task.Run(() =>
+                selVk2.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase));
             _shaderPackService.SyncGameFolder(card.InstallPath, selVk2, exclVk2);
 
             // 6. Mark warning as shown for this session
@@ -264,22 +356,33 @@ public partial class MainViewModel
             {
                 card.RsInstalledVersion = vulkanVersion;
                 card.RsStatus        = GameStatus.Installed;
-                card.RsActionMessage = "✅ ReShade installed (Vulkan Layer)!";
+                card.RsActionMessage = L("✅ ReShade installed (Vulkan Layer)!");
                 card.NotifyAll();
                 card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
+                _filterViewModel.UpdateCounts();
+                RefreshStatusBarText();
 
                 // Deploy managed addons now that ReShade is present
                 DeployAddonsForCard(card.GameName);
+                // Sync bundled VRAM Evict add-on (for Game Suspend) according to global + per-game setting
+                VramEvictClient.SyncSingleFolder(card.InstallPath,
+                    !card.UseNormalReShade && ResolveVramEvictAddon(card.GameName, card.Source ?? ""));
             };
+            // Refresh cached VulkanRsIniExists before notifying UI — panel reads this directly
+            await Task.Run(() => card.RefreshBackupState());
             if (DispatchUiAction != null) DispatchUiAction(updateCard);
             else DispatcherQueue?.TryEnqueue(() => updateCard());
         }
         catch (Exception ex)
         {
-            card.RsActionMessage = $"❌ Vulkan ReShade Failed: {ex.Message}";
+            card.RsActionMessage = L("❌ Vulkan ReShade Failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallReShadeVulkanAsync", ex, note: $"Game: {card.GameName}");
         }
-        finally { card.RsIsInstalling = false; }
+        finally
+        {
+            if (DispatchUiAction != null) DispatchUiAction(() => card.RsIsInstalling = false);
+            else DispatcherQueue?.TryEnqueue(() => card.RsIsInstalling = false);
+        }
     }
 
     /// <summary>
@@ -295,7 +398,7 @@ public partial class MainViewModel
             if (ShowVulkanAdminRequiredDialog != null)
                 await ShowVulkanAdminRequiredDialog();
             else
-                card.RsActionMessage = "⚠ Administrator privileges are required for GAC symlink installation. Restart RHI as admin.";
+                card.RsActionMessage = L("⚠ Administrator privileges are required for GAC symlink installation. Restart RHI as admin.");
             return;
         }
 
@@ -308,7 +411,7 @@ public partial class MainViewModel
         dllFileName ??= "dxgi.dll"; // default — DX11/DX12 games use dxgi.dll
 
         card.RsIsInstalling = true;
-        card.RsActionMessage = "Installing ReShade (GAC symlink)...";
+        card.RsActionMessage = L("Installing ReShade (GAC symlink)...");
         try
         {
             AuxInstallService.EnsureReShadeStaging();
@@ -326,7 +429,8 @@ public partial class MainViewModel
 
             // Deploy shaders to the game folder
             var selGac = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
-            var exclGac = selGac?.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase);
+            var exclGac = selGac == null ? null : await Task.Run(() =>
+                selGac.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id), StringComparer.OrdinalIgnoreCase));
             _shaderPackService.SyncGameFolder(card.InstallPath, selGac, exclGac);
 
             // Read version from the staged DLL in the game folder
@@ -334,10 +438,12 @@ public partial class MainViewModel
 
             Action updateCard = () =>
             {
+                // The update check reads the record: one for another file (an old dxgi.dll) would flag the update again
+                card.RsRecord = NewGacReShadeRecord(card.GameName, card.InstallPath, card.Source, dllFileName);
                 card.RsInstalledFile = dllFileName;
                 card.RsInstalledVersion = version;
                 card.RsStatus = GameStatus.Installed;
-                card.RsActionMessage = "✅ ReShade installed (GAC symlink)!";
+                card.RsActionMessage = L("✅ ReShade installed (GAC symlink)!");
                 card.NotifyAll();
                 card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
                 DeployAddonsForCard(card.GameName);
@@ -347,10 +453,14 @@ public partial class MainViewModel
         }
         catch (Exception ex)
         {
-            card.RsActionMessage = $"❌ GAC ReShade Failed: {ex.Message}";
+            card.RsActionMessage = L("❌ GAC ReShade Failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallReShadeGacAsync", ex, note: $"Game: {card.GameName}");
         }
-        finally { card.RsIsInstalling = false; }
+        finally
+        {
+            if (DispatchUiAction != null) DispatchUiAction(() => card.RsIsInstalling = false);
+            else DispatcherQueue?.TryEnqueue(() => card.RsIsInstalling = false);
+        }
     }
 
     [RelayCommand]
@@ -368,9 +478,28 @@ public partial class MainViewModel
         // GAC symlink removal requires admin (files are in C:\Windows\...)
         if (isGacGame && !IsRunningAsAdminFunc())
         {
-            card.RsActionMessage = "⚠ Administrator privileges required to remove GAC symlinks. Enable Admin Mode in Settings.";
+            card.RsActionMessage = L("⚠ Administrator privileges required to remove GAC symlinks. Enable Admin Mode in Settings.");
             card.NotifyAll();
             return;
+        }
+
+        // A running game holds the ReShade DLL: stop before shaders and add-ons are removed, or the game
+        // keeps ReShade without its shaders (and the delete below throws).
+        if (!isGacGame && card.RsRecord != null && !string.IsNullOrEmpty(card.RsRecord.InstallPath)
+            && FileHelper.SafeCombine(card.RsRecord.InstallPath, card.RsRecord.InstalledAs) is { } rsDll)
+        {
+            try
+            {
+                if (File.Exists(rsDll))
+                    using (new FileStream(rsDll, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _crashReporter.Log($"[UninstallReShade] '{card.GameName}': '{rsDll}' is in use — {ex.Message}");
+                card.RsActionMessage = L("ReShade is in use (is the game running?). Close the game and try again.");
+                card.NotifyAll();
+                return;
+            }
         }
 
         try
@@ -388,13 +517,35 @@ public partial class MainViewModel
             if (isGacGame && !string.IsNullOrEmpty(card.RsInstalledFile))
             {
                 AuxInstallService.UninstallGacSymlink(card.InstallPath, gacPath!, card.RsInstalledFile);
+
+                // An old ReShade dxgi.dll beside it would be found as "installed" at the next scan
+                var oldDxgi = Path.Combine(card.InstallPath, AuxInstallService.RsNormalName);
+                if (AuxInstallService.IsReShadeFileStrict(oldDxgi)
+                    && !CustomDllService.IsCustomDllFile(card.InstallPath, AuxInstallService.RsNormalName))
+                {
+                    try
+                    {
+                        File.Delete(oldDxgi);
+                        _crashReporter.Log($"[UninstallReShade] '{card.GameName}': removed old ReShade '{AuxInstallService.RsNormalName}'");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { _crashReporter.Log($"[UninstallReShade] '{card.GameName}': couldn't remove old ReShade '{AuxInstallService.RsNormalName}' — {ex.Message}"); }
+                }
             }
 
-            // Remove reshade.ini from the game folder (GAC games stage it there)
-            if (isGacGame && !string.IsNullOrEmpty(card.InstallPath))
+            // Remove reshade.ini from the game folder (GAC games stage it there), unless the user locked it
+            if (isGacGame && !string.IsNullOrEmpty(card.InstallPath)
+                && GetKeepRsIniUpdated(card.GameName, card.Source ?? ""))
             {
                 var iniPath = Path.Combine(card.InstallPath, "reshade.ini");
-                if (File.Exists(iniPath)) File.Delete(iniPath);
+                try
+                {
+                    if (File.Exists(iniPath)) File.Delete(iniPath);
+                }
+                catch (Exception ex)
+                {
+                    _crashReporter.Log($"[UninstallGacReShade] Failed to delete reshade.ini — {ex.Message}");
+                }
             }
 
             if (card.RsRecord != null)
@@ -404,28 +555,39 @@ public partial class MainViewModel
             card.RsInstalledFile    = null;
             card.RsInstalledVersion = null;
             card.RsStatus           = GameStatus.NotInstalled;
-            card.RsActionMessage    = "✖ ReShade removed.";
+            card.RsActionMessage    = L("✖ ReShade removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
+            _filterViewModel.UpdateCounts();
+            RefreshStatusBarText();
         }
         catch (Exception ex)
         {
-            card.RsActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.RsActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallReShade", ex, note: $"Game: {card.GameName}");
         }
     }
 
     [RelayCommand]
-    public void UninstallVulkanReShade(GameCardViewModel? card)
+    public async Task UninstallVulkanReShade(GameCardViewModel? card)
     {
         if (card == null || string.IsNullOrEmpty(card.InstallPath)) return;
 
         try
         {
-            // 1. Delete reshade.ini from the game folder
+            // 1. Delete reshade.ini from the game folder (kept when the user locked it)
             var iniPath = Path.Combine(card.InstallPath, "reshade.ini");
-            if (File.Exists(iniPath))
-                File.Delete(iniPath);
+            try
+            {
+                if (!GetKeepRsIniUpdated(card.GameName, card.Source ?? ""))
+                    _crashReporter.Log($"[UninstallVulkanReShade] '{card.GameName}': reshade.ini is locked — keeping it");
+                else if (File.Exists(iniPath))
+                    File.Delete(iniPath);
+            }
+            catch (Exception ex)
+            {
+                _crashReporter.Log($"[ResetReShadeArtifacts] Failed to delete reshade.ini — {ex.Message}");
+            }
 
             // 2. Delete the Vulkan footprint file
             VulkanFootprintService.Delete(card.InstallPath);
@@ -441,14 +603,18 @@ public partial class MainViewModel
                 useGlobalSet: true, perGameSelection: new List<string>());
 
             // 6. Update card status — do NOT touch the global Vulkan layer
+            // Refresh cached VulkanRsIniExists before notifying UI — panel reads this directly
+            await Task.Run(() => card.RefreshBackupState());
             card.RsStatus        = GameStatus.NotInstalled;
-            card.RsActionMessage = "✖ Vulkan ReShade removed.";
+            card.RsActionMessage = L("✖ Vulkan ReShade removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
+            _filterViewModel.UpdateCounts();
+            RefreshStatusBarText();
         }
         catch (Exception ex)
         {
-            card.RsActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.RsActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallVulkanReShade", ex, note: $"Game: {card.GameName}");
         }
     }
@@ -462,7 +628,18 @@ public partial class MainViewModel
 
         if (string.IsNullOrEmpty(card.InstallPath) || !Directory.Exists(card.InstallPath))
         {
-            card.RefActionMessage = "No install path — use 📁 to pick the game folder.";
+            card.RefActionMessage = L("No install path — use 📁 to pick the game folder.");
+            return;
+        }
+
+        // RE Framework is dinput8.dll: never take that name from another RHI component (ASI Loader,
+        // 20/30 FG Unlock, Universal MFG Unlocker, ...). Its .original would hold that component's file
+        // and the two would overwrite or delete each other.
+        if (GetRhiDllOwners(card).TryGetValue(REFrameworkService.DllFileName, out var dinputOwner)
+            && !dinputOwner.Equals("RE Framework", StringComparison.OrdinalIgnoreCase))
+        {
+            card.RefActionMessage = L("dinput8.dll is used by {0}. Move {0} to another DLL name or uninstall it, then install RE Framework.", dinputOwner);
+            _crashReporter.Log($"[MainViewModel.InstallREFrameworkAsync] '{card.GameName}': dinput8.dll is used by {dinputOwner} — not installing");
             return;
         }
 
@@ -470,7 +647,7 @@ public partial class MainViewModel
         if (!await CheckInstallWarningAsync(card.GameName, "reframework")) return;
 
         card.RefIsInstalling = true;
-        card.RefActionMessage = "Starting RE Framework download...";
+        card.RefActionMessage = L("Starting RE Framework download...");
         try
         {
             var progress = new Progress<(string msg, double pct)>(p =>
@@ -484,17 +661,21 @@ public partial class MainViewModel
                 card.RefRecord = record;
                 card.RefInstalledVersion = record.InstalledVersion;
                 card.RefStatus = GameStatus.Installed;
-                card.RefActionMessage = "✅ RE Framework installed!";
+                card.RefActionMessage = L("✅ RE Framework installed!");
                 card.NotifyAll();
                 card.FadeMessage(m => card.RefActionMessage = m, card.RefActionMessage);
             });
         }
         catch (Exception ex)
         {
-            card.RefActionMessage = $"❌ RE Framework Failed: {ex.Message}";
+            card.RefActionMessage = L("❌ RE Framework Failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallREFrameworkAsync", ex, note: $"Game: {card.GameName}");
         }
-        finally { card.RefIsInstalling = false; }
+        finally
+        {
+            if (DispatchUiAction != null) DispatchUiAction(() => card.RefIsInstalling = false);
+            else DispatcherQueue?.TryEnqueue(() => card.RefIsInstalling = false);
+        }
     }
 
     [RelayCommand]
@@ -507,13 +688,13 @@ public partial class MainViewModel
             card.RefRecord = null;
             card.RefInstalledVersion = null;
             card.RefStatus = GameStatus.NotInstalled;
-            card.RefActionMessage = "✖ RE Framework removed.";
+            card.RefActionMessage = L("✖ RE Framework removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.RefActionMessage = m, card.RefActionMessage);
         }
         catch (Exception ex)
         {
-            card.RefActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.RefActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallREFramework", ex, note: $"Game: {card.GameName}");
         }
     }
@@ -522,38 +703,45 @@ public partial class MainViewModel
 
     /// <summary>Fuzzy-matches a game name against the Luma completed mods list.
     /// Also honours lumaNameOverrides (manifest) and _nameMappings (user) for Luma games.</summary>
-    private LumaMod? MatchLumaGame(string gameName)
+    internal LumaMod? MatchLumaGame(string gameName, RemoteManifest? manifestOverride = null, bool? is32Bit = null)
     {
+        var manifest = manifestOverride ?? _manifest;
         // 0. Manifest lumaNameOverrides take highest priority for Luma matching.
-        if (_manifest?.LumaNameOverrides != null)
+        // An explicit empty string ("") or "none" blocks Luma matching for that game.
+        if (manifest?.LumaNameOverrides != null)
         {
+            bool hasOverride = false;
             string? lumaOverride = null;
-            if (_manifest.LumaNameOverrides.TryGetValue(gameName, out var lo))
-                lumaOverride = lo;
+            if (manifest.LumaNameOverrides.TryGetValue(gameName, out var lo))
+            { hasOverride = true; lumaOverride = lo; }
             else
             {
                 var gameNorm = _gameDetectionService.NormalizeName(gameName);
-                foreach (var kv in _manifest.LumaNameOverrides)
+                foreach (var kv in manifest.LumaNameOverrides)
                 {
-                    if (_gameDetectionService.NormalizeName(kv.Key) == gameNorm && !string.IsNullOrEmpty(kv.Value))
-                    { lumaOverride = kv.Value; break; }
+                    if (_gameDetectionService.NormalizeName(kv.Key) == gameNorm)
+                    { hasOverride = true; lumaOverride = kv.Value; break; }
                 }
             }
-            if (!string.IsNullOrEmpty(lumaOverride))
+            if (hasOverride)
             {
+                if (string.IsNullOrWhiteSpace(lumaOverride)
+                    || lumaOverride.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    return null;
+
                 var mappedNorm = _gameDetectionService.NormalizeName(lumaOverride);
                 foreach (var lm in _lumaMods)
-                    if (_gameDetectionService.NormalizeName(lm.Name) == mappedNorm) return lm;
+                    if (_gameDetectionService.NormalizeName(lm.Name) == mappedNorm && !IsIncompatibleLumaMatch(lm, is32Bit)) return lm;
                 var mappedLookup = NormalizeForLookup(lumaOverride);
                 foreach (var lm in _lumaMods)
-                    if (NormalizeForLookup(lm.Name) == mappedLookup) return lm;
+                    if (NormalizeForLookup(lm.Name) == mappedLookup && !IsIncompatibleLumaMatch(lm, is32Bit)) return lm;
             }
         }
 
         // 1. User-defined name mappings (wikiNameOverrides / name box) as fallback.
+        string? mapped = null;
         if (_nameMappings.Count > 0)
         {
-            string? mapped = null;
             if (_nameMappings.TryGetValue(gameName, out var m))
                 mapped = m;
             else
@@ -569,10 +757,10 @@ public partial class MainViewModel
             {
                 var mappedNorm = _gameDetectionService.NormalizeName(mapped);
                 foreach (var lm in _lumaMods)
-                    if (_gameDetectionService.NormalizeName(lm.Name) == mappedNorm) return lm;
+                    if (_gameDetectionService.NormalizeName(lm.Name) == mappedNorm && !IsIncompatibleLumaMatch(lm, is32Bit)) return lm;
                 var mappedLookup = NormalizeForLookup(mapped);
                 foreach (var lm in _lumaMods)
-                    if (NormalizeForLookup(lm.Name) == mappedLookup) return lm;
+                    if (NormalizeForLookup(lm.Name) == mappedLookup && !YearsConflict(mapped, lm.Name) && !IsIncompatibleLumaMatch(lm, is32Bit)) return lm;
             }
         }
 
@@ -580,27 +768,72 @@ public partial class MainViewModel
         var norm = _gameDetectionService.NormalizeName(gameName);
         foreach (var lm in _lumaMods)
         {
-            if (_gameDetectionService.NormalizeName(lm.Name) == norm)
+            if (_gameDetectionService.NormalizeName(lm.Name) == norm && !IsIncompatibleLumaMatch(lm, is32Bit))
                 return lm;
         }
         // Also try the tolerant NormalizeForLookup which strips edition suffixes,
         // parenthetical text, etc. — but still requires a full match, not a
         // substring check, to avoid false positives like "Nioh 3" matching "Nioh".
+        // Guard against year mismatches: if the Luma wiki entry specifies a release year
+        // (e.g. "Resident Evil 4 (2005)") and the game, its _nameMappings entry, or its manifest
+        // wikiNameOverrides entry specifies a different year (e.g. "Resident Evil 4 (2023)"),
+        // do not cross-match them.
+        string? gameYear = ExtractParenYear(gameName) ?? ExtractParenYear(mapped);
+        if (gameYear == null && manifest?.WikiNameOverrides != null
+            && manifest.WikiNameOverrides.TryGetValue(gameName, out var wikiMapped))
+            gameYear = ExtractParenYear(wikiMapped);
+        if (gameYear == null && manifest?.OptiScalerWikiNames != null
+            && manifest.OptiScalerWikiNames.TryGetValue(gameName, out var osMapped))
+            gameYear = ExtractParenYear(osMapped);
+
         var normLookup = NormalizeForLookup(gameName);
         foreach (var lm in _lumaMods)
         {
-            if (NormalizeForLookup(lm.Name) == normLookup)
-                return lm;
+            if (NormalizeForLookup(lm.Name) != normLookup) continue;
+            var modYear = ExtractParenYear(lm.Name);
+            if (modYear != null && gameYear != null && !string.Equals(modYear, gameYear, StringComparison.Ordinal))
+                continue;
+            if (IsIncompatibleLumaMatch(lm, is32Bit))
+                continue;
+            return lm;
         }
         return null;
     }
 
-    public bool IsLumaEnabled(string gameName, string store = "") =>
-        _lumaEnabledGames.Contains(GameKey.From(gameName, store).ToKey());
+    /// <summary>
+    /// Rejects Luma mods that only target a 32-bit original game when the detected game is 64-bit
+    /// (e.g. Dead Space Remake 2023 is 64-bit DX12 named "Dead Space", while Luma's "Dead Space"
+    /// mod is for the 32-bit 2008–2013 Dead Space Trilogy).
+    /// </summary>
+    internal static bool IsIncompatibleLumaMatch(LumaMod lm, bool? is32Bit)
+    {
+        if (is32Bit != false) return false;
+        if (lm.RequiresDgVoodoo) return true;
+        if (!string.IsNullOrEmpty(lm.DownloadUrl)
+            && lm.DownloadUrl.Contains("_x32.", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (lm.Name.Equals("Dead Space", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
+    }
+
+    private static bool YearsConflict(string? a, string? b)
+    {
+        var ya = ExtractParenYear(a);
+        var yb = ExtractParenYear(b);
+        return ya != null && yb != null && !string.Equals(ya, yb, StringComparison.Ordinal);
+    }
+
+    private static string? ExtractParenYear(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(name, @"\((19\d{2}|20\d{2})\)");
+        return m.Success ? m.Groups[1].Value : null;
+    }
 
     /// <summary>
     /// Re-evaluates Luma injection for a single card after an API override change.
-    /// Updates LumaMod and LumaRenodxCompatible without a full BuildCards run.
+    /// Updates LumaMod without a full BuildCards run.
     /// </summary>
     public void ReevaluateLumaForCard(GameCardViewModel card)
     {
@@ -609,15 +842,15 @@ public partial class MainViewModel
 
         var isUnreal = card.EngineHint?.Contains("Unreal") == true;
         var isDx11 = card.DetectedApis.Contains(GraphicsApiType.DirectX11)
-                     || card.GraphicsApi == GraphicsApiType.DirectX11;
+                     || card.GraphicsApi == GraphicsApiType.DirectX11
+                     || IsUe4Hint(card.EngineHint);
         var isUe5 = card.EngineHint?.Contains("Unreal Engine 5.") == true;
 
         // Named Luma match takes priority
-        var lumaMatch = MatchLumaGame(card.GameName);
+        var lumaMatch = MatchLumaGame(card.GameName, is32Bit: card.Is32Bit);
         if (lumaMatch != null)
         {
             card.LumaMod = lumaMatch;
-            card.LumaRenodxCompatible = true;
             card.NotifyAll();
             return;
         }
@@ -636,6 +869,7 @@ public partial class MainViewModel
                 {
                     Name = card.GameName,
                     IsGenericLuma = true,
+                    Author = "Pumbo",
                     DownloadUrl = "https://github.com/Filoppi/Luma-Framework/releases/latest/download/Luma-Unreal_Engine.zip",
                     Status = "✅",
                 };
@@ -644,7 +878,6 @@ public partial class MainViewModel
                     genericLuma.SpecialNotes = entry.Notes;
                 }
                 card.LumaMod = genericLuma;
-                card.LumaRenodxCompatible = true;
                 card.LumaHdrSupported = _lumaGenericEntries.TryGetValue(card.GameName, out var e2) && e2.HdrSupported;
                 card.LumaDlssFsrSupported = _lumaGenericEntries.TryGetValue(card.GameName, out var e3) && e3.DlssFsrSupported;
             }
@@ -655,7 +888,6 @@ public partial class MainViewModel
             if (card.LumaMod?.IsGenericLuma == true)
             {
                 card.LumaMod = null;
-                card.LumaRenodxCompatible = false;
             }
         }
         card.NotifyAll();
@@ -688,20 +920,6 @@ public partial class MainViewModel
         {
             _lumaEnabledGames.Add(GameKey.FromCard(card.GameName, card.Source).ToKey());
             _lumaDisabledGames.Remove(GameKey.FromCard(card.GameName, card.Source).ToKey());
-
-            // Remove RenoDX mod if installed (skip for lumaRenodxCompat games)
-            if (card.InstalledRecord != null && !card.LumaRenodxCompatible)
-            {
-                try
-                {
-                    _installer.Uninstall(card.InstalledRecord);
-                    card.InstalledRecord = null;
-                    card.InstalledAddonFileName = null;
-                    card.RdxInstalledVersion = null;
-                    card.Status = GameStatus.Available;
-                }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.ToggleLumaMode] RenoDX uninstall failed — {ex.Message}"); }
-            }
 
             // Remove ReShade if installed
             if (card.RsRecord != null)
@@ -739,15 +957,31 @@ public partial class MainViewModel
                 // (handles cases where record was lost or never saved)
                 try
                 {
-                    var rsDir = Path.Combine(card.InstallPath, "reshade-shaders");
-                    if (Directory.Exists(rsDir))
+                    // reshade-shaders and reshade.ini belong to ReShade while it's installed, and a
+                    // reshade-shaders folder without an RHI marker is the user's: leave those alone.
+                    bool rsInstalled = card.RsRecord != null
+                        || _auxInstaller.FindRecord(card.GameName, card.InstallPath, AuxInstallService.TypeReShade) != null
+                        || _auxInstaller.FindRecord(card.GameName, card.InstallPath, AuxInstallService.TypeReShadeNormal) != null;
+                    var rsDir = Path.Combine(card.InstallPath, ShaderPackService.GameReShadeShaders);
+                    if (rsInstalled)
+                        _crashReporter.Log($"[MainViewModel.ToggleLumaMode] '{card.GameName}': ReShade is installed — keeping reshade-shaders and reshade.ini");
+                    else
                     {
-                        _shaderPackService.RemoveFromGameFolder(card.InstallPath);
                         if (Directory.Exists(rsDir))
-                            Directory.Delete(rsDir, true);
+                        {
+                            if (_shaderPackService.IsManagedByRdxc(card.InstallPath)
+                                || File.Exists(Path.Combine(rsDir, ".rdxc-managed")))
+                            {
+                                Directory.Delete(rsDir, true);
+                                _shaderPackService.RestoreOriginalIfPresent(card.InstallPath);
+                            }
+                            else
+                                _crashReporter.Log($"[MainViewModel.ToggleLumaMode] '{card.GameName}': reshade-shaders has no RHI marker — leaving it");
+                        }
+                        var rsIni = Path.Combine(card.InstallPath, "reshade.ini");
+                        if (File.Exists(rsIni) && GetKeepRsIniUpdated(card.GameName, card.Source ?? ""))
+                            File.Delete(rsIni);
                     }
-                    var rsIni = Path.Combine(card.InstallPath, "reshade.ini");
-                    if (File.Exists(rsIni)) File.Delete(rsIni);
 
                     // Try to find and remove Luma dll files (common names)
                     foreach (var pattern in new[] { "dxgi.dll", "d3d11.dll", "Luma*.dll", "Luma*.addon*" })
@@ -762,6 +996,7 @@ public partial class MainViewModel
                                 && !fn.StartsWith("renodx-devkit", StringComparison.OrdinalIgnoreCase)
                                 && !fn.StartsWith("renodx-dlssfix", StringComparison.OrdinalIgnoreCase)
                                 && !fn.StartsWith("renodx-upgrade", StringComparison.OrdinalIgnoreCase)
+                                && !fn.StartsWith("renodx-mfgunlock", StringComparison.OrdinalIgnoreCase)
                                 && !fn.StartsWith("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
                                 && !fn.StartsWith("renodx-dlss.", StringComparison.OrdinalIgnoreCase)
                                 && !fn.StartsWith("renodx-universal_ue", StringComparison.OrdinalIgnoreCase))
@@ -805,139 +1040,429 @@ public partial class MainViewModel
         card.NotifyAll();
     }
 
+    /// <summary>
+    /// Adds a Luma entry to Update History when an install replaced an older build
+    /// (GitHub build number) or an older Nexus file. Fresh installs are not logged.
+    /// </summary>
+    private void RecordLumaUpdate(string gameName, LumaInstalledRecord? previous, LumaInstalledRecord? current)
+    {
+        if (previous == null || current == null) return;
+
+        string? oldVer = null, newVer = null;
+        if (current.InstalledBuildNumber > 0 && current.InstalledBuildNumber > previous.InstalledBuildNumber)
+        {
+            oldVer = previous.InstalledBuildNumber > 0 ? $"build {previous.InstalledBuildNumber}" : null;
+            newVer = $"build {current.InstalledBuildNumber}";
+        }
+        else if (current.NexusFileId != null && current.NexusFileId != previous.NexusFileId)
+        {
+            oldVer = previous.NexusFileId != null ? $"file {previous.NexusFileId}" : null;
+            newVer = $"file {current.NexusFileId}";
+        }
+        if (newVer == null) return;
+
+        try
+        {
+            App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+            {
+                Timestamp     = DateTime.UtcNow,
+                Category      = "Luma",
+                ComponentName = gameName,
+                OldVersion    = oldVer,
+                NewVersion    = newVer,
+            });
+        }
+        catch (InvalidOperationException ex)
+        {
+            _crashReporter.Log($"[MainViewModel.RecordLumaUpdate] Could not write update history — {ex.Message}");
+        }
+    }
+
     public async Task InstallLumaAsync(GameCardViewModel? card, bool skipWarning = false)
     {
-        if (card?.LumaMod == null || string.IsNullOrEmpty(card.InstallPath)) return;
+        if (card?.LumaMod == null) return;
+
+        var mod = card.LumaMod;
+
+        // Discord-only mod (no direct GitHub or Nexus download URL) — open in Discord app if installed, else browser
+        if (mod.DownloadUrl == null && mod.NexusUrl == null && mod.DiscordUrl != null)
+        {
+            _crashReporter.Log($"[InstallLumaAsync] Discord-only mod '{mod.Name}' — opening Discord link");
+            DispatcherQueue?.TryEnqueue(() =>
+                _ = DiscordLinkHelper.OpenAsync(mod.DiscordUrl));
+            return;
+        }
+
+        if (string.IsNullOrEmpty(card.InstallPath)) return;
+
+        // Captured before install so a newer build can be logged to Update History
+        var previousRecord = card.LumaRecord;
+
+        // Nexus-only mod (no GitHub download URL) — either open browser or use premium CDN
+        if (mod.DownloadUrl == null && mod.NexusUrl != null)
+        {
+            var nexusDl = App.Services.GetRequiredService<NexusDownloadService>();
+            if (!FeatureFlags.NexusMods || !nexusDl.IsApiKeyConfigured || !nexusDl.IsPremium)
+            {
+                // Free user — resolve the latest file ID (when an API key is configured) and open
+                // directly to that file's download page so they only click "Slow Download" once.
+                var targetUrl = mod.NexusUrl;
+                var parsed = NexusUpdateService.ParseNexusUrl(mod.NexusUrl);
+                if (parsed.HasValue && FeatureFlags.NexusMods && nexusDl.IsApiKeyConfigured)
+                {
+                    _crashReporter.Log($"[InstallLumaAsync] Nexus-only mod '{mod.Name}' — resolving file ID for browser");
+                    try
+                    {
+                        var latestFile = await nexusDl.GetLatestMainFileAsync(parsed.Value.Domain, parsed.Value.ModId).ConfigureAwait(false);
+                        if (latestFile != null)
+                            targetUrl = NexusDownloadService.BuildDirectFilePageUrl(
+                                parsed.Value.Domain, parsed.Value.ModId, latestFile.FileId,
+                                NxmProtocolHandler.IsRegistered());
+                        else if (!targetUrl.Contains("?tab=", StringComparison.OrdinalIgnoreCase))
+                            targetUrl = targetUrl.TrimEnd('/') + "?tab=files";
+                    }
+                    catch (Exception ex)
+                    {
+                        _crashReporter.Log($"[InstallLumaAsync] Failed to resolve latest Nexus file, using base URL — {ex.Message}");
+                        if (!targetUrl.Contains("?tab=", StringComparison.OrdinalIgnoreCase))
+                            targetUrl = targetUrl.TrimEnd('/') + "?tab=files";
+                    }
+                }
+                else if (!string.IsNullOrEmpty(targetUrl) && !targetUrl.Contains("?tab=", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetUrl = targetUrl.TrimEnd('/') + "?tab=files";
+                }
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    _ = Windows.System.Launcher.LaunchUriAsync(new Uri(targetUrl));
+                    // The Update button opened the download page: the update is acknowledged, as for RenoDX
+                    // Nexus mods. With an API key the next check flags it again until the new file is installed.
+                    if (card.LumaStatus == GameStatus.UpdateAvailable && card.LumaRecord?.NexusFileId == null)
+                    {
+                        ResetLumaNexusBaseline(card.GameName);
+                        card.LumaStatus = GameStatus.Installed;
+                        NotifyUpdateButtonChanged();
+                    }
+                });
+                return;
+            }
+            // Premium user — fall through to the main install flow with nexusPremiumPath set below
+        }
 
         // Check for manifest-driven install warning (skip during Update All)
         if (!skipWarning && !await CheckInstallWarningAsync(card.GameName, "luma")) return;
 
         card.IsLumaInstalling = true;
-        card.LumaActionMessage = "Installing Luma...";
+        card.LumaActionMessage = L("Installing Luma...");
         try
         {
+            LumaInstalledRecord record;
             var selectedPacks = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
-            var record = await _lumaService.InstallAsync(
-                card.LumaMod,
-                card.InstallPath,
-                selectedPacks,
-                BuildScreenshotSavePath(card.GameName),
-                _settingsViewModel.OverlayHotkey,
-                _settingsViewModel.ScreenshotHotkey,
-                card.GameName,
-                new Progress<(string msg, double pct)>(p =>
+
+            // ── Nexus premium path — download from CDN and install from archive ──
+            if (mod.DownloadUrl == null && mod.NexusUrl != null && FeatureFlags.NexusMods)
+            {
+                var nexusDl = App.Services.GetRequiredService<NexusDownloadService>();
+                var parsed = NexusUpdateService.ParseNexusUrl(mod.NexusUrl);
+                if (parsed == null)
                 {
+                    card.LumaActionMessage = L("❌ Invalid Nexus URL.");
+                    return;
+                }
+
+                card.LumaActionMessage = L("Fetching mod info...");
+                var latestFile = await nexusDl.GetLatestMainFileAsync(parsed.Value.Domain, parsed.Value.ModId).ConfigureAwait(false);
+                if (latestFile == null)
+                {
+                    _crashReporter.Log($"[InstallLumaAsync] Nexus — no MAIN file for '{card.GameName}'");
+                    DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("No downloadable file found on Nexus."));
+                    return;
+                }
+
+                var uri = await nexusDl.GetDownloadUriAsync(parsed.Value.Domain, parsed.Value.ModId, latestFile.FileId).ConfigureAwait(false);
+                if (uri == null)
+                {
+                    _crashReporter.Log($"[InstallLumaAsync] Nexus — could not resolve CDN URI for '{card.GameName}', falling back to browser");
+                    var fallbackUrl = NexusDownloadService.BuildDirectFilePageUrl(
+                        parsed.Value.Domain, parsed.Value.ModId, latestFile.FileId,
+                        NxmProtocolHandler.IsRegistered());
                     DispatcherQueue?.TryEnqueue(() =>
                     {
-                        card.LumaActionMessage = p.msg;
-                        card.LumaProgress = p.pct;
+                        card.LumaActionMessage = "";
+                        _ = Windows.System.Launcher.LaunchUriAsync(new Uri(fallbackUrl));
                     });
-                }),
-                card.Source);
+                    return;
+                }
 
-            card.LumaRecord = record;
-            card.LumaStatus = GameStatus.Installed;
-            card.LumaActionMessage = "Luma installed!";
-            card.FadeMessage(m => card.LumaActionMessage = m, card.LumaActionMessage);
+                var progress = new Progress<(string msg, double pct)>(p =>
+                    DispatcherQueue?.TryEnqueue(() => { card.LumaActionMessage = p.msg; card.LumaProgress = p.pct; }));
 
-            // Deploy RHI's newest DLSS version (Luma bundles its own — RHI manages it instead)
-            try
-            {
-                card.LumaActionMessage = "Updating DLSS...";
-                var newestDlssPath = await _dlssStreamlineService.EnsureNewestDlssCachedAsync();
-                if (newestDlssPath != null && File.Exists(newestDlssPath))
+                var tempPath = await nexusDl.DownloadToTempAsync(uri, progress).ConfigureAwait(false);
+                if (tempPath == null)
                 {
-                    var targetDlssPath = Path.Combine(card.InstallPath, "nvngx_dlss.dll");
-                    File.Copy(newestDlssPath, targetDlssPath, overwrite: true);
-                    _crashReporter.Log($"[InstallLumaAsync] Deployed newest DLSS to '{targetDlssPath}'");
+                    DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("Download failed."));
+                    return;
+                }
+
+                try
+                {
+                    _crashReporter.Log($"[InstallLumaAsync] Nexus premium — installing from archive '{tempPath}' for '{card.GameName}'");
+                    record = await _lumaService.InstallFromArchiveAsync(
+                        tempPath,
+                        card.InstallPath,
+                        card.Is32Bit,
+                        selectedPacks,
+                        BuildScreenshotSavePath(card.GameName),
+                        _settingsViewModel.OverlayHotkey,
+                        _settingsViewModel.ScreenshotHotkey,
+                        card.GameName,
+                        null,
+                        card.Source,
+                        LumaBeforeExtract(card)).ConfigureAwait(false);
+                    record.NexusFileId = latestFile.FileId;
+                    _lumaService.SaveLumaRecord(record);
+                    _nexusUpdateService.ResetBaseline(card.GameName);
+                }
+                finally
+                {
+                    try { File.Delete(tempPath); } catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InstallLumaAsync] Temp file cleanup failed — {ex.Message}"); }
                 }
             }
-            catch (Exception ex)
+            else if (mod.DownloadUrl == null)
             {
-                _crashReporter.Log($"[InstallLumaAsync] DLSS deploy failed for '{card.GameName}' — {ex.Message}");
+                // Bespoke drag-drop install — no download URL available
+                _crashReporter.Log($"[InstallLumaAsync] '{card.GameName}' Luma mod has no download URL (bespoke drag-drop install) — cannot reinstall automatically");
+                DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("Drop a Luma archive onto the card to reinstall."));
+                return;
             }
-
-            // Write EnableHDR=1 and DisplayMode=1 to reshade.ini [Luma] section — default On, user can disable via cog
-            AuxInstallService.SetLumaReshadeIniValue(card.InstallPath, "EnableHDR", "1");
-            AuxInstallService.SetLumaReshadeIniValue(card.InstallPath, "DisplayMode", "1");
-
-            // Now install RHI's own ReShade (respects user's channel — Stable/Nightly)
-            // Luma's bundled ReShade DLL was excluded from the zip — RHI manages ReShade.
-            card.LumaActionMessage = "Installing ReShade...";
-            await InstallReShadeAsync(card);
-
-            // ── Generic Luma post-install actions ─────────────────────────────────
-            if (card.LumaMod?.IsGenericLuma == true)
+            else
             {
-                // Write game-specific Engine.ini keys scraped from the Luma wiki
-                if (_lumaGenericEntries.TryGetValue(card.GameName, out var genericEntry)
-                    && genericEntry.EngineIniKeys.Count > 0)
-                {
-                    try
+                // ── Standard GitHub path ──────────────────────────────────────────
+                record = await _lumaService.InstallAsync(
+                    mod,
+                    card.InstallPath,
+                    selectedPacks,
+                    BuildScreenshotSavePath(card.GameName),
+                    _settingsViewModel.OverlayHotkey,
+                    _settingsViewModel.ScreenshotHotkey,
+                    card.GameName,
+                    new Progress<(string msg, double pct)>(p =>
                     {
-                        AuxInstallService.ApplyEngineIniCustomKeys(
-                            card.InstallPath,
-                            genericEntry.EngineIniKeys,
-                            card.EngineIniProjectOverride,
-                            card.GameName,
-                            card.Source);
-                        _crashReporter.Log($"[InstallLumaAsync] Wrote {genericEntry.EngineIniKeys.Count} Engine.ini key(s) for '{card.GameName}'");
-
-                        // If the wiki specified TAA keys, mark TAA as enabled so the cog shows "On"
-                        bool hasTaaKeys = genericEntry.EngineIniKeys.Any(k =>
-                            k.Key.Equals("r.DefaultFeature.AntiAliasing", StringComparison.OrdinalIgnoreCase)
-                            || k.Key.Equals("r.PostProcessAAQuality", StringComparison.OrdinalIgnoreCase));
-                        if (hasTaaKeys)
+                        DispatcherQueue?.TryEnqueue(() =>
                         {
-                            _gameNameService.LumaTaaEnabled.Add(card.GameName);
-                            SaveNameMappings();
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _crashReporter.Log($"[InstallLumaAsync] Engine.ini write failed for '{card.GameName}' — {ex.Message}");
-                    }
-                }
-
-                // Auto-populate launch args if required and not already set
-                if (_lumaGenericEntries.TryGetValue(card.GameName, out var launchEntry)
-                    && !string.IsNullOrWhiteSpace(launchEntry.LaunchArgs))
-                {
-                    var existing = _gameNameService.LaunchArgsOverrides.TryGetValue(card.GameName, out var v) ? v : "";
-                    if (string.IsNullOrWhiteSpace(existing))
-                    {
-                        _gameNameService.LaunchArgsOverrides[card.GameName] = launchEntry.LaunchArgs;
-                        SaveNameMappings();
-                        _crashReporter.Log($"[InstallLumaAsync] Auto-set launch args '{launchEntry.LaunchArgs}' for '{card.GameName}'");
-                        // Rebuild overrides panel so the launch arg field shows immediately
-                        RequestOverridesPanelRebuild?.Invoke(card);
-                    }
-                }
-                else if (card.DetectedApis.Contains(GraphicsApiType.DirectX11)
-                         && card.DetectedApis.Contains(GraphicsApiType.DirectX12))
-                {
-                    // Dual-API game (DX11+DX12) — Luma requires DX11 mode, auto-set -dx11 if not already set
-                    var existing = _gameNameService.LaunchArgsOverrides.TryGetValue(card.GameName, out var vd) ? vd : "";
-                    if (string.IsNullOrWhiteSpace(existing))
-                    {
-                        _gameNameService.LaunchArgsOverrides[card.GameName] = "-dx11";
-                        SaveNameMappings();
-                        _crashReporter.Log($"[InstallLumaAsync] Auto-set -dx11 for dual-API game '{card.GameName}'");
-                        RequestOverridesPanelRebuild?.Invoke(card);
-                    }
-                }
+                            card.LumaActionMessage = p.msg;
+                            card.LumaProgress = p.pct;
+                        });
+                    }),
+                    card.Source,
+                    LumaBeforeExtract(card));
             }
+
+            RecordLumaUpdate(card.GameName, previousRecord, record);
+
+            // Marshal card property mutations to the UI thread after ConfigureAwait(false) paths
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                card.LumaRecord = record;
+                card.LumaStatus = GameStatus.Installed;
+                card.LumaActionMessage = L("Luma installed!");
+                card.FadeMessage(m => card.LumaActionMessage = m, card.LumaActionMessage);
+                // Rebuild the detail panel so the addon label and author badge update immediately
+                RequestDetailPanelRebuild?.Invoke(card);
+            });
+
+            await ApplyLumaPostInstallAsync(card, record);
+        }
+        catch (LumaInstallRefusedException ex)
+        {
+            // Nothing was changed; not a crash
+            _crashReporter.Log($"[InstallLumaAsync] '{card.GameName}': refused — {ex.Message}");
+            DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = ex.Message);
         }
         catch (Exception ex)
         {
-            card.LumaActionMessage = $"❌ Install failed: {ex.Message}";
+            DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("❌ Install failed: {0}", ex.Message));
             _crashReporter.WriteCrashReport("InstallLuma", ex, note: $"Game: {card.GameName}");
         }
         finally
         {
-            card.IsLumaInstalling = false;
-            card.NotifyAll();
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                card.IsLumaInstalling = false;
+                EndLumaInstall(card);
+                card.NotifyAll();
+            });
         }
+    }
+
+    /// <summary>
+    /// Applies all post-install steps after a Luma archive has been extracted to the game folder.
+    /// Called by InstallLumaAsync, DragDropHandler.ProcessDroppedLumaArchiveAsync, and the Nexus premium path.
+    /// Steps: DLSS deploy, [Luma] reshade.ini writes, ReShade install, dgVoodoo2 (conditional),
+    /// Engine.ini keys (generic Luma), LumaTaaEnabled persistence, launch args auto-set.
+    /// </summary>
+    public async Task ApplyLumaPostInstallAsync(GameCardViewModel card, LumaInstalledRecord record)
+    {
+        // A fresh install answers any Nexus update the page-date check had flagged
+        ResetLumaNexusBaseline(card.GameName);
+
+        // Deploy RHI's newest DLSS version (Luma bundles its own — RHI manages it instead)
+        try
+        {
+            DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("Updating DLSS..."));
+            var newestDlssPath = await _dlssStreamlineService.EnsureNewestDlssCachedAsync();
+            if (newestDlssPath != null && File.Exists(newestDlssPath))
+            {
+                var targetDlssPath = Path.Combine(card.InstallPath, "nvngx_dlss.dll");
+                AuxInstallService.SentinelBackup(targetDlssPath);
+                File.Copy(newestDlssPath, targetDlssPath, overwrite: true);
+                _dlssStreamlineService.RecordDlssFound(card.GameName); // so the DLSS skip cache doesn't hide it
+                _crashReporter.Log($"[ApplyLumaPostInstall] Deployed newest DLSS to '{targetDlssPath}'");
+            }
+        }
+        catch (Exception ex)
+        {
+            _crashReporter.Log($"[ApplyLumaPostInstall] DLSS deploy failed for '{card.GameName}' — {ex.Message}");
+        }
+
+        // Determine dgVoodoo2 need up-front so we can pass the correct ReShade filename.
+        // Also detect when the Luma archive itself already bundled dgVoodoo2 (dgVoodoo.conf + d3d9/d3d8.dll):
+        // in that case ReShade must still target dxgi.dll, and we preserve the archive's bundled dgVoodoo2.
+        bool hasBundledDgVoodoo = record.InstalledFiles.Any(f =>
+                Path.GetFileName(f).Equals("dgVoodoo.conf", StringComparison.OrdinalIgnoreCase))
+            && File.Exists(Path.Combine(card.InstallPath, "dgVoodoo.conf"));
+        bool needsDgVoodoo = card.LumaMod?.RequiresDgVoodoo == true
+            || _manifest?.LumaRequiresDgVoodoo?.Contains(card.GameName, StringComparer.OrdinalIgnoreCase) == true;
+        bool usesDgVoodoo = needsDgVoodoo || hasBundledDgVoodoo;
+
+        if (record.Standalone)
+        {
+            // Standalone Luma keeps its settings in Luma.toml. ReShade was already moved / installed beside it
+            // (ReShade64.dll / ReShade32.dll) before the files were copied: PrepareStandaloneLumaAsync.
+            ApplyStandaloneLumaSettings(card);
+        }
+        else
+        {
+            // Write EnableHDR=1 and DisplayMode=1 to reshade.ini [Luma] section — default On, user can disable via cog
+            AuxInstallService.SetLumaReshadeIniValue(card.InstallPath, "EnableHDR", "1");
+            AuxInstallService.SetLumaReshadeIniValue(card.InstallPath, "DisplayMode", "1");
+            // Peak brightness from Settings (shared with RenoDX); unset = Luma uses the display's own
+            if (GlobalLumaPeakNits > 0)
+                AuxInstallService.SetLumaReshadeIniValue(card.InstallPath, LumaToml.ScenePeakWhiteKey,
+                    GlobalLumaPeakNits.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+            // Now install RHI's own ReShade (respects user's channel — Stable/Nightly)
+            // Luma's bundled ReShade DLL was excluded from the zip — RHI manages ReShade.
+            // When dgVoodoo2 is present (bundled or deployed): force ReShade to dxgi.dll so it hooks
+            // dgVoodoo's DX11 output rather than competing with dgVoodoo2 for the d3d9.dll slot.
+            DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("Installing ReShade..."));
+            await InstallReShadeInternalAsync(card, usesDgVoodoo ? "dxgi.dll" : null);
+        }
+
+        // ── dgVoodoo2 (DX9→DX11 translation layer — required for some legacy games) ────
+        // Must be deployed AFTER ReShade so we can confirm dxgi.dll is claimed by ReShade.
+        // Auto-detected from the Luma wiki SpecialNotes column (RequiresDgVoodoo flag),
+        // with the manifest list as a fallback/override for cases the scraper misses.
+        // Skip if the archive already bundled its own dgVoodoo2 + dgVoodoo.conf.
+        if (needsDgVoodoo && !hasBundledDgVoodoo)
+        {
+            try
+            {
+                DispatcherQueue?.TryEnqueue(() => card.LumaActionMessage = L("Installing dgVoodoo2..."));
+                var dgVoodooSvc = App.Services.GetRequiredService<DgVoodooService>();
+
+                var preferredVersion = card.LumaMod?.DgVoodooVersion;
+                var resolved = await dgVoodooSvc.ResolveVersionAsync(preferredVersion, _manifest?.DgVoodooVersions);
+                if (resolved == null)
+                {
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Could not resolve dgVoodoo2 release for '{card.GameName}'");
+                }
+                else
+                {
+                    var (dgVersion, dgUrl) = resolved.Value;
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Resolved dgVoodoo2 v{dgVersion} (preferred={preferredVersion ?? "latest"}) for '{card.GameName}'");
+                    await dgVoodooSvc.EnsureStagedAsync(dgVersion, dgUrl);
+                    var deployed = dgVoodooSvc.DeployToGame(card.InstallPath, dgVersion, is64Bit: !card.Is32Bit);
+                    foreach (var f in deployed)
+                        if (!record.InstalledFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
+                            record.InstalledFiles.Add(f);
+                    _lumaService.SaveLumaRecord(record);
+                    _crashReporter.Log($"[ApplyLumaPostInstall] dgVoodoo2 v{dgVersion} deployed for '{card.GameName}'");
+                }
+            }
+            catch (Exception dgEx)
+            {
+                _crashReporter.Log($"[ApplyLumaPostInstall] dgVoodoo2 deploy failed for '{card.GameName}' — {dgEx.Message}");
+            }
+        }
+
+        // ── Generic Luma post-install actions ─────────────────────────────────
+        if (card.LumaMod?.IsGenericLuma == true)
+        {
+            if (_lumaGenericEntries.TryGetValue(card.GameName, out var genericEntry)
+                && genericEntry.EngineIniKeys.Count > 0)
+            {
+                try
+                {
+                    AuxInstallService.ApplyEngineIniCustomKeys(
+                        card.InstallPath,
+                        genericEntry.EngineIniKeys,
+                        card.EngineIniProjectOverride,
+                        card.GameName,
+                        card.Source);
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Wrote {genericEntry.EngineIniKeys.Count} Engine.ini key(s) for '{card.GameName}'");
+
+                    bool hasTaaKeys = genericEntry.EngineIniKeys.Any(k =>
+                        k.Key.Equals("r.DefaultFeature.AntiAliasing", StringComparison.OrdinalIgnoreCase)
+                        || k.Key.Equals("r.PostProcessAAQuality", StringComparison.OrdinalIgnoreCase));
+                    if (hasTaaKeys)
+                    {
+                        _gameNameService.LumaTaaEnabled.Add(card.GameName);
+                        SaveNameMappings();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Engine.ini write failed for '{card.GameName}' — {ex.Message}");
+                }
+            }
+
+            if (_lumaGenericEntries.TryGetValue(card.GameName, out var launchEntry)
+                && !string.IsNullOrWhiteSpace(launchEntry.LaunchArgs))
+            {
+                var existing = _gameNameService.LaunchArgsOverrides.TryGetValue(card.GameName, out var v) ? v : "";
+                if (string.IsNullOrWhiteSpace(existing))
+                {
+                    _gameNameService.LaunchArgsOverrides[card.GameName] = launchEntry.LaunchArgs;
+                    SaveNameMappings();
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Auto-set launch args '{launchEntry.LaunchArgs}' for '{card.GameName}'");
+                    RequestOverridesPanelRebuild?.Invoke(card);
+                }
+            }
+            else if (card.DetectedApis.Contains(GraphicsApiType.DirectX11)
+                     && card.DetectedApis.Contains(GraphicsApiType.DirectX12))
+            {
+                var existing = _gameNameService.LaunchArgsOverrides.TryGetValue(card.GameName, out var vd) ? vd : "";
+                if (string.IsNullOrWhiteSpace(existing))
+                {
+                    _gameNameService.LaunchArgsOverrides[card.GameName] = "-dx11";
+                    SaveNameMappings();
+                    _crashReporter.Log($"[ApplyLumaPostInstall] Auto-set -dx11 for dual-API game '{card.GameName}'");
+                    RequestOverridesPanelRebuild?.Invoke(card);
+                }
+            }
+        }
+
+        // Clear the action message — drag-drop path has no subsequent step to overwrite it
+        if (record.Standalone && card.IsRdxInstalled)
+        {
+            // Luma 2 does its own HDR; RenoDX alongside it can break the picture (kept installed: user decision)
+            _crashReporter.Log($"[ApplyLumaPostInstall] '{card.GameName}': standalone Luma with RenoDX installed — warned");
+            card.FadeMessage(m => card.LumaActionMessage = m,
+                L("Luma installed. RenoDX may not work with Luma 2: if the picture looks wrong, remove RenoDX."), 12000);
+        }
+        else
+            card.FadeMessage(m => card.LumaActionMessage = m, L("✅ Luma installed!"));
     }
 
     [RelayCommand]
@@ -946,10 +1471,113 @@ public partial class MainViewModel
         if (card?.LumaRecord == null) return;
         try
         {
+            // If dgVoodoo2 was deployed, D3D9.dll is in the installed files — capture before Uninstall clears it
+            bool wasDgVoodoo = card.LumaRecord.InstalledFiles.Contains("D3D9.dll", StringComparer.OrdinalIgnoreCase)
+                            || card.LumaRecord.InstalledFiles.Contains("d3d9.dll", StringComparer.OrdinalIgnoreCase);
+
+            // If Feeder is also installed on this game, don't remove dgVoodoo2 — Feeder still needs it.
+            // Remove D3D9.dll from the tracked file list so LumaService.Uninstall doesn't clean it up.
+            if (card.LumaRecord.InstalledFiles.Contains("D3D9.dll", StringComparer.OrdinalIgnoreCase))
+            {
+                bool feederInstalled = File.Exists(Path.Combine(card.InstallPath ?? "", "dlss5-feed.addon32"))
+                                    || File.Exists(Path.Combine(card.InstallPath ?? "", "dlss5-feed.addon64"));
+                bool standaloneInstalled = GetDgVoodooStandalone(card.GameName, card.Source ?? "");
+                if (feederInstalled || standaloneInstalled)
+                {
+                    card.LumaRecord.InstalledFiles.RemoveAll(f => f.Equals("D3D9.dll", StringComparison.OrdinalIgnoreCase)
+                                                                || f.Equals("dgVoodoo.conf", StringComparison.OrdinalIgnoreCase));
+                    _crashReporter.Log($"[UninstallLuma] {(feederInstalled ? "Feeder" : "Standalone")} still installed — preserving dgVoodoo2 files for '{card.GameName}'");
+                    wasDgVoodoo = false; // dgVoodoo stays — don't change ReShade filename
+                }
+            }
+            // Standalone Luma loaded ReShade from ReShade64.dll / ReShade32.dll; without it that name loads nothing
+            bool wasStandalone = card.LumaRecord.Standalone;
             _lumaService.Uninstall(card.LumaRecord);
             card.LumaRecord = null;
             card.LumaStatus = GameStatus.NotInstalled;
-            card.LumaActionMessage = "✖ Luma removed.";
+            card.LumaActionMessage = L("✖ Luma removed.");
+            RequestDetailPanelRebuild?.Invoke(card);
+
+            // Clean up nvngx_dlss.dll deployed by ApplyLumaPostInstallAsync.
+            // It's not in InstalledFiles (deployed after record was saved), so handle it here.
+            // Use sentinel: 0-byte = RHI placed it (delete both), non-zero = restore original.
+            if (!string.IsNullOrEmpty(card.InstallPath))
+            {
+                var dlssPath = Path.Combine(card.InstallPath, "nvngx_dlss.dll");
+                var sentinelPath = dlssPath + ".original";
+                if (File.Exists(sentinelPath))
+                {
+                    var sentinelSize = new FileInfo(sentinelPath).Length;
+                    if (sentinelSize == 0)
+                    {
+                        try { File.Delete(dlssPath); } catch (Exception ex) { CrashReporter.Log($"[MainViewModel.UninstallLuma] Failed to delete RHI-deployed nvngx_dlss.dll — {ex.Message}"); }
+                        try { File.Delete(sentinelPath); } catch (Exception ex) { CrashReporter.Log($"[MainViewModel.UninstallLuma] Failed to delete DLSS sentinel — {ex.Message}"); }
+                        _crashReporter.Log($"[UninstallLuma] Removed RHI-deployed nvngx_dlss.dll from '{card.InstallPath}'");
+                    }
+                    else
+                    {
+                        AuxInstallService.SentinelRestore(dlssPath);
+                        _crashReporter.Log($"[UninstallLuma] Restored original nvngx_dlss.dll in '{card.InstallPath}'");
+                    }
+                }
+            }
+
+            // If dgVoodoo2 was deployed (DX9 game), ReShade was forced to dxgi.dll.
+            // Reinstall ReShade without the force override so it reverts to the
+            // correct auto-detected filename (d3d9.dll for DX9 games).
+            // InstallReShadeInternalAsync also redeploys reshade.ini with all RHI settings.
+            bool wasDgVoodooGame = wasDgVoodoo;
+            if ((wasDgVoodooGame || wasStandalone) && card.IsRsInstalled)
+            {
+                card.LumaActionMessage = L("Restoring ReShade...");
+                _ = InstallReShadeInternalAsync(card, forceFilename: null);
+            }
+            else if (card.IsRsInstalled)
+            {
+                // Redeploy a clean reshade.ini — Luma's [Luma] section is gone,
+                // restore fresh RHI defaults (hotkeys, screenshot path, peak nits, etc.)
+                if (!string.IsNullOrEmpty(card.InstallPath) && GetKeepRsIniUpdated(card.GameName, card.Source ?? ""))
+                {
+                    try
+                    {
+                        AuxInstallService.EnsureInisDir();
+                        AuxInstallService.MergeRsIni(
+                            card.InstallPath,
+                            BuildScreenshotSavePath(card.GameName),
+                            _settingsViewModel.OverlayHotkey,
+                            _settingsViewModel.ScreenshotHotkey,
+                            card.GameName);
+                        _crashReporter.Log($"[UninstallLuma] Redeployed fresh reshade.ini for '{card.GameName}'");
+                    }
+                    catch (Exception ex)
+                    {
+                        _crashReporter.Log($"[UninstallLuma] reshade.ini redeploy failed for '{card.GameName}' — {ex.Message}");
+                    }
+                }
+
+                // Redeploy globally managed shaders — Luma uninstall deleted the files it
+                // tracked but left the reshade-shaders folder empty. SyncGameFolder restores
+                // the global shader selection and the .rdxc-managed marker.
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var sel = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
+                        if (sel != null)
+                            await _shaderPackService.EnsurePacksAsync(sel);
+                        var excl = sel == null ? null : await Task.Run(() =>
+                            sel.ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id),
+                                StringComparer.OrdinalIgnoreCase));
+                        if (!string.IsNullOrEmpty(card.InstallPath))
+                            _shaderPackService.SyncGameFolder(card.InstallPath, sel, excl);
+                        _crashReporter.Log($"[UninstallLuma] Redeployed shaders for '{card.GameName}'");
+                    }
+                    catch (Exception ex)
+                    {
+                        _crashReporter.Log($"[UninstallLuma] Shader redeploy failed for '{card.GameName}' — {ex.Message}");
+                    }
+                });
+            }
             // ReShade is managed independently by RHI — do not touch RS status on Luma uninstall.
 
             // Remove launch args if they were auto-set by Luma install
@@ -978,6 +1606,7 @@ public partial class MainViewModel
 
             // Remove wiki-scraped Engine.ini keys if they were written on install
             if (card.LumaMod?.IsGenericLuma == true
+                && !string.IsNullOrEmpty(card.InstallPath)
                 && _lumaGenericEntries.TryGetValue(card.GameName, out var iniEntry)
                 && iniEntry.EngineIniKeys.Count > 0)
             {
@@ -1004,7 +1633,7 @@ public partial class MainViewModel
         }
         catch (Exception ex)
         {
-            card.LumaActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.LumaActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallLuma", ex, note: $"Game: {card.GameName}");
         }
     }
@@ -1017,9 +1646,22 @@ public partial class MainViewModel
     /// </summary>
     public async Task<bool> CheckInstallWarningAsync(string gameName, string component)
     {
-        if (_manifest?.InstallWarnings == null) return true;
-        if (!_manifest.InstallWarnings.TryGetValue(gameName, out var warnings)) return true;
-        if (!warnings.TryGetValue(component, out var message)) return true;
+        string? message = null;
+        if (_manifest?.InstallWarnings != null
+            && _manifest.InstallWarnings.TryGetValue(gameName, out var warnings)
+            && warnings.TryGetValue(component, out var manifestMsg)
+            && !string.IsNullOrEmpty(manifestMsg))
+        {
+            message = manifestMsg;
+        }
+        else if (component.Equals("luma", StringComparison.OrdinalIgnoreCase))
+        {
+            // Derive the standard warning for unreleased WIP Luma mods automatically
+            var card = _allCards.FirstOrDefault(c => c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase));
+            if (card?.LumaMod?.Status == "🚧")
+                message = L("This is an unreleased WIP Luma mod and may have bugs or incomplete features. Please don't report issues to HDR Den or RHI unless you've been asked to test this mod. Continue with installation?");
+        }
+
         if (string.IsNullOrEmpty(message)) return true;
 
         try
@@ -1033,17 +1675,46 @@ public partial class MainViewModel
             }
             if (xamlRoot == null) return true;
 
+            // Build content: extract any trailing https:// URL into a HyperlinkButton
+            object dialogContent;
+            var urlMatch = System.Text.RegularExpressions.Regex.Match(message, @"https?://\S+$");
+            if (urlMatch.Success)
+            {
+                var textPart = message.Substring(0, urlMatch.Index).TrimEnd();
+                var url = urlMatch.Value;
+                var panel = new Microsoft.UI.Xaml.Controls.StackPanel { Spacing = 10 };
+                panel.Children.Add(new Microsoft.UI.Xaml.Controls.TextBlock
+                {
+                    Text = textPart,
+                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                    MaxWidth = 440,
+                });
+                var link = new Microsoft.UI.Xaml.Controls.HyperlinkButton
+                {
+                    Content = url.Length > 60 ? url.Substring(0, 57) + "…" : url,
+                    NavigateUri = DiscordLinkHelper.LinkTarget(url),
+                    Padding = new Microsoft.UI.Xaml.Thickness(0),
+                    HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Left,
+                };
+                panel.Children.Add(link);
+                dialogContent = panel;
+            }
+            else
+            {
+                dialogContent = message;
+            }
+
             var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
             {
-                Title = $"⚠ Install Note — {gameName}",
-                Content = message,
-                PrimaryButtonText = "Continue",
-                CloseButtonText = "Cancel",
+                Title = L("⚠ Install Note — {0}", gameName),
+                Content = dialogContent,
+                PrimaryButtonText = L("Continue"),
+                CloseButtonText = L("Cancel"),
                 DefaultButton = Microsoft.UI.Xaml.Controls.ContentDialogButton.Primary,
                 XamlRoot = xamlRoot,
             };
 
-            var result = await dialog.ShowAsync();
+            var result = await DialogService.ShowSafeAsync(dialog);
             return result == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary;
         }
         catch (Exception ex)
@@ -1124,7 +1795,7 @@ public partial class MainViewModel
 
             card.UseNormalReShade = true;
             card.RsStatus = GameStatus.NotInstalled;
-            card.RsActionMessage = "Normal ReShade selected — click Install to deploy.";
+            card.RsActionMessage = L("Normal ReShade selected — click Install to deploy.");
             card.NotifyAll();
             card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
             _crashReporter.Log($"[SetUseNormalReShade] '{card.GameName}' flagged for normal ReShade (not installed yet)");
@@ -1160,7 +1831,7 @@ public partial class MainViewModel
 
             card.UseNormalReShade = false;
             card.RsStatus = GameStatus.NotInstalled;
-            card.RsActionMessage = "Addon ReShade selected — click Install to deploy.";
+            card.RsActionMessage = L("Addon ReShade selected — click Install to deploy.");
             card.NotifyAll();
             card.FadeMessage(m => card.RsActionMessage = m, card.RsActionMessage);
             _crashReporter.Log($"[SetUseNormalReShade] '{card.GameName}' flagged for addon ReShade (not installed yet)");

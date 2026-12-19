@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -9,9 +11,7 @@ namespace RenoDXCommander.Services;
 /// </summary>
 public class NormalReShadeUpdateService : INormalReShadeUpdateService
 {
-    private static readonly string CacheDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reshade-normal");
+    private static readonly string CacheDir = RhiPaths.Combine("reshade-normal");
 
     private static readonly string VersionFile = Path.Combine(CacheDir, "reshade_version.txt");
 
@@ -48,8 +48,12 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
         try
         {
             CrashReporter.Log($"[NormalReShadeUpdateService.CheckLatestVersionAsync] Fetching {ReShadeMeUrl}...");
-            var html = await _http.GetStringAsync(ReShadeMeUrl);
-            CrashReporter.Log($"[NormalReShadeUpdateService.CheckLatestVersionAsync] Page fetched, {html.Length} chars");
+            // Use SendAsync so we can read the HTML body even when the server returns a 5xx
+            // error (reshade.me returns HTTP 500 due to a PHP template cache write failure
+            // even though the page itself renders correctly with the download links present).
+            // The page is shared with the other ReShade update check (ReShadeHomePage), one download for both.
+            var (html, status) = await ReShadeHomePage.GetAsync(_http, ReShadeMeUrl);
+            CrashReporter.Log($"[NormalReShadeUpdateService.CheckLatestVersionAsync] Page fetched (HTTP {status}), {html.Length} chars");
 
             // Find all matches and pick the one that does NOT have _Addon suffix
             foreach (Match match in DownloadLinkRegex.Matches(html))
@@ -87,7 +91,7 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
         CrashReporter.Log("[NormalReShadeUpdateService.EnsureLatestAsync] Started");
         Directory.CreateDirectory(CacheDir);
 
-        progress?.Report(("Checking for Normal ReShade updates...", 5));
+        progress?.Report((L("Checking for Normal ReShade updates..."), 5));
         var latest = await CheckLatestVersionAsync();
         if (latest == null)
         {
@@ -108,7 +112,7 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
             && new FileInfo(stagedPath32).Length > 1_000_000)
         {
             CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Already have v{version}");
-            progress?.Report(($"Normal ReShade {version} is current", 100));
+            progress?.Report((L("Normal ReShade {0} is current", version), 100));
             return false;
         }
 
@@ -118,7 +122,7 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
 
         if (!File.Exists(exePath))
         {
-            progress?.Report(($"Downloading Normal ReShade {version}...", 15));
+            progress?.Report((L("Downloading Normal ReShade {0}...", version), 15));
             CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Downloading {url}");
 
             try
@@ -149,16 +153,17 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
                         if (totalBytes > 0)
                         {
                             var pct = 15.0 + (downloaded / (double)totalBytes * 60.0);
-                            progress?.Report(($"Downloading Normal ReShade {version}... {downloaded / 1024}KB", pct));
+                            progress?.Report((L("Downloading Normal ReShade {0}... {1}KB", version, downloaded / 1024), pct));
                         }
                     }
                 }
 
                 // Validate it's actually a PE file (starts with MZ)
                 var header = new byte[2];
+                int headerRead;
                 using (var fs = File.OpenRead(tempPath))
-                    fs.Read(header, 0, 2);
-                if (header[0] != 0x4D || header[1] != 0x5A) // "MZ"
+                    headerRead = fs.ReadAtLeast(header, 2, throwOnEndOfStream: false);
+                if (headerRead < 2 || header[0] != 0x4D || header[1] != 0x5A) // "MZ"
                 {
                     var snippet = File.ReadAllText(tempPath)[..Math.Min(200, (int)new FileInfo(tempPath).Length)];
                     CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Downloaded file is NOT a valid PE exe. First bytes: {header[0]:X2} {header[1]:X2}. Snippet: {snippet}");
@@ -186,9 +191,10 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
             try
             {
                 var header = new byte[2];
+                int headerRead;
                 using (var fs = File.OpenRead(exePath))
-                    fs.Read(header, 0, 2);
-                if (header[0] != 0x4D || header[1] != 0x5A) // "MZ"
+                    headerRead = fs.ReadAtLeast(header, 2, throwOnEndOfStream: false);
+                if (headerRead < 2 || header[0] != 0x4D || header[1] != 0x5A) // "MZ"
                 {
                     CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Cached exe is NOT a valid PE (bytes: {header[0]:X2} {header[1]:X2}), deleting and re-downloading");
                     File.Delete(exePath);
@@ -211,11 +217,11 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
         }
 
         // Extract DLLs from the exe (it has an appended ZIP archive)
-        progress?.Report(("Extracting Normal ReShade DLLs...", 80));
+        progress?.Report((L("Extracting Normal ReShade DLLs..."), 80));
         try
         {
-            _extractor.ExtractFile(exePath, "ReShade64.dll", stagedPath64);
-            _extractor.ExtractFile(exePath, "ReShade32.dll", stagedPath32);
+            await _extractor.ExtractFileAsync(exePath, "ReShade64.dll", stagedPath64);
+            await _extractor.ExtractFileAsync(exePath, "ReShade32.dll", stagedPath32);
         }
         catch (Exception ex)
         {
@@ -249,8 +255,15 @@ public class NormalReShadeUpdateService : INormalReShadeUpdateService
         }
         catch (Exception ex) { CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Failed to clean up old installers — {ex.Message}"); }
 
-        progress?.Report(($"Normal ReShade {version} ready!", 100));
+        progress?.Report((L("Normal ReShade {0} ready!", version), 100));
         CrashReporter.Log($"[NormalReShadeUpdateService.EnsureLatestAsync] Staged v{version} successfully");
+        App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+        {
+            Timestamp     = DateTime.UtcNow,
+            Category      = "ReShade",
+            ComponentName = "ReShade (Standard)",
+            NewVersion    = version,
+        });
         return true;
     }
 }

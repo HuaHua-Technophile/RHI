@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 using System.Net.Http;
 
@@ -22,24 +23,25 @@ public partial class DragDropHandler
     /// Handles a dropped archive file (.zip, .7z, .rar, etc.) — extracts it using 7-Zip,
     /// looks for .addon64/.addon32 files inside, and passes them to ProcessDroppedAddon.
     /// </summary>
-    public async Task ProcessDroppedArchive(string archivePath)
+    /// <param name="sourceUrl">The link it was downloaded from, when it was a dropped link.</param>
+    public async Task<bool> ProcessDroppedArchive(string archivePath, string? sourceUrl = null)
     {
         var archiveName = Path.GetFileName(archivePath);
         _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] Received '{archiveName}'");
 
-        var sevenZipExe = App.Services.GetRequiredService<ISevenZipExtractor>().Find7ZipExe();
+        var sevenZipExe = await App.Services.GetRequiredService<ISevenZipExtractor>().Find7ZipExeAsync();
         if (sevenZipExe == null)
         {
             var errDialog = new ContentDialog
             {
-                Title = "7-Zip Not Found",
-                Content = "Cannot extract archive — 7-Zip was not found. Please reinstall RDXC.",
-                CloseButtonText = "OK",
+                Title = L("7-Zip Not Found"),
+                Content = L("Cannot extract archive — 7-Zip was not found. Please reinstall RDXC."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
             await DialogService.ShowSafeAsync(errDialog);
-            return;
+            return false;
         }
 
         // Extract entire archive to a temp directory
@@ -64,13 +66,24 @@ public partial class DragDropHandler
             if (proc == null)
             {
                 _crashReporter.Log("[DragDropHandler.ProcessDroppedArchive] Failed to start 7z process");
-                return;
+                return false;
             }
 
             // Read output asynchronously to prevent deadlock
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
-            proc.WaitForExit(60_000); // 60 second timeout for large archives
+            
+            // Wait asynchronously with 60 second timeout for large archives
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                _crashReporter.Log("[DragDropHandler.ProcessDroppedArchive] 7z timed out after 60 seconds — killing process");
+                proc.Kill();
+            }
 
             var stderr = await stderrTask;
             if (!string.IsNullOrWhiteSpace(stderr))
@@ -81,35 +94,52 @@ public partial class DragDropHandler
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] 7z exit code {proc.ExitCode}");
                 var failDialog = new ContentDialog
                 {
-                    Title = "Archive Extraction Failed",
-                    Content = $"Failed to extract '{archiveName}'. The file may be corrupt or in an unsupported format.",
-                    CloseButtonText = "OK",
+                    Title = L("Archive Extraction Failed"),
+                    Content = L("Failed to extract '{0}'. The file may be corrupt or in an unsupported format.", archiveName),
+                    CloseButtonText = L("OK"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
                 await DialogService.ShowSafeAsync(failDialog);
-                return;
+                return false;
             }
 
-            // Search for renodx- prefixed .addon64 and .addon32 files in the extracted contents
+            // An HSF build (hsf.addon64 / hsf.addon32 + HSF_streamline\): a test build shared on Discord
+            if (HsfService.FindPackageRoot(tempDir) is { } hsfRoot)
+            {
+                _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] '{archiveName}' holds an HSF build — offering to install it");
+                return await OfferHsfBetaAsync(hsfRoot, archiveName);
+            }
+
+            // Search for renodx- prefixed .addon64, .addon32, and .addon files in the extracted contents
+            // .addon files (no bitness suffix) are treated as .addon64 for compatibility
             var addonFiles = Directory.GetFiles(tempDir, "*.addon64", SearchOption.AllDirectories)
                 .Concat(Directory.GetFiles(tempDir, "*.addon32", SearchOption.AllDirectories))
-                .Where(f => Path.GetFileName(f).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase))
+                .Concat(Directory.GetFiles(tempDir, "*.addon", SearchOption.AllDirectories))
+                .Where(f => Path.GetFileName(f).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase)
+                         || Path.GetFileName(f).Contains("Luma", StringComparison.OrdinalIgnoreCase))
                 .ToList();
+
+            // No RenoDX addon but an OptiScaler build: offer to add it as a custom OptiScaler build
+            if (addonFiles.Count == 0 && OsCustomBuildService.FindOptiScalerDll(tempDir) != null)
+            {
+                _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] '{archiveName}' holds an OptiScaler build — offering to add it");
+                return await OfferCustomOptiScalerBuildAsync(archivePath, archiveName, sourceUrl);
+            }
 
             if (addonFiles.Count == 0)
             {
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] No addon files found in '{archiveName}'");
                 var noAddonDialog = new ContentDialog
                 {
-                    Title = "No Addon Found",
-                    Content = $"No .addon64 or .addon32 files were found inside '{archiveName}'.",
-                    CloseButtonText = "OK",
+                    Title = L("No Addon Found"),
+                    Content = L("No .addon64, .addon32, or .addon files were found inside '{0}'.", archiveName),
+                    CloseButtonText = L("OK"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
                 await DialogService.ShowSafeAsync(noAddonDialog);
-                return;
+                return false;
             }
 
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] Found {addonFiles.Count} addon file(s): [{string.Join(", ", addonFiles.Select(Path.GetFileName))}]");
@@ -126,7 +156,7 @@ public partial class DragDropHandler
                 var combo = new ComboBox
                 {
                     HorizontalAlignment = HorizontalAlignment.Stretch,
-                    PlaceholderText = "Select addon to install...",
+                    PlaceholderText = L("Select addon to install..."),
                 };
                 foreach (var af in addonFiles)
                     combo.Items.Add(new ComboBoxItem { Content = Path.GetFileName(af), Tag = af });
@@ -134,25 +164,82 @@ public partial class DragDropHandler
 
                 var pickDialog = new ContentDialog
                 {
-                    Title = $"Multiple Addons in '{archiveName}'",
+                    Title = L("Multiple Addons in '{0}'", archiveName),
                     Content = combo,
-                    PrimaryButtonText = "Install",
-                    CloseButtonText = "Cancel",
+                    PrimaryButtonText = L("Install"),
+                    CloseButtonText = L("Cancel"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
-                if (await DialogService.ShowSafeAsync(pickDialog) != ContentDialogResult.Primary) return;
+                if (await DialogService.ShowSafeAsync(pickDialog) != ContentDialogResult.Primary) return false;
                 addonToInstall = (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? addonFiles[0];
             }
 
-            // Pass the extracted addon to the existing install flow
-            await ProcessDroppedAddon(addonToInstall);
+            // Route to the correct handler based on file type
+            bool isLumaFile = Path.GetFileName(addonToInstall).Contains("Luma", StringComparison.OrdinalIgnoreCase);
+
+            if (isLumaFile)
+            {
+                // Luma addon found inside the archive — route the original archive to the full Luma install flow
+                // (which extracts the Luma subfolder, shaders, etc. via InstallFromArchiveAsync)
+                var lumaGames = _window.ViewModel.AllCards
+                    .Where(c => c.LumaFeatureEnabled && !string.IsNullOrEmpty(c.InstallPath))
+                    .OrderBy(c => c.GameName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (lumaGames.Count > 0)
+                {
+                    var gameNames = lumaGames.Select(c => c.GameName).ToList();
+                    var preSelectIndex = FuzzyMatchGameIndex(gameNames, archiveName);
+                    var lumaCombo = new ComboBox
+                    {
+                        ItemsSource = gameNames,
+                        SelectedIndex = preSelectIndex,
+                        FontSize = 12,
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                    };
+                    var lumaPickDialog = new ContentDialog
+                    {
+                        Title = "🌙 " + L("Install Luma Addon"),
+                        Content = new StackPanel
+                        {
+                            Spacing = 8,
+                            Children =
+                            {
+                                new TextBlock { Text = L("Install {0} to:", archiveName), TextWrapping = TextWrapping.Wrap, FontSize = 12 },
+                                lumaCombo,
+                            }
+                        },
+                        PrimaryButtonText = L("Install"),
+                        CloseButtonText = L("Cancel"),
+                        XamlRoot = _window.Content.XamlRoot,
+                        RequestedTheme = ElementTheme.Dark,
+                    };
+                    var lumaResult = await DialogService.ShowSafeAsync(lumaPickDialog);
+                    if (lumaResult == ContentDialogResult.Primary)
+                    {
+                        var selectedName = lumaCombo.SelectedItem as string;
+                        var card = lumaGames.FirstOrDefault(c => c.GameName == selectedName);
+                        if (card != null)
+                            await ProcessDroppedLumaArchiveAsync(archivePath, card);
+                    }
+                }
+                else
+                {
+                    await ProcessDroppedAddon(addonToInstall);
+                }
+            }
+            else
+            {
+                await ProcessDroppedAddon(addonToInstall);
+            }
         }
         finally
         {
             // Clean up temp directory
             try { Directory.Delete(tempDir, recursive: true); } catch (Exception ex) { _crashReporter.Log($"[DragDropHandler.ProcessDroppedArchive] Failed to clean up temp dir '{tempDir}' — {ex.Message}"); }
         }
+        return true;
     }
 
     /// <summary>
@@ -170,9 +257,9 @@ public partial class DragDropHandler
         {
             var noGamesDialog = new ContentDialog
             {
-                Title = "No Games Available",
-                Content = "No games are currently detected. Add a game first.",
-                CloseButtonText = "OK",
+                Title = L("No Games Available"),
+                Content = L("No games are currently detected. Add a game first."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -184,7 +271,7 @@ public partial class DragDropHandler
         var combo = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            PlaceholderText = "Select a game...",
+            PlaceholderText = L("Select a game..."),
         };
 
         // Sort alphabetically and populate
@@ -232,10 +319,13 @@ public partial class DragDropHandler
             }
         }
 
+        bool isLumaAddon = addonFileName.Contains("Luma", StringComparison.OrdinalIgnoreCase)
+                        || addonFileName.Contains("luma", StringComparison.OrdinalIgnoreCase);
+
         var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(new TextBlock
         {
-            Text = $"Install {addonFileName} to a game folder.",
+            Text = L("Install {0} to a game folder.", addonFileName),
             TextWrapping = TextWrapping.Wrap,
             FontSize = 13,
             Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
@@ -244,10 +334,10 @@ public partial class DragDropHandler
 
         var pickDialog = new ContentDialog
         {
-            Title = "📦 Install RenoDX Addon",
+            Title = isLumaAddon ? "🌙 " + L("Install Luma Addon") : "📦 " + L("Install RenoDX Addon"),
             Content = panel,
-            PrimaryButtonText = "Next",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = L("Next"),
+            CloseButtonText = L("Cancel"),
             XamlRoot = _window.Content.XamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
@@ -259,9 +349,9 @@ public partial class DragDropHandler
         {
             var noSelection = new ContentDialog
             {
-                Title = "No Game Selected",
-                Content = "Please select a game to install the addon to.",
-                CloseButtonText = "OK",
+                Title = L("No Game Selected"),
+                Content = L("Please select a game to install the addon to."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -272,16 +362,26 @@ public partial class DragDropHandler
         var gameName = targetCard.GameName;
         var installPath = targetCard.InstallPath;
 
-        // Check for existing RenoDX addon files in the game folder
+        // Check for existing RenoDX addon files in the game folder that would conflict.
+        // Only applies when the dropped file is itself a renodx-* addon — non-renodx addons
+        // (e.g. tw3-darkernights-remastered) coexist alongside the RenoDX mod and should
+        // never trigger removal of renodx-*.addon64.
         string? existingAddon = null;
+        // Only conflict-check and remove existing renodx-* addons when the dropped file is itself
+        // a renodx-* addon (i.e. a direct replacement). Community addons with other naming
+        // conventions (e.g. tw3-darkernights-remastered) coexist alongside renodx mods.
+        bool incomingIsRenodx = addonFileName.StartsWith("renodx", StringComparison.OrdinalIgnoreCase);
+        if (incomingIsRenodx)
         try
         {
             var existing = Directory.GetFiles(installPath, "*.addon64")
                 .Concat(Directory.GetFiles(installPath, "*.addon32"))
+                .Concat(Directory.GetFiles(installPath, "*.addon"))
                 .Where(f => Path.GetFileName(f).StartsWith("renodx", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-devkit", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlssfix", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-upgrade", StringComparison.OrdinalIgnoreCase)
+                         && !Path.GetFileName(f).StartsWith("renodx-mfgunlock", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlss.", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-universal_ue", StringComparison.OrdinalIgnoreCase))
@@ -292,22 +392,38 @@ public partial class DragDropHandler
         catch (Exception ex) { _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Failed to check existing addons in '{installPath}' — {ex.Message}"); }
 
         // Confirmation dialog
-        var warningText = $"Are you sure you want to install {addonFileName} for {gameName}?";
+        var warningText = L("Are you sure you want to install {0} for {1}?", addonFileName, gameName);
         if (!string.IsNullOrEmpty(existingAddon))
-            warningText += $"\n\nThis will replace the existing addon: {existingAddon}";
-        warningText += $"\n\nInstall path: {installPath}";
+            warningText += "\n\n" + L("This will replace the existing addon: {0}", existingAddon);
+        warningText += "\n\n" + L("Install path: {0}", installPath);
+
+        // Control Ultimate Edition — inject mod-specific warning into the confirm dialog
+        string confirmTitle = "⚠ " + L("Confirm Addon Install");
+        if (ControlUePostInstallService.IsControlAddon(addonFileName))
+        {
+            confirmTitle = "⚠ " + L("Control UE — Not an HDR Mod");
+            warningText = L("This is NOT an HDR mod.\n\n"
+                + "It fixes RT noise using Ray Reconstruction. Two strategies (pick one):\n"
+                + "• Turn off the in-game RT denoiser — use DLSS SR preset M or L\n"
+                + "• Use Ray Reconstruction with extra inputs from the game's shaders\n\n"
+                + "Installing will also:\n"
+                + "• Upgrade DLSS and deploy nvngx_dlssd.dll\n"
+                + "• Set renderer.ini HDR preset to the correct value\n"
+                + "• Clear the DLSS SR preset in the NVIDIA driver profile\n\n"
+                + "These changes are not reverted on uninstall.\n\n") + L("Install path: {0}", installPath);
+        }
 
         var confirmDialog = new ContentDialog
         {
-            Title = "⚠ Confirm Addon Install",
+            Title = confirmTitle,
             Content = new TextBlock
             {
                 Text = warningText,
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 13,
             },
-            PrimaryButtonText = "Install",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = L("Install"),
+            CloseButtonText = L("Cancel"),
             XamlRoot = _window.Content.XamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
@@ -315,9 +431,15 @@ public partial class DragDropHandler
         var confirmResult = await DialogService.ShowSafeAsync(confirmDialog);
         if (confirmResult != ContentDialogResult.Primary) return;
 
-        // Remove existing RenoDX addon files (not DC addons)
-        // Check both the addon search path and the base install path
+        // Remove existing RenoDX addon files — only when the incoming file is itself renodx-*.
+        // Non-renodx addons coexist with renodx mods and must not trigger removal.
+        // Copy the addon file to the resolved addon folder
         var addonDeployPath = ModInstallService.GetAddonDeployPath(installPath);
+
+        // Remove existing RenoDX addon files — only when the incoming file is itself renodx-*.
+        // Non-renodx addons coexist with renodx mods and must not trigger removal.
+        if (incomingIsRenodx)
+        {
         try
         {
             var searchPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { installPath };
@@ -329,13 +451,15 @@ public partial class DragDropHandler
                 if (!Directory.Exists(searchDir)) continue;
                 var toRemove = Directory.GetFiles(searchDir, "*.addon64")
                     .Concat(Directory.GetFiles(searchDir, "*.addon32"))
+                    .Concat(Directory.GetFiles(searchDir, "*.addon"))
                     .Where(f => Path.GetFileName(f).StartsWith("renodx", StringComparison.OrdinalIgnoreCase)
                              && !Path.GetFileName(f).StartsWith("renodx-devkit", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlssfix", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-upgrade", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
                          && !Path.GetFileName(f).StartsWith("renodx-dlss.", StringComparison.OrdinalIgnoreCase)
-                         && !Path.GetFileName(f).StartsWith("renodx-universal_ue", StringComparison.OrdinalIgnoreCase))
+                         && !Path.GetFileName(f).StartsWith("renodx-universal_ue", StringComparison.OrdinalIgnoreCase)
+                         && !Path.GetFileName(f).StartsWith("renodx-mfgunlock", StringComparison.OrdinalIgnoreCase))
                     .ToList();
                 foreach (var f in toRemove)
                 {
@@ -348,17 +472,23 @@ public partial class DragDropHandler
         {
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Failed to remove existing addons — {ex.Message}");
         }
+        } // end if (incomingIsRenodx)
 
-        // Copy the addon file to the resolved addon folder
-        var destPath = Path.Combine(addonDeployPath, addonFileName);
+        // A second download is named "renodx-x (1).addon64": install it as renodx-x.addon64 so RHI recognises it
+        var effectiveAddonFileName = AddonFileNames.Canonical(addonFileName);
+        var destPath = Path.Combine(addonDeployPath, effectiveAddonFileName);
         try
         {
+            // Capture the previously-installed version before overwriting — for update log
+            string? previousVersion = null;
+            try { previousVersion = AuxInstallService.ReadInstalledVersion(addonDeployPath, effectiveAddonFileName); } catch (Exception ex) { CrashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Failed to read previous addon version — {ex.Message}"); }
+
             File.Copy(addonPath, destPath, overwrite: true);
-            _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Installed '{addonFileName}' to '{addonDeployPath}'");
+            _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Installed '{effectiveAddonFileName}' to '{addonDeployPath}'");
 
             // Determine if this is a named mod (not UE-Extended or generic UE)
-            bool isNamedMod = !addonFileName.Equals("renodx-ue-extended.addon64", StringComparison.OrdinalIgnoreCase)
-                           && !addonFileName.Equals("renodx-unrealengine.addon64", StringComparison.OrdinalIgnoreCase);
+            bool isNamedMod = !effectiveAddonFileName.Equals("renodx-ue-extended.addon64", StringComparison.OrdinalIgnoreCase)
+                           && !effectiveAddonFileName.Equals("renodx-unrealengine.addon64", StringComparison.OrdinalIgnoreCase);
 
             // Save an InstalledModRecord so the addon survives refresh/restart
             var installRecord = new InstalledModRecord
@@ -366,12 +496,30 @@ public partial class DragDropHandler
                 GameName      = gameName,
                 InstallPath   = addonDeployPath,
                 Store         = targetCard.Source ?? "",
-                AddonFileName = addonFileName,
+                AddonFileName = effectiveAddonFileName,
                 InstalledAt   = DateTime.UtcNow,
                 // For named mods from Discord, don't use the card's existing SnapshotUrl (could be UE-Extended)
                 SnapshotUrl   = isNamedMod ? null : targetCard.Mod?.SnapshotUrl,
             };
             _modInstallService.SaveRecordPublic(installRecord);
+
+            // Record in update log
+            try
+            {
+                var newVersion = AuxInstallService.ReadInstalledVersion(addonDeployPath, effectiveAddonFileName);
+                var modId = System.IO.Path.GetFileNameWithoutExtension(effectiveAddonFileName);
+                if (modId.StartsWith("renodx-", StringComparison.OrdinalIgnoreCase))
+                    modId = modId.Substring(7);
+                App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+                {
+                    Timestamp     = DateTime.UtcNow,
+                    Category      = "RenoDX",
+                    ComponentName = gameName,
+                    OldVersion    = previousVersion,
+                    NewVersion    = newVersion ?? (string.IsNullOrEmpty(modId) ? effectiveAddonFileName : modId),
+                });
+            }
+            catch (Exception ex) { CrashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Failed to record update log entry — {ex.Message}"); }
 
             // Deploy Engine.ini LUT setting for Unreal Engine games (same as normal install flow)
             if (targetCard.EngineHint?.Contains("Unreal") == true)
@@ -381,6 +529,40 @@ public partial class DragDropHandler
                     AuxInstallService.ApplyEngineIniLutSetting(targetCard.InstallPath, targetCard.EngineIniProjectOverride, gameName, targetCard.Source);
                 }
                 catch (Exception ex) { _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Engine.ini LUT deploy failed — {ex.Message}"); }
+            }
+
+            // ── Control Ultimate Edition special post-install ──────────────────
+            if (ControlUePostInstallService.IsControlAddon(effectiveAddonFileName))
+            {
+                await ControlUePostInstallService.RunAsync(gameName, targetCard.InstallPath);
+
+                // Rescan DLSS and rebuild the overrides panel so the NVIDIA Profile section
+                // reflects the newly deployed nvngx_dlss.dll and nvngx_dlssd.dll immediately.
+                try
+                {
+                    var dlssSvc = App.Services.GetRequiredService<IDlssStreamlineService>();
+                    var detection = dlssSvc.Detect(targetCard.InstallPath);
+                    if (detection.HasAny)
+                    {
+                        dlssSvc.RecordDlssFound(gameName);
+                        dlssSvc.RecordTrustedPath(gameName, detection);
+                    }
+                    _window.DispatcherQueue?.TryEnqueue(() =>
+                    {
+                        var live = _window.ViewModel.AllCards.FirstOrDefault(c =>
+                            c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+                            && c.Source == targetCard.Source) ?? targetCard;
+                        live.DlssDetection = detection;
+                        live.ApplyDlssDetection(detection);
+                        live.RefreshDlssVersions(dlssSvc);
+                        _window.ViewModel.RequestDetailPanelRebuild?.Invoke(live);
+                        _window.ViewModel.RequestOverridesPanelRebuild?.Invoke(live);
+                    });
+                }
+                catch (Exception dlssEx)
+                {
+                    _crashReporter.Log($"[DragDropHandler] Control UE DLSS rescan failed — {dlssEx.Message}");
+                }
             }
 
             // If this is a named mod from Discord, update the card to reflect it's no longer UE-Extended
@@ -393,26 +575,52 @@ public partial class DragDropHandler
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Cleared UE-Extended state for '{gameName}' — named mod installed");
             }
 
-            // Update card's Mod to reflect it's a Discord mod (named mod with no wiki entry)
-            // This applies when installing a non-generic addon over an existing card (including UE-Extended cards)
+            // Update card's Mod to reflect external-only state after drag-drop.
+            // Preserve existing Nexus/snapshot URLs if the card already has them —
+            // only fall back to the Discord channel when there's no better download URL.
             if (isNamedMod)
             {
-                targetCard.Mod = new GameMod
+                var existingNexus    = targetCard.Mod?.NexusUrl ?? targetCard.NexusUrl;
+                var existingSnapshot = targetCard.Mod?.SnapshotUrl;
+
+                if (!string.IsNullOrEmpty(existingSnapshot))
                 {
-                    Name       = gameName,
-                    Status     = "💬",
-                    DiscordUrl = "https://discord.gg/gF4GRJWZ2A",
-                };
-                targetCard.IsExternalOnly = true;
-                targetCard.ExternalUrl = "https://discord.gg/gF4GRJWZ2A";
-                targetCard.ExternalLabel = "Download from Discord";  // ExternalDisplayLabel does the Replace("Download", "Redownload")
+                    // Card has a snapshot URL — keep the existing mod, just mark installed
+                    // (no ExternalOnly needed — install button will show Reinstall)
+                }
+                else if (!string.IsNullOrEmpty(existingNexus))
+                {
+                    // Nexus-hosted mod — preserve the Nexus URL
+                    targetCard.Mod = new GameMod
+                    {
+                        Name     = gameName,
+                        Status   = "💬",
+                        NexusUrl = existingNexus,
+                    };
+                    targetCard.IsExternalOnly = true;
+                    targetCard.ExternalUrl    = existingNexus;
+                    targetCard.ExternalLabel  = "Download from Nexus Mods";
+                }
+                else
+                {
+                    // No known URL — fall back to Discord channel
+                    targetCard.Mod = new GameMod
+                    {
+                        Name       = gameName,
+                        Status     = "💬",
+                        DiscordUrl = "https://discord.gg/gF4GRJWZ2A",
+                    };
+                    targetCard.IsExternalOnly = true;
+                    targetCard.ExternalUrl    = "https://discord.gg/gF4GRJWZ2A";
+                    targetCard.ExternalLabel  = "Download from Discord";
+                }
             }
 
             // Update card status
             targetCard.InstalledRecord = installRecord;
             targetCard.Status = GameStatus.Installed;
-            targetCard.InstalledAddonFileName = addonFileName;
-            targetCard.RdxInstalledVersion = AuxInstallService.ReadInstalledVersion(addonDeployPath, addonFileName);
+            targetCard.InstalledAddonFileName = effectiveAddonFileName;
+            targetCard.RdxInstalledVersion = AuxInstallService.ReadInstalledVersion(addonDeployPath, effectiveAddonFileName);
             targetCard.NotifyAll();
             _window.ViewModel.SaveLibraryPublic();
 
@@ -432,9 +640,9 @@ public partial class DragDropHandler
 
             var successDialog = new ContentDialog
             {
-                Title = "✅ Addon Installed",
-                Content = $"{addonFileName} has been installed for {gameName}.",
-                CloseButtonText = "OK",
+                Title = "✅ " + L("Addon Installed"),
+                Content = L("{0} has been installed for {1}.", addonFileName, gameName),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -445,9 +653,9 @@ public partial class DragDropHandler
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedAddon] Install failed — {ex.Message}");
             var errDialog = new ContentDialog
             {
-                Title = "❌ Install Failed",
-                Content = $"Failed to install addon: {ex.Message}",
-                CloseButtonText = "OK",
+                Title = "❌ " + L("Install Failed"),
+                Content = L("Failed to install addon: {0}", ex.Message),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -459,6 +667,39 @@ public partial class DragDropHandler
     /// Processes a URL dropped onto the window. Validates the URL, downloads the addon
     /// to the cache, PE-validates it, then routes to ProcessDroppedAddon.
     /// </summary>
+    /// <summary>
+    /// A dropped archive turned out to be an OptiScaler build: name it and add it as a custom build
+    /// (Settings › Components › Custom OptiScaler builds).
+    /// </summary>
+    private async Task<bool> OfferCustomOptiScalerBuildAsync(string archivePath, string archiveName, string? sourceUrl)
+    {
+        var name = await OsCustomBuildDialogs.AskNameAsync(_window.Content.XamlRoot, L("Add custom OptiScaler build?"),
+            OsCustomBuildService.SuggestName(sourceUrl ?? archivePath),
+            intro: L("{0} contains an OptiScaler build. Add it to your custom OptiScaler builds? "
+                 + "You can then pick it in a game's OptiScaler settings. RHI never updates custom builds. Only add builds from people you trust.", archiveName));
+        if (name == null) return false;
+        _window.ShowStatusBarMessage(L("Adding custom OptiScaler build {0}...", name), TimeSpan.FromSeconds(30));
+        var result = await Task.Run(() => OsCustomBuildService.ImportAsync(archivePath, name, null, null, _window.LifetimeToken,
+            originLabel: sourceUrl != null ? new Uri(sourceUrl).GetLeftPart(UriPartial.Path) : archiveName));
+        var done = new ContentDialog
+        {
+            Title = result.Build != null ? L("Custom OptiScaler build added") : L("Couldn't add it"),
+            Content = new TextBlock
+            {
+                Text = result.Build != null
+                    ? L("Added {0}. Pick it in a game's OptiScaler settings (Version), or as the Default version in Settings › Components.", result.Build.Label)
+                      + (result.Note != null ? Environment.NewLine + Environment.NewLine + result.Note : "")
+                    : result.Error ?? L("Something went wrong."),
+                TextWrapping = TextWrapping.Wrap,
+            },
+            CloseButtonText = L("OK"),
+            XamlRoot = _window.Content.XamlRoot,
+        };
+        _window.ShowStatusBarMessage(result.Build != null ? L("Added custom OptiScaler build {0}", result.Build.Name) : L("Couldn't add the OptiScaler build"), TimeSpan.FromSeconds(6));
+        await DialogService.ShowSafeAsync(done);
+        return result.Build != null;
+    }
+
     public async Task ProcessDroppedUrl(string url)
     {
         _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Received URL: {url}");
@@ -469,9 +710,9 @@ public partial class DragDropHandler
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Invalid URL: {url}");
             var errDialog = new ContentDialog
             {
-                Title = "❌ Invalid URL",
-                Content = "The dropped URL could not be parsed. Please check the link and try again.",
-                CloseButtonText = "OK",
+                Title = "❌ " + L("Invalid URL"),
+                Content = L("The dropped URL could not be parsed. Please check the link and try again."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -486,9 +727,9 @@ public partial class DragDropHandler
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Could not extract filename from URL: {url}");
             var errDialog = new ContentDialog
             {
-                Title = "❌ Invalid URL",
-                Content = "Could not determine a filename from the dropped URL.",
-                CloseButtonText = "OK",
+                Title = "❌ " + L("Invalid URL"),
+                Content = L("Could not determine a filename from the dropped URL."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -505,9 +746,31 @@ public partial class DragDropHandler
             var lumaTemp = Path.Combine(Path.GetTempPath(), filename);
             try
             {
-                using var http = new HttpClient();
-                var bytes = await http.GetByteArrayAsync(url);
+                _window.ShowStatusBarMessage(L("Downloading {0}...", filename), TimeSpan.FromSeconds(60));
+                byte[] bytes;
+                try { bytes = await s_httpClient.GetByteArrayAsync(url); }
+                catch (HttpRequestException ex)
+                {
+                    // Discord attachment links expire after a while; a fresh copy of the link works again
+                    _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Download failed for '{filename}' — {ex.Message}");
+                    _window.ShowStatusBarMessage(L("Couldn't download {0}", filename), TimeSpan.FromSeconds(6));
+                    await ShowDropMessageAsync(L("Download failed"),
+                        L("Couldn't download {0} ({1}). ", filename, ex.StatusCode is { } code ? $"{(int)code} {code}" : ex.Message)
+                        + L("If it's a Discord attachment, the link may have expired: drag it from Discord again, or save the file and drop that."));
+                    return;
+                }
+                // A zip starts with "PK", a 7z with "7z": anything else is a web page (expired or private link)
+                if (bytes.Length < 2 || !((bytes[0] == 'P' && bytes[1] == 'K') || (bytes[0] == '7' && bytes[1] == 'z')))
+                {
+                    _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] '{filename}' download isn't an archive ({bytes.Length} bytes)");
+                    _window.ShowStatusBarMessage(L("Couldn't download {0}", filename), TimeSpan.FromSeconds(6));
+                    await ShowDropMessageAsync(L("Download failed"),
+                        L("The link didn't give back the archive itself (got a web page instead). If it's a Discord attachment, the link may have "
+                        + "expired: drag it from Discord again, or save the file and drop that."));
+                    return;
+                }
                 await File.WriteAllBytesAsync(lumaTemp, bytes);
+                _window.ShowStatusBarMessage(L("Downloaded {0}", filename), TimeSpan.FromSeconds(4));
 
                 if (IsLumaArchive(lumaTemp))
                 {
@@ -520,30 +783,29 @@ public partial class DragDropHandler
                     if (lumaGames.Count > 0)
                     {
                         var gameNames = lumaGames.Select(c => c.GameName).ToList();
-                        var selectedGame = _window.ViewModel.SelectedGame;
-                        var preSelectIndex = selectedGame != null ? gameNames.IndexOf(selectedGame.GameName) : -1;
+                        var preSelectIndex = FuzzyMatchGameIndex(gameNames, filename);
 
                         var combo = new ComboBox
                         {
                             ItemsSource = gameNames,
-                            SelectedIndex = preSelectIndex >= 0 ? preSelectIndex : 0,
+                            SelectedIndex = preSelectIndex,
                             FontSize = 12,
                             HorizontalAlignment = HorizontalAlignment.Stretch,
                         };
                         var pickerDialog = new ContentDialog
                         {
-                            Title = "Install Luma Mod",
+                            Title = L("Install Luma Mod"),
                             Content = new StackPanel
                             {
                                 Spacing = 8,
                                 Children =
                                 {
-                                    new TextBlock { Text = $"Luma mod detected: {filename}\n\nSelect game to install to:", TextWrapping = TextWrapping.Wrap, FontSize = 12 },
+                                    new TextBlock { Text = L("Luma mod detected: {0}\n\nSelect game to install to:", filename), TextWrapping = TextWrapping.Wrap, FontSize = 12 },
                                     combo,
                                 }
                             },
-                            PrimaryButtonText = "Install",
-                            CloseButtonText = "Cancel",
+                            PrimaryButtonText = L("Install"),
+                            CloseButtonText = L("Cancel"),
                             XamlRoot = _window.Content.XamlRoot,
                             RequestedTheme = ElementTheme.Dark,
                         };
@@ -560,7 +822,7 @@ public partial class DragDropHandler
                 else
                 {
                     // Not a Luma archive — treat as a regular archive (extract for addons)
-                    await ProcessDroppedArchive(lumaTemp);
+                    await ProcessDroppedArchive(lumaTemp, sourceUrl: url);
                 }
             }
             catch (Exception ex)
@@ -569,7 +831,7 @@ public partial class DragDropHandler
             }
             finally
             {
-                try { if (File.Exists(lumaTemp)) File.Delete(lumaTemp); } catch { }
+                try { if (File.Exists(lumaTemp)) File.Delete(lumaTemp); } catch (Exception ex) { CrashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Failed to delete temp file '{lumaTemp}' — {ex.Message}"); }
             }
             return;
         }
@@ -580,9 +842,9 @@ public partial class DragDropHandler
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Unsupported extension '{ext}' for file '{filename}' from URL: {url}");
             var errDialog = new ContentDialog
             {
-                Title = "❌ Unsupported File Type",
-                Content = $"Only .addon64 and .addon32 files are supported.\n\nThe URL points to: {filename}",
-                CloseButtonText = "OK",
+                Title = "❌ " + L("Unsupported File Type"),
+                Content = L("Only .addon64 and .addon32 files are supported.\n\nThe URL points to: {0}", filename),
+                CloseButtonText = L("OK"),
                 XamlRoot = _window.Content.XamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -600,7 +862,7 @@ public partial class DragDropHandler
         // ── Step 4: Show progress dialog and download ─────────────────────────────
         var progressText = new TextBlock
         {
-            Text = $"Downloading {filename}...",
+            Text = L("Downloading {0}...", filename),
             TextWrapping = TextWrapping.Wrap,
             Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
             FontSize = 13,
@@ -615,7 +877,7 @@ public partial class DragDropHandler
         };
         var progressDialog = new ContentDialog
         {
-            Title = "⬇ Downloading Addon",
+            Title = "⬇ " + L("Downloading Addon"),
             Content = new StackPanel
             {
                 Spacing = 12,
@@ -625,30 +887,28 @@ public partial class DragDropHandler
             RequestedTheme = ElementTheme.Dark,
         };
 
-        // Show dialog non-blocking (acquire dialog gate to prevent concurrent dialogs)
-        if (!DialogService.TryAcquireDialogGate())
+        await using var progressSession = await DialogService.ShowProgressAsync(progressDialog);
+        if (progressSession == null)
         {
             CrashReporter.Log("[DragDropHandler.Addon] Skipped progress dialog — another dialog is open");
             return;
         }
-        progressDialog.Closed += (_, _) => DialogService.ReleaseDialogGate();
-        var dialogTask = progressDialog.ShowAsync();
 
         try
         {
             try
             {
-                var response = await s_httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+                using var response = await s_httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
 
                 if (!response.IsSuccessStatusCode)
                 {
                     _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] HTTP {(int)response.StatusCode} for URL: {url}");
-                    progressDialog.Hide();
+                    await progressSession.DisposeAsync();
                     var errDialog = new ContentDialog
                     {
-                        Title = "❌ Download Failed",
-                        Content = $"The server returned HTTP {(int)response.StatusCode}.\n\nURL: {url}",
-                        CloseButtonText = "OK",
+                        Title = "❌ " + L("Download Failed"),
+                        Content = L("The server returned HTTP {0}.\n\nURL: {1}", (int)response.StatusCode, url),
+                        CloseButtonText = L("OK"),
                         XamlRoot = _window.Content.XamlRoot,
                         RequestedTheme = ElementTheme.Dark,
                     };
@@ -680,14 +940,14 @@ public partial class DragDropHandler
                             _window.DispatcherQueue.TryEnqueue(() =>
                             {
                                 progressBar.Value = pct;
-                                progressText.Text = $"Downloading {filename}... {downloaded / 1024} KB ({pct:F0}%)";
+                                progressText.Text = L("Downloading {0}... {1} KB ({2:F0}%)", filename, downloaded / 1024, pct);
                             });
                         }
                         else
                         {
                             _window.DispatcherQueue.TryEnqueue(() =>
                             {
-                                progressText.Text = $"Downloading {filename}... {downloaded / 1024} KB";
+                                progressText.Text = L("Downloading {0}... {1} KB", filename, downloaded / 1024);
                             });
                         }
                     }
@@ -698,12 +958,12 @@ public partial class DragDropHandler
             catch (HttpRequestException ex)
             {
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Network error downloading '{url}' — {ex.Message}");
-                progressDialog.Hide();
+                await progressSession.DisposeAsync();
                 var errDialog = new ContentDialog
                 {
-                    Title = "❌ Download Failed",
-                    Content = $"A network error occurred while downloading the addon.\n\n{ex.Message}",
-                    CloseButtonText = "OK",
+                    Title = "❌ " + L("Download Failed"),
+                    Content = L("A network error occurred while downloading the addon.\n\n{0}", ex.Message),
+                    CloseButtonText = L("OK"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
@@ -713,12 +973,12 @@ public partial class DragDropHandler
             catch (TaskCanceledException ex)
             {
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Download timed out for '{url}' — {ex.Message}");
-                progressDialog.Hide();
+                await progressSession.DisposeAsync();
                 var errDialog = new ContentDialog
                 {
-                    Title = "❌ Download Timed Out",
-                    Content = "The download timed out. Please check your connection and try again.",
-                    CloseButtonText = "OK",
+                    Title = "❌ " + L("Download Timed Out"),
+                    Content = L("The download timed out. Please check your connection and try again."),
+                    CloseButtonText = L("OK"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
@@ -735,13 +995,13 @@ public partial class DragDropHandler
             if (!HasPeSignature(cachePath))
             {
                 _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Downloaded file '{filename}' is not a valid PE binary — deleting");
-                try { File.Delete(cachePath); } catch { }
-                progressDialog.Hide();
+                try { File.Delete(cachePath); } catch (Exception ex) { CrashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] Failed to delete cache file '{cachePath}' — {ex.Message}"); }
+                await progressSession.DisposeAsync();
                 var errDialog = new ContentDialog
                 {
-                    Title = "❌ Invalid Addon File",
-                    Content = "The downloaded file is not a valid addon binary. The server may have returned an error page.",
-                    CloseButtonText = "OK",
+                    Title = "❌ " + L("Invalid Addon File"),
+                    Content = L("The downloaded file is not a valid addon binary. The server may have returned an error page."),
+                    CloseButtonText = L("OK"),
                     XamlRoot = _window.Content.XamlRoot,
                     RequestedTheme = ElementTheme.Dark,
                 };
@@ -750,7 +1010,7 @@ public partial class DragDropHandler
             }
 
             // ── Step 7: Dismiss progress and route to existing install flow ───────
-            progressDialog.Hide();
+            await progressSession.DisposeAsync();
             _crashReporter.Log($"[DragDropHandler.ProcessDroppedUrl] PE validation passed for '{filename}', routing to ProcessDroppedAddon");
             await ProcessDroppedAddon(cachePath);
         }

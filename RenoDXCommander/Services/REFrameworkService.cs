@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text.Json;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -13,9 +14,10 @@ public class REFrameworkService : IREFrameworkService
 {
     // ── Constants ──────────────────────────────────────────────────────────────────
 
-    private const string DllFileName = "dinput8.dll";
+    public const string DllFileName = "dinput8.dll";
     private const string DownloadBaseUrl = "https://github.com/praydog/REFramework-nightly/releases/latest/download/";
-    private const string ReleasesApiUrl = "https://api.github.com/repos/praydog/REFramework-nightly/releases";
+    private const string LatestReleasePageUrl = "https://github.com/praydog/REFramework-nightly/releases/latest";
+    private const string ReleasesApiUrl ="https://api.github.com/repos/praydog/REFramework-nightly/releases";
 
     /// <summary>
     /// Maps game names to their RE Framework nightly ZIP filename.
@@ -35,22 +37,22 @@ public class REFrameworkService : IREFrameworkService
 
     private static readonly string CacheDir = Path.Combine(DownloadPaths.Root, "reframework");
 
-    private static readonly string DbPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reframework_installed.json");
+    private static readonly string DbPath = RhiPaths.Combine("reframework_installed.json");
 
     // ── State ─────────────────────────────────────────────────────────────────────
 
     private readonly HttpClient _http;
-    private readonly GitHubETagCache _etagCache;
+    private readonly IGitHubReleaseClient _releases;
 
     /// <summary>Session-level cache for the latest release tag to avoid repeated API calls.</summary>
     private string? _cachedLatestVersion;
+    /// <summary>When the cached tag was looked up. It is reused for 5 minutes only, so RHI sitting in the tray still sees new releases.</summary>
+    private DateTime _cachedLatestAtUtc;
 
-    public REFrameworkService(HttpClient http, GitHubETagCache etagCache)
+    public REFrameworkService(HttpClient http, IGitHubReleaseClient releases)
     {
         _http = http;
-        _etagCache = etagCache;
+        _releases = releases;
     }
 
     // ── InstallAsync ──────────────────────────────────────────────────────────────
@@ -72,7 +74,7 @@ public class REFrameworkService : IREFrameworkService
         try
         {
             // ── Download game-specific ZIP ────────────────────────────────────
-            progress?.Report(("Downloading RE Framework...", 10));
+            progress?.Report((L("Downloading RE Framework..."), 10));
             CrashReporter.Log($"[REFrameworkService.InstallAsync] Downloading {downloadUrl}");
 
             using var response = await _http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
@@ -82,8 +84,10 @@ public class REFrameworkService : IREFrameworkService
             {
                 await response.Content.CopyToAsync(fs);
             }
+            var zipSize = new FileInfo(zipPath).Length;
+            CrashReporter.Log($"[REFrameworkService.InstallAsync] Downloaded {zipName} ({zipSize:N0} bytes)");
 
-            progress?.Report(("Extracting dinput8.dll...", 50));
+            progress?.Report((L("Extracting dinput8.dll..."), 50));
 
             // ── Extract dinput8.dll from ZIP ──────────────────────────────────
             ExtractDllFromZip(zipPath, cachedDll);
@@ -96,13 +100,22 @@ public class REFrameworkService : IREFrameworkService
             }
 
             // ── Copy cached DLL to game directory ─────────────────────────────
-            progress?.Report(("Installing dinput8.dll...", 80));
+            progress?.Report((L("Installing dinput8.dll..."), 80));
+            AuxInstallService.SentinelBackup(destPath);
             File.Copy(cachedDll, destPath, overwrite: true);
 
             // ── Fetch version tag ─────────────────────────────────────────────
             var version = await GetLatestVersionAsync() ?? "unknown";
+            CrashReporter.Log($"[REFrameworkService.InstallAsync] Installed RE Framework build {version} ({zipName} {zipSize:N0} bytes, {DllFileName} {new FileInfo(destPath).Length:N0} bytes) for '{gameName}' in '{installPath}'");
 
-            progress?.Report(("RE Framework installed!", 100));
+            progress?.Report((L("RE Framework installed!"), 100));
+
+            // ── Update History (an install over an older build; first installs aren't updates) ──
+            var previousVersion = LoadRecords().FirstOrDefault(r =>
+                r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase))?.InstalledVersion;
+            // One name for every game, so the log's dedupe keeps one entry per build during Update All
+            UpdateHistory.Record("RE Framework", "RE Framework", previousVersion, version);
 
             // ── Persist install record ────────────────────────────────────────
             var record = new REFrameworkInstalledRecord
@@ -170,30 +183,41 @@ public class REFrameworkService : IREFrameworkService
 
     public async Task<string?> GetLatestVersionAsync()
     {
-        // Return session-cached value if available
-        if (_cachedLatestVersion != null)
+        // Reuse a recent lookup (the check and the install in one pass share it)
+        if (_cachedLatestVersion != null && DateTime.UtcNow - _cachedLatestAtUtc < TimeSpan.FromMinutes(5))
             return _cachedLatestVersion;
+
+        // The web page redirect costs no API quota (60/hour without a token) and is the same
+        // release the zip downloads from. When rate limited, the API below only returns the
+        // stale cached list, which left users stuck on an old build.
+        var fromRedirect = await GetLatestVersionFromRedirectAsync().ConfigureAwait(false);
+        if (fromRedirect != null)
+        {
+            _cachedLatestVersion = fromRedirect;
+            _cachedLatestAtUtc = DateTime.UtcNow;
+            CrashReporter.Log($"[REFrameworkService.GetLatestVersionAsync] Latest tag (web): {_cachedLatestVersion}");
+            return _cachedLatestVersion;
+        }
 
         try
         {
             CrashReporter.Log("[REFrameworkService.GetLatestVersionAsync] Fetching latest release tag");
 
             // Use the /releases endpoint and pick the first (latest) release
-            var json = await _etagCache.GetWithETagAsync(_http, ReleasesApiUrl).ConfigureAwait(false);
-            if (json == null)
+            var releases = await _releases.GetReleasesAsync(ReleasesApiUrl).ConfigureAwait(false);
+            if (releases == null)
             {
                 CrashReporter.Log("[REFrameworkService.GetLatestVersionAsync] GitHub API returned error");
                 return null;
             }
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
 
-            if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0)
+            if (releases.Count > 0)
             {
-                var first = root[0];
-                if (first.TryGetProperty("tag_name", out var tagProp))
+                var first = releases[0];
+                if (first.Tag.Length > 0)
                 {
-                    _cachedLatestVersion = ExtractVersionNumber(tagProp.GetString());
+                    _cachedLatestVersion = ExtractVersionNumber(first.Tag);
+                    _cachedLatestAtUtc = DateTime.UtcNow;
                     CrashReporter.Log($"[REFrameworkService.GetLatestVersionAsync] Latest tag: {_cachedLatestVersion}");
                     return _cachedLatestVersion;
                 }
@@ -205,6 +229,36 @@ public class REFrameworkService : IREFrameworkService
         catch (Exception ex)
         {
             CrashReporter.Log($"[REFrameworkService.GetLatestVersionAsync] Failed — {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads the latest tag from where github.com/.../releases/latest redirects
+    /// (…/releases/tag/nightly-01438-…). Returns null if that fails.
+    /// </summary>
+    private async Task<string?> GetLatestVersionFromRedirectAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var request = new HttpRequestMessage(HttpMethod.Head, LatestReleasePageUrl);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            var finalUrl = response.RequestMessage?.RequestUri?.AbsolutePath ?? "";
+            const string marker = "/releases/tag/";
+            var idx = finalUrl.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (!response.IsSuccessStatusCode || idx < 0)
+            {
+                CrashReporter.Log($"[REFrameworkService.GetLatestVersionFromRedirectAsync] No tag in redirect (HTTP {(int)response.StatusCode}, '{finalUrl}')");
+                return null;
+            }
+            var tag = Uri.UnescapeDataString(finalUrl[(idx + marker.Length)..].Trim('/'));
+            var version = ExtractVersionNumber(tag);
+            return string.IsNullOrEmpty(version) || !version.All(char.IsDigit) ? null : version;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            CrashReporter.Log($"[REFrameworkService.GetLatestVersionFromRedirectAsync] Failed — {ex.Message}");
             return null;
         }
     }
@@ -233,7 +287,8 @@ public class REFrameworkService : IREFrameworkService
         if (latest == null) return false;
 
         // Simple string comparison — nightly tags are monotonically increasing numbers
-        return !string.Equals(installedVersion, latest, StringComparison.OrdinalIgnoreCase);
+        return !string.Equals(installedVersion, latest, StringComparison.OrdinalIgnoreCase)
+            && !PulledReleases.Holds("RE Framework", installedVersion, latest);
     }
 
     // ── Uninstall ─────────────────────────────────────────────────────────────────
@@ -241,11 +296,7 @@ public class REFrameworkService : IREFrameworkService
     public void Uninstall(string gameName, string installPath)
     {
         var dllPath = Path.Combine(installPath, DllFileName);
-        if (File.Exists(dllPath))
-        {
-            File.Delete(dllPath);
-            CrashReporter.Log($"[REFrameworkService.Uninstall] Deleted {DllFileName} from {installPath}");
-        }
+        AuxInstallService.SentinelRestore(dllPath);
 
         RemoveRecord(gameName, installPath);
     }
@@ -272,7 +323,7 @@ public class REFrameworkService : IREFrameworkService
             Directory.CreateDirectory(tempDir);
 
             // ── Download outer ZIP from nightly.link ──────────────────────────
-            progress?.Report(("Downloading PD-Upscaler REFramework...", 10));
+            progress?.Report((L("Downloading PD-Upscaler REFramework..."), 10));
             CrashReporter.Log($"[REFrameworkService.InstallPdUpscalerAsync] Downloading {downloadUrl}");
 
             var outerZipPath = Path.Combine(tempDir, $"{artifactName}_outer.zip");
@@ -283,7 +334,7 @@ public class REFrameworkService : IREFrameworkService
                 await response.Content.CopyToAsync(fs);
             }
 
-            progress?.Report(("Extracting PD-Upscaler REFramework...", 40));
+            progress?.Report((L("Extracting PD-Upscaler REFramework..."), 40));
 
             // ── Extract outer ZIP → inner {artifactName}.zip ──────────────────
             var outerExtractDir = Path.Combine(tempDir, "outer");
@@ -307,7 +358,7 @@ public class REFrameworkService : IREFrameworkService
                 throw new FileNotFoundException(
                     $"{DllFileName} not found inside pd-upscaler inner ZIP for {artifactName}");
 
-            progress?.Report(("Backing up standard REFramework...", 60));
+            progress?.Report((L("Backing up standard REFramework..."), 60));
 
             // ── Back up existing standard dinput8.dll ─────────────────────────
             if (File.Exists(destDll) && !File.Exists(backupPath))
@@ -317,33 +368,36 @@ public class REFrameworkService : IREFrameworkService
             }
 
             // ── Copy pd-upscaler DLL to game folder ──────────────────────────
-            progress?.Report(("Installing PD-Upscaler REFramework...", 80));
+            progress?.Report((L("Installing PD-Upscaler REFramework..."), 80));
             File.Copy(extractedDll, destDll, overwrite: true);
 
             // ── Update install record with PD-Upscaler version ───────────────
-            var records = LoadRecords();
-            var existing = records.FirstOrDefault(r =>
-                r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
-                r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
+            lock (SafeJsonFile.LockFor(DbPath))
+            {
+                var records = LoadRecords();
+                var existing = records.FirstOrDefault(r =>
+                    r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
+                    r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
 
-            if (existing != null)
-            {
-                existing.InstalledVersion = "PD-Upscaler";
-                existing.InstalledAt = DateTime.UtcNow;
-                SaveRecords(records);
-            }
-            else
-            {
-                SaveRecord(new REFrameworkInstalledRecord
+                if (existing != null)
                 {
-                    GameName = gameName,
-                    InstallPath = installPath,
-                    InstalledVersion = "PD-Upscaler",
-                    InstalledAt = DateTime.UtcNow,
-                });
+                    existing.InstalledVersion = "PD-Upscaler";
+                    existing.InstalledAt = DateTime.UtcNow;
+                    SaveRecords(records);
+                }
+                else
+                {
+                    SaveRecord(new REFrameworkInstalledRecord
+                    {
+                        GameName = gameName,
+                        InstallPath = installPath,
+                        InstalledVersion = "PD-Upscaler",
+                        InstalledAt = DateTime.UtcNow,
+                    });
+                }
             }
 
-            progress?.Report(("PD-Upscaler REFramework installed!", 100));
+            progress?.Report((L("PD-Upscaler REFramework installed!"), 100));
             CrashReporter.Log($"[REFrameworkService.InstallPdUpscalerAsync] PD-Upscaler installed for '{gameName}'");
         }
         catch (Exception ex)
@@ -383,17 +437,20 @@ public class REFrameworkService : IREFrameworkService
             File.Move(backupPath, dllPath);
 
             // Restore the version in the install record
-            var records = LoadRecords();
-            var existing = records.FirstOrDefault(r =>
-                r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
-                r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
-
-            if (existing != null)
+            lock (SafeJsonFile.LockFor(DbPath))
             {
-                // Restore to the cached latest version, or "unknown" if unavailable
-                existing.InstalledVersion = _cachedLatestVersion ?? "unknown";
-                existing.InstalledAt = DateTime.UtcNow;
-                SaveRecords(records);
+                var records = LoadRecords();
+                var existing = records.FirstOrDefault(r =>
+                    r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
+                    r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
+
+                if (existing != null)
+                {
+                    // Restore to the cached latest version, or "unknown" if unavailable
+                    existing.InstalledVersion = _cachedLatestVersion ?? "unknown";
+                    existing.InstalledAt = DateTime.UtcNow;
+                    SaveRecords(records);
+                }
             }
 
             CrashReporter.Log($"[REFrameworkService.RestoreStandardREFramework] Restored standard {DllFileName} for '{gameName}'");
@@ -408,45 +465,103 @@ public class REFrameworkService : IREFrameworkService
 
     public List<REFrameworkInstalledRecord> GetRecords() => LoadRecords();
 
-    private List<REFrameworkInstalledRecord> LoadRecords()
+    /// <summary>
+    /// Updates the InstalledVersion on all non-PD-Upscaler records to the given version
+    /// and persists to disk. Called after a version check confirms a newer tag is live
+    /// so that subsequent Refreshes show the correct build number.
+    /// </summary>
+    public void SyncInstalledVersion(string version)
     {
         try
         {
-            if (!File.Exists(DbPath)) return new();
-            return JsonSerializer.Deserialize<List<REFrameworkInstalledRecord>>(
-                File.ReadAllText(DbPath)) ?? new();
+            lock (SafeJsonFile.LockFor(DbPath))
+            {
+                var records = LoadRecords();
+                bool changed = false;
+                foreach (var r in records)
+                {
+                    if (!string.Equals(r.InstalledVersion, "PD-Upscaler", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(r.InstalledVersion, version, StringComparison.OrdinalIgnoreCase))
+                    {
+                        r.InstalledVersion = version;
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    SaveRecords(records);
+                    CrashReporter.Log($"[REFrameworkService.SyncInstalledVersion] Updated all records to {version}");
+                }
+            }
         }
         catch (Exception ex)
         {
-            CrashReporter.Log($"[REFrameworkService.LoadRecords] Failed — {ex.Message}");
-            return new();
+            CrashReporter.Log($"[REFrameworkService.SyncInstalledVersion] Failed — {ex.Message}");
         }
     }
 
-    private void SaveRecords(List<REFrameworkInstalledRecord> records)
+    /// <inheritdoc/>
+    public int RenameRecords(string oldName, string newName, string? installPath = null)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
-        var json = JsonSerializer.Serialize(records,
-            new JsonSerializerOptions { WriteIndented = true });
-        FileHelper.WriteAllTextWithRetry(DbPath, json, "REFrameworkService.SaveRecords");
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadRecords();
+            int n = RecordRename.Apply(db, oldName, newName, installPath, r => r.GameName, (r, v) => r.GameName = v, r => r.InstallPath,
+                (a, b) => RecordRename.SamePath(a.InstallPath, b.InstallPath));
+            if (n > 0) { SaveRecords(db); CrashReporter.Log($"[REFrameworkService.RenameRecords] '{oldName}' → '{newName}': {n} record(s)"); }
+            return n;
+        }
     }
+
+    /// <inheritdoc/>
+    public int RepointRecords(string gameName, string oldPath, string newPath)
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadRecords();
+            int changed = 0;
+            foreach (var r in db.Where(r => r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+                                         && r.InstallPath.Equals(oldPath, StringComparison.OrdinalIgnoreCase)
+                                         ).ToList())
+            {
+                bool newExists = db.Any(o => o != r && o.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) && o.InstallPath.Equals(newPath, StringComparison.OrdinalIgnoreCase));
+                if (newExists) db.Remove(r); else r.InstallPath = newPath;
+                changed++;
+                CrashReporter.Log($"[REFrameworkService.RepointRecords] '{gameName}': {(newExists ? "dropped old record (new folder has one)" : "moved")} '{oldPath}' → '{newPath}'");
+            }
+            if (changed > 0) SaveRecords(db);
+            return changed;
+        }
+    }
+
+    // SafeJsonFile: atomic write + .bak, corrupt-file recovery, no save over an unreadable file.
+    private List<REFrameworkInstalledRecord> LoadRecords() => SafeJsonFile.ReadList<REFrameworkInstalledRecord>(DbPath);
+
+    private void SaveRecords(List<REFrameworkInstalledRecord> records) =>
+        SafeJsonFile.Write(DbPath, records, "REFrameworkService.SaveRecords", SafeJsonFile.Indented);
 
     private void SaveRecord(REFrameworkInstalledRecord record)
     {
-        var records = LoadRecords();
-        var i = records.FindIndex(r =>
-            r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
-            r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
-        if (i >= 0) records[i] = record; else records.Add(record);
-        SaveRecords(records);
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var records = LoadRecords();
+            var i = records.FindIndex(r =>
+                r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0) records[i] = record; else records.Add(record);
+            SaveRecords(records);
+        }
     }
 
-    private void RemoveRecord(string gameName, string installPath)
+    public void RemoveRecord(string gameName, string installPath)
     {
-        var records = LoadRecords();
-        records.RemoveAll(r =>
-            r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
-            r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
-        SaveRecords(records);
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var records = LoadRecords();
+            records.RemoveAll(r =>
+                r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(installPath, StringComparison.OrdinalIgnoreCase));
+            SaveRecords(records);
+        }
     }
 }

@@ -1,130 +1,337 @@
-﻿// DetailPanelBuilder.Overrides.NvidiaProfile.cs — Nvidia Profile Overrides header + DLSS/Streamline section.
+// DetailPanelBuilder.Overrides.NvidiaProfile.cs — DLSS / Streamline section (independent panel).
 
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
 
 public partial class DetailPanelBuilder
 {
-    private void BuildNvidiaProfileSection(GameCardViewModel card, string capturedName)
+    internal void BuildNvidiaProfileSection(GameCardViewModel card, string capturedName)
     {
         // ══════════════════════════════════════════════════════════════════════
-        // Nvidia Profile Overrides — separate section below Overrides
-        // DLSS / Streamline / ReBAR + future additions
+        // DLSS / Streamline — independent collapsible section
         // ══════════════════════════════════════════════════════════════════════
-        _window.NvidiaProfilePanel.Children.Clear();
-        var nvidiaHeaderText = "Nvidia Profile Overrides";
+
+        _window.NvidiaProfileDlssPanel.Children.Clear();
+
+        // ── Collapsible header ────────────────────────────────────────────────
+        const string nvSectionKey = "NvidiaProfileDlss";
+        bool nvCollapsed = Layout.IsCollapsed(nvSectionKey);
+
         var driverVer = _dlssPresetService.DriverVersionString;
-        if (!string.IsNullOrEmpty(driverVer))
-            nvidiaHeaderText += $" — Driver {driverVer}";
-        _window.NvidiaProfilePanel.Children.Add(new TextBlock
+        var headerText = "DLSS / Streamline";
+
+        var nvArrow = new TextBlock
         {
-            Text = nvidiaHeaderText,
-            FontSize = 13,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            Text              = nvCollapsed ? "▶" : "▼",
+            FontSize          = 10,
+            Foreground        = UIFactory.Brush(ResourceKeys.TextTertiaryBrush),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin            = new Thickness(0, 0, 6, 0),
+        };
+        var nvTitle = new TextBlock
+        {
+            Text              = headerText,
+            FontSize          = 13,
+            FontWeight        = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground        = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var nvHeaderRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
+        ToolTipService.SetToolTip(nvArrow, SectionHeaderTooltip);
+        ToolTipService.SetToolTip(nvTitle, SectionHeaderTooltip);
+        nvHeaderRow.Children.Add(MakeDragHandle(_window.NvidiaProfileDlssContainer));
+        nvHeaderRow.Children.Add(nvArrow);
+        nvHeaderRow.Children.Add(nvTitle);
+        _window.NvidiaProfileDlssPanel.Children.Add(nvHeaderRow);
+        Layout.RegisterHeader(nvSectionKey, nvHeaderRow);
+
+        var nvBody = new StackPanel { Spacing = 6, Visibility = nvCollapsed ? Visibility.Collapsed : Visibility.Visible };
+        _window.NvidiaProfileDlssPanel.Children.Add(nvBody);
+
+        nvHeaderRow.PointerEntered += (s, e) => nvTitle.Foreground = UIFactory.Brush(ResourceKeys.AccentTealBrush);
+        nvHeaderRow.PointerExited  += (s, e) => nvTitle.Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush);
+        var nvHandCursor  = HandCursor;
+        var nvArrowCursor = ArrowCursor;
+        var nvCursorProp  = DetailPanelBuilder.CursorProp;
+        nvHeaderRow.PointerEntered += (s, e) => nvCursorProp?.SetValue(nvHeaderRow, nvHandCursor);
+        nvHeaderRow.PointerExited  += (s, e) => nvCursorProp?.SetValue(nvHeaderRow, nvArrowCursor);
+
+        nvHeaderRow.PointerPressed += (s, e) =>
+        {
+            bool nowCollapsed = nvBody.Visibility == Visibility.Visible;
+            nvBody.Visibility = nowCollapsed ? Visibility.Collapsed : Visibility.Visible;
+            nvArrow.Text = nowCollapsed ? "▶" : "▼";
+            // Show/hide summary TextBlock at index 3 (appended by BuildNvidiaProfileBody)
+            if (_nvHeaderRow != null && _nvHeaderRow.Children.Count > 3
+                && _nvHeaderRow.Children[3] is TextBlock nvSummaryTb)
+                nvSummaryTb.Visibility = nowCollapsed ? Visibility.Visible : Visibility.Collapsed;
+            Layout.SetCollapsed(nvSectionKey, nowCollapsed);
+        };
+
+        // Store header row so BuildNvidiaProfileBody can append/update the summary
+        _nvHeaderRow = nvHeaderRow;
+
+        // Capture card state before the background scan
+        var gameName    = card.GameName;
+        var installPath = card.InstallPath ?? "";
+        var gameSource  = card.Source ?? "";
+        var hasAnyDlss  = card.HasAnyDlssStreamline;
+        var hasDlss     = card.HasDlss;
+        var hasDlssd    = card.HasDlssd;
+        var hasDlssg    = card.HasDlssg;
+        var hasStreamline = card.HasStreamline;
+        var hasDlssnr   = card.HasDlssnr;
+        var capturedCard = card;
+
+        // Dedicated slot for the DLSS rows (atomic swap)
+        var dlssContainer = new StackPanel { Spacing = nvBody.Spacing };
+        nvBody.Children.Add(dlssContainer);
+
+        // Fetch NVAPI/preset values off the UI thread, then build body on dispatcher
+        var scanToken = _panelScanCts.Token;
+        _ = Task.Run(async () =>
+        {
+            if (_window.ViewModel.SelectedGame?.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) != true
+                || _window.ViewModel.SelectedGame?.Source != gameSource)
+                return;
+
+            CrashReporter.Log($"[BuildNvidiaProfileSection] Waiting for semaphore: '{gameName}'");
+            try { await _panelScanSemaphore.WaitAsync(scanToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) { CrashReporter.Log($"[BuildNvidiaProfileSection] Semaphore cancelled: '{gameName}'"); return; }
+            CrashReporter.Log($"[BuildNvidiaProfileSection] Semaphore acquired, reading NVAPI: '{gameName}'");
+            DlssProfileData? dlssData = null;
+            try
+            {
+                if (hasAnyDlss && _dlssPresetService.IsSupported)
+                {
+                    var svc = _dlssPresetService;
+                    using var scanCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                    var scanCt = scanCts.Token;
+                    var nvapiTask = Task.Run(() =>
+                    {
+                        svc.PrimeProfileCache(gameName, installPath, scanCt);
+                        return new DlssProfileData(
+                            SrDriverOverride: svc.IsSrDriverOverrideActive(gameName, installPath),
+                            RrDriverOverride: svc.IsRrDriverOverrideActive(gameName, installPath),
+                            FgDriverOverride: svc.IsFgDriverOverrideActive(gameName, installPath),
+                            NrDriverOverride: FeatureFlags.DlssNr && svc.IsNrDriverOverrideActive(gameName, installPath),
+                            SrPreset:         hasDlss  ? svc.GetSrPreset(gameName, installPath)  : 0u,
+                            RrPreset:         hasDlssd ? svc.GetRrPreset(gameName, installPath)  : 0u,
+                            FgPreset:         hasDlssg ? svc.GetFgPreset(gameName, installPath)  : 0u,
+                            NrPreset:         hasDlssnr && FeatureFlags.DlssNr ? svc.GetNrPreset(gameName, installPath) : 0u,
+                            SrRenderScale:    hasDlss  ? svc.GetSrRenderScale(gameName, installPath) : 0u,
+                            RrRenderScale:    hasDlssd ? svc.GetRrRenderScale(gameName, installPath) : 0u,
+                            MfgMode:          hasDlssg ? svc.GetMfgMode(gameName, installPath)   : 0u);
+                    }, scanCt);
+                    using var delayCts = new CancellationTokenSource();
+                    var delayTask = Task.Delay(5000, delayCts.Token);
+                    var completed = await Task.WhenAny(nvapiTask, delayTask).ConfigureAwait(false);
+                    delayCts.Cancel();
+                    if (completed == nvapiTask)
+                        dlssData = await nvapiTask.ConfigureAwait(false);
+                    else
+                        CrashReporter.Log($"[BuildNvidiaProfileSection] NVAPI reads timed out for '{gameName}' — using defaults");
+                }
+            }
+            finally
+            {
+                CrashReporter.Log($"[BuildNvidiaProfileSection] Semaphore releasing: '{gameName}'");
+                _panelScanSemaphore.Release();
+            }
+
+            _window.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (scanToken.IsCancellationRequested) return;
+                if (_window.SettingsPanel.Visibility == Microsoft.UI.Xaml.Visibility.Visible || DialogService.IsDialogOpen) return;
+
+                var current = _window.ViewModel.SelectedGame;
+                if (current == null || !current.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+                    || current.Source != gameSource)
+                    return;
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody({gameName})");
+                CrashReporter.Log($"[BuildNvidiaProfileBody] Starting UI build for '{gameName}' hasDlss={hasDlss} hasDlssd={hasDlssd} hasDlssg={hasDlssg} hasDlssnr={hasDlssnr} hasStreamline={hasStreamline}");
+
+                if (dlssData != null)
+                {
+                    capturedCard.CachedSrDriverOverride = dlssData.SrDriverOverride;
+                    capturedCard.CachedRrDriverOverride = dlssData.RrDriverOverride;
+                    capturedCard.CachedFgDriverOverride = dlssData.FgDriverOverride;
+                    capturedCard.CachedNrDriverOverride = dlssData.NrDriverOverride;
+                }
+
+                var tempBody = new StackPanel { Spacing = dlssContainer.Spacing };
+                var dlssAvailW = dlssContainer.ActualWidth > 0 ? dlssContainer.ActualWidth : _window.NvidiaProfileDlssPanel.ActualWidth;
+                BuildNvidiaProfileBody(capturedCard, capturedName, tempBody, dlssData,
+                    hasDlss, hasDlssd, hasDlssg, hasStreamline, hasDlssnr, dlssAvailW);
+                // Tabs (mockup A): the same controls as one card, arranged before it's shown
+                if (Layout.IsTabs) Layout.ArrangeDlss(tempBody);
+                dlssContainer.Children.Clear();
+                dlssContainer.Children.Add(tempBody);
+                sw.Stop();
+                if (sw.ElapsedMilliseconds > 50)
+                    CrashReporter.Log($"[BuildNvidiaProfileBody] SLOW: '{gameName}' took {sw.ElapsedMilliseconds}ms on UI thread");
+            });
         });
+    }
+
+    // Data fetched off the UI thread for the DLSS/SL grid
+    private sealed record DlssProfileData(
+        bool SrDriverOverride, bool RrDriverOverride, bool FgDriverOverride, bool NrDriverOverride,
+        uint SrPreset, uint RrPreset, uint FgPreset, uint NrPreset,
+        uint SrRenderScale, uint RrRenderScale, uint MfgMode);
+
+    private void BuildNvidiaProfileBody(GameCardViewModel card, string capturedName,
+        StackPanel nvBody, DlssProfileData? dlssData,
+        bool hasDlss, bool hasDlssd, bool hasDlssg, bool hasStreamline, bool hasDlssnr,
+        double containerWidth = 0)
+    {
+        // Clear the loading indicator (or any stale content from a previous build pass)
+        nvBody.Children.Clear();
+        CrashReporter.Log($"[BuildNvidiaProfileBody] Body cleared, HasAnyDlssStreamline={card.HasAnyDlssStreamline} for '{card.GameName}'");
 
         if (card.HasAnyDlssStreamline)
         {
             var dlssService = _dlssStreamlineService;
             var presetService = _dlssPresetService;
-            bool hasDlss = card.HasDlss;
-            bool hasDlssd = card.HasDlssd;
-            bool hasDlssg = card.HasDlssg;
-            bool hasStreamline = card.HasStreamline;
+            var capturedGameName = card.GameName;
+            var capturedInstallPath = card.InstallPath ?? "";
+            // Values shown in the header summary (and Spotlight's Tune tile); the preset and render
+            // scale callbacks update them so the summary follows changes made in the panel.
+            var nvSummaryData = dlssData ?? new DlssProfileData(false, false, false, false, 0, 0, 0, 0, 0, 0, 0);
+            void PatchNvSummary(Func<DlssProfileData, DlssProfileData> change)
+            {
+                nvSummaryData = change(nvSummaryData);
+                UpdateNvSummary(card, nvSummaryData);
+            }
+            // hasDlss/hasDlssd/hasDlssg/hasStreamline/hasDlssnr passed as method params
 
             var dlssRowGrid = new Grid { ColumnSpacing = 12 };
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // Use fixed-pixel column widths to avoid the WinUI infinite layout loop
+            // (star columns + StackPanel + ScrollViewer = permanent hang).
+            // NR col may be appended later — we recalculate colW there if needed.
+            const double DlssDivW = 1.0;
+            int dlssInitialCols = 4; // SR, RR, FG, SL (NR added later if dev-unlocked)
+            int dlssInitialDivs = 3;
+            const double DlssColSpacing = 12.0; // dlssRowGrid.ColumnSpacing
+            // Total width consumed: ColumnSpacing between all 7 columns (6 gaps) + 3 divider columns
+            double dlssOverhead = (dlssInitialCols + dlssInitialDivs - 1) * DlssColSpacing + dlssInitialDivs * DlssDivW;
+            double dlssColW = containerWidth > dlssOverhead
+                ? (containerWidth - dlssOverhead) / dlssInitialCols
+                : 160.0;
+
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(dlssColW) }); // 0 SR
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(DlssDivW) });  // 1 div
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(dlssColW) }); // 2 RR
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(DlssDivW) });  // 3 div
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(dlssColW) }); // 4 FG
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(DlssDivW) });  // 5 div
+            dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(dlssColW) }); // 6 SL
             // NR column (dev-only): 2 extra columns added below when DevUnlockService.IsUnlocked
 
             // SR column
             // Disable for DLSS 1.x (not compatible with 2.x+ versions in manifest)
             bool srEnabled = hasDlss && !(card.DlssInstalledVersion?.StartsWith("1.") == true);
-            bool srDriverOverride = presetService.IsSupported && presetService.IsSrDriverOverrideActive(card.GameName, card.InstallPath ?? "");
-            var srCol = BuildDlssColumn("DLSS Super Resolution", srEnabled, dlssService.DlssVersions,
+            bool srDriverOverride = dlssData?.SrDriverOverride == true;
+            var srCol = BuildDlssColumn(N("DLSS Super Resolution"), srEnabled, dlssService.DlssVersions,
                 card.DlssInstalledVersion, DlssPresetService.SrPresets,
-                presetService.IsSupported && srEnabled ? presetService.GetSrPreset(card.GameName, card.InstallPath) : 0u,
+                presetService.IsSupported && srEnabled ? (dlssData?.SrPreset ?? 0u) : 0u,
                 async (version) =>
                 {
                     var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                     if (tc?.DlssDetection?.DlssPath == null) return;
-                    if (version == "Default") dlssService.Restore(tc.DlssDetection.DlssPath);
+                    if (version.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!dlssService.Restore(tc.DlssDetection.DlssPath, tc.InstallPath))
+                            await ShowDlssRestoreRefusedAsync(tc.DlssDetection.DlssPath, tc.InstallPath);
+                    }
                     else if (version == "Custom") await dlssService.SwapDlssCustomAsync(tc.DlssDetection.DlssPath);
                     else await dlssService.SwapDlssAsync(tc.DlssDetection.DlssPath, version);
-                    tc.RefreshDlssVersions(dlssService);
-                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
+                    await Task.Run(() => tc.RefreshDlssVersions(dlssService)); // sync disk I/O — keep off UI thread
+                    _window.DispatcherQueue?.TryEnqueue(() => BuildNvidiaProfileSection(tc, tc.GameName));
                 },
-                (preset) => { presetService.SetSrPreset(card.GameName, card.InstallPath, preset); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
-                currentRenderScale: presetService.IsSupported && srEnabled ? presetService.GetSrRenderScale(card.GameName, card.InstallPath) : 0u,
-                onRenderScaleSelected: (pct) => { presetService.SetSrRenderScale(card.GameName, card.InstallPath, pct); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
+                (preset) => { _ = Task.Run(() => presetService.SetSrPreset(capturedGameName, capturedInstallPath, preset)); PatchNvSummary(d => d with { SrPreset = preset }); },
+                currentRenderScale: presetService.IsSupported && srEnabled ? (dlssData?.SrRenderScale ?? 0u) : 0u,
+                onRenderScaleSelected: (pct) => { _ = Task.Run(() => presetService.SetSrRenderScale(capturedGameName, capturedInstallPath, pct)); PatchNvSummary(d => d with { SrRenderScale = pct }); },
                 originalVersion: card.DlssDetection?.OriginalDlssVersion,
-                driverOverrideActive: srDriverOverride);
+                driverOverrideActive: srDriverOverride,
+                onDriverOverrideToggled: presetService.IsSupported && hasDlss ? (enable) =>
+                {
+                    _ = Task.Run(() => presetService.SetSrDriverOverride(capturedGameName, capturedInstallPath, enable)); } : null);
             Grid.SetColumn(srCol, 0);
             dlssRowGrid.Children.Add(srCol);
-
-            dlssRowGrid.Children.Add(MakeDlssDivider(1));
+            _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody:SR done({capturedGameName})");            dlssRowGrid.Children.Add(MakeDlssDivider(1));
 
             // RR column
-            bool rrDriverOverride = presetService.IsSupported && presetService.IsRrDriverOverrideActive(card.GameName, card.InstallPath ?? "");
-            var rrCol = BuildDlssColumn("Ray Reconstruction", hasDlssd, dlssService.DlssdVersions,
+            bool rrDriverOverride = dlssData?.RrDriverOverride == true;
+            var rrCol = BuildDlssColumn(N("Ray Reconstruction"), hasDlssd, dlssService.DlssdVersions,
                 card.DlssdInstalledVersion, DlssPresetService.RrPresets,
-                presetService.IsSupported && hasDlssd ? presetService.GetRrPreset(card.GameName, card.InstallPath) : 0u,
+                presetService.IsSupported && hasDlssd ? (dlssData?.RrPreset ?? 0u) : 0u,
                 async (version) =>
                 {
                     var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                     if (tc?.DlssDetection?.DlssdPath == null) return;
-                    if (version == "Default") dlssService.Restore(tc.DlssDetection.DlssdPath);
+                    if (version.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!dlssService.Restore(tc.DlssDetection.DlssdPath, tc.InstallPath))
+                            await ShowDlssRestoreRefusedAsync(tc.DlssDetection.DlssdPath, tc.InstallPath);
+                    }
                     else if (version == "Custom") await dlssService.SwapDlssCustomAsync(tc.DlssDetection.DlssdPath);
                     else await dlssService.SwapDlssdAsync(tc.DlssDetection.DlssdPath, version);
-                    tc.RefreshDlssVersions(dlssService);
-                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
+                    await Task.Run(() => tc.RefreshDlssVersions(dlssService)); // sync disk I/O — keep off UI thread
+                    _window.DispatcherQueue?.TryEnqueue(() => BuildNvidiaProfileSection(tc, tc.GameName));
                 },
-                (preset) => { presetService.SetRrPreset(card.GameName, card.InstallPath, preset); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
-                currentRenderScale: presetService.IsSupported && hasDlssd ? presetService.GetRrRenderScale(card.GameName, card.InstallPath) : 0u,
-                onRenderScaleSelected: (pct) => { presetService.SetRrRenderScale(card.GameName, card.InstallPath, pct); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
+                (preset) => { _ = Task.Run(() => presetService.SetRrPreset(capturedGameName, capturedInstallPath, preset)); PatchNvSummary(d => d with { RrPreset = preset }); },
+                currentRenderScale: presetService.IsSupported && hasDlssd ? (dlssData?.RrRenderScale ?? 0u) : 0u,
+                onRenderScaleSelected: (pct) => { _ = Task.Run(() => presetService.SetRrRenderScale(capturedGameName, capturedInstallPath, pct)); PatchNvSummary(d => d with { RrRenderScale = pct }); },
                 originalVersion: card.DlssDetection?.OriginalDlssdVersion,
-                driverOverrideActive: rrDriverOverride);
+                driverOverrideActive: rrDriverOverride,
+                onDriverOverrideToggled: presetService.IsSupported && hasDlssd ? (enable) =>
+                {
+                    _ = Task.Run(() => presetService.SetRrDriverOverride(capturedGameName, capturedInstallPath, enable)); } : null);
             Grid.SetColumn(rrCol, 2);
             dlssRowGrid.Children.Add(rrCol);
-
-            dlssRowGrid.Children.Add(MakeDlssDivider(3));
+            _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody:RR done({capturedGameName})");            dlssRowGrid.Children.Add(MakeDlssDivider(3));
 
             // FG column — no v1.x guard (FG can be updated from v1.0.0 to newer versions)
             bool fgEnabled = hasDlssg;
-            bool fgDriverOverride = presetService.IsSupported && presetService.IsFgDriverOverrideActive(card.GameName, card.InstallPath ?? "");
-            var fgCol = BuildDlssColumn("Frame Generation", fgEnabled, dlssService.DlssgVersions,
+            bool fgDriverOverride = dlssData?.FgDriverOverride == true;
+            var fgCol = BuildDlssColumn(N("Frame Generation"), fgEnabled, dlssService.DlssgVersions,
                 card.DlssgInstalledVersion, DlssPresetService.FgPresets,
-                presetService.IsSupported && fgEnabled ? presetService.GetFgPreset(card.GameName, card.InstallPath) : 0u,
+                presetService.IsSupported && fgEnabled ? (dlssData?.FgPreset ?? 0u) : 0u,
                 async (version) =>
                 {
                     var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                     if (tc?.DlssDetection?.DlssgPath == null) return;
-                    if (version == "Default") dlssService.Restore(tc.DlssDetection.DlssgPath);
+                    if (version.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!dlssService.Restore(tc.DlssDetection.DlssgPath, tc.InstallPath))
+                            await ShowDlssRestoreRefusedAsync(tc.DlssDetection.DlssgPath, tc.InstallPath);
+                    }
                     else if (version == "Custom") await dlssService.SwapDlssCustomAsync(tc.DlssDetection.DlssgPath);
                     else await dlssService.SwapDlssgAsync(tc.DlssDetection.DlssgPath, version);
-                    tc.RefreshDlssVersions(dlssService);
-                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
+                    await Task.Run(() => tc.RefreshDlssVersions(dlssService)); // sync disk I/O — keep off UI thread
+                    _window.DispatcherQueue?.TryEnqueue(() => BuildNvidiaProfileSection(tc, tc.GameName));
                 },
-                (preset) => { presetService.SetFgPreset(card.GameName, card.InstallPath, preset); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
+                (preset) => { _ = Task.Run(() => presetService.SetFgPreset(capturedGameName, capturedInstallPath, preset)); PatchNvSummary(d => d with { FgPreset = preset }); },
                 originalVersion: card.DlssDetection?.OriginalDlssgVersion,
-                driverOverrideActive: fgDriverOverride);
+                driverOverrideActive: fgDriverOverride,
+                onDriverOverrideToggled: presetService.IsSupported && hasDlssg ? (enable) =>
+                {
+                    _ = Task.Run(() => presetService.SetFgDriverOverride(capturedGameName, capturedInstallPath, enable)); } : null);
 
             // Add Multi Frame Generation button to FG column
             fgCol.Children.Add(new TextBlock { Text = " ", FontSize = 10, Margin = new Thickness(0, 2, 0, 0) });
             var mfgBtn = new Button
             {
-                Content = "Multi Frame Gen",
+                Content = L("Multi Frame Gen"),
                 FontSize = 11,
                 Height = 32,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -136,9 +343,15 @@ public partial class DetailPanelBuilder
                 IsEnabled = fgEnabled && presetService.IsSupported,
                 Opacity = (fgEnabled && presetService.IsSupported) ? 1.0 : 0.4,
             };
-            ToolTipService.SetToolTip(mfgBtn, "Configure NVIDIA Multi Frame Generation: mode, frame count multiplier, and dynamic target frame rate. Requires 50 Series GPU.");
-            mfgBtn.Click += async (s, ev) =>
-            {
+            ToolTipService.SetToolTip(mfgBtn, L("Configure NVIDIA Multi Frame Generation: mode, frame count multiplier, and dynamic target frame rate. Requires 50 Series GPU."));
+            // Disabled buttons show no tooltip — when FG is present but NVAPI isn't available,
+            // explain on the "Frame Generation" column label instead (a missing FG DLL is
+            // already explained there by BuildDlssColumn).
+            if (fgEnabled && !presetService.IsSupported
+                && fgCol.Children.Count > 0 && fgCol.Children[0] is TextBlock fgLabel)
+                ToolTipService.SetToolTip(fgLabel,
+                    L("Multi Frame Gen needs access to NVIDIA driver settings, which isn't available on this PC."));
+            mfgBtn.Click += (s, ev) => UIFactory.Safe(async () => {
                 var xamlRoot = (s as FrameworkElement)?.XamlRoot ?? _window.Content.XamlRoot;
                 await MfgDialog.ShowAsync(
                     presetService,
@@ -152,46 +365,63 @@ public partial class DetailPanelBuilder
                     c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                 if (refreshCard != null)
                     _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(refreshCard));
-            };
+            });
             fgCol.Children.Add(mfgBtn);
 
             Grid.SetColumn(fgCol, 4);
             dlssRowGrid.Children.Add(fgCol);
-
-            dlssRowGrid.Children.Add(MakeDlssDivider(5));
+            _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody:FG done({capturedGameName})");            dlssRowGrid.Children.Add(MakeDlssDivider(5));
 
             // NR column — dev-only
-            bool hasDlssnr = card.HasDlssnr;
+            // hasDlssnr is a method parameter
             if (FeatureFlags.DlssNr)
             {
                 // Expand the grid to 9 columns: SR, div, RR, div, FG, div, NR, div, SL
-                dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                // Recalculate column width for 5 equal columns + 4 dividers, 8 gaps of ColumnSpacing
+                double dlssOverhead5 = (5 + 4 - 1) * DlssColSpacing + 4 * DlssDivW;
+                double dlssColW5 = containerWidth > dlssOverhead5
+                    ? (containerWidth - dlssOverhead5) / 5
+                    : 128.0;
+                // Resize all existing star columns to the new width
+                foreach (var cd in dlssRowGrid.ColumnDefinitions)
+                    if (cd.Width.Value > DlssDivW) cd.Width = new GridLength(dlssColW5);
+                dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(DlssDivW) });
+                dlssRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(dlssColW5) });
 
-                // Determine NR installed version — show "Custom" if sidecar marker exists
+                // Determine NR installed version — always read from disk for real-time accuracy,
+                // falling back to the cached card property if the file can't be read.
                 var nrDllPath = card.DlssDetection?.DlssnrPath;
-                var nrInstalledVersion = (hasDlssnr && nrDllPath != null
-                    && File.Exists(nrDllPath + ".rhi_custom"))
-                    ? "Custom"
-                    : card.DlssnrInstalledVersion;
+                string? nrInstalledVersion;
+                if (hasDlssnr && nrDllPath != null && File.Exists(nrDllPath))
+                {
+                    nrInstalledVersion = (card.DlssnrIsCustom)
+                        ? "Custom"
+                        : DlssStreamlineService.FormatVersion(dlssService.GetFileVersion(DlssNrCostScalerService.ResolveRealNrDllPath(nrDllPath)));
+                }
+                else
+                {
+                    nrInstalledVersion = (hasDlssnr && card.DlssnrIsCustom) ? "Custom" : card.DlssnrInstalledVersion;
+                }
 
-                // Track the version currently selected in the NR combo so Deploy DLL can use it
-                string nrSelectedVersion = nrInstalledVersion ?? "";
-
-                bool nrDriverOverride = presetService.IsSupported && presetService.IsNrDriverOverrideActive(card.GameName, card.InstallPath ?? "");
-                var nrCol = BuildDlssColumn("Neural Rendering", hasDlssnr, dlssService.DlssnrVersions,
+                bool nrDriverOverride = dlssData?.NrDriverOverride == true;
+                var nrCol = BuildDlssColumn(N("Neural Rendering"), hasDlssnr, dlssService.DlssnrVersions,
                     nrInstalledVersion, DlssPresetService.NrPresets,
-                    presetService.IsSupported && hasDlssnr ? presetService.GetNrPreset(card.GameName, card.InstallPath) : 0u,
+                    presetService.IsSupported && hasDlssnr ? (dlssData?.NrPreset ?? 0u) : 0u,
                     async (version) =>
                     {
                         var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
-                        nrSelectedVersion = version;
-                        if (tc?.DlssDetection?.DlssnrPath == null) return; // no existing file — only track selection, Deploy handles it
-                        if (version == "Default")
+                        if (tc?.DlssDetection?.DlssnrPath == null) return; // no NR DLL in the game: the Neural Rendering section deploys it
+                        if (version.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
                         {
-                            dlssService.Restore(tc.DlssDetection.DlssnrPath);
+                            if (!dlssService.Restore(tc.DlssDetection.DlssnrPath, tc.InstallPath))
+                            {
+                                // Left alone for another component: keep the NR version choice and the custom marker
+                                await ShowDlssRestoreRefusedAsync(tc.DlssDetection.DlssnrPath, tc.InstallPath);
+                                _window.DispatcherQueue?.TryEnqueue(() => BuildNvidiaProfileSection(tc, tc.GameName));
+                                return;
+                            }
                             // Clean up custom marker on restore
-                            try { File.Delete(tc.DlssDetection.DlssnrPath + ".rhi_custom"); } catch { }
+                            try { File.Delete(tc.DlssDetection.DlssnrPath + ".rhi_custom"); } catch (Exception ex) { CrashReporter.Log($"[DetailPanelBuilder.BuildNvidiaProfileBody] Failed to delete .rhi_custom marker — {ex.Message}"); }
                         }
                         else if (version == "Custom")
                             await dlssService.SwapDlssCustomAsync(tc.DlssDetection.DlssnrPath);
@@ -199,225 +429,27 @@ public partial class DetailPanelBuilder
                         {
                             await dlssService.SwapDlssnrAsync(tc.DlssDetection.DlssnrPath, version);
                             // Clean up custom marker when switching to a managed version
-                            try { File.Delete(tc.DlssDetection.DlssnrPath + ".rhi_custom"); } catch { }
+                            try { File.Delete(tc.DlssDetection.DlssnrPath + ".rhi_custom"); } catch (Exception ex) { CrashReporter.Log($"[DetailPanelBuilder.BuildNvidiaProfileBody] Failed to delete .rhi_custom marker — {ex.Message}"); }
                         }
                         tc.RefreshDlssVersions(dlssService);
-                        _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
+                        // Sync the NR section's persisted version selection to match what was just swapped,
+                        // so both the DLSS/SL panel and NR section show the same version after a swap.
+                        var syncedVersion = version.StartsWith("Default", StringComparison.OrdinalIgnoreCase) ? null : version;
+                        _window.ViewModel.SetNrDllVersion(capturedName, syncedVersion, tc.Source ?? "");
+                        _window.DispatcherQueue?.TryEnqueue(() =>
+                        {
+                            BuildNvidiaProfileSection(tc, tc.GameName);
+                            // Also rebuild the NR section so its combo reflects the swap immediately
+                            BuildOverridesPanel(tc);
+                        });
                     },
-                    (preset) => { presetService.SetNrPreset(card.GameName, card.InstallPath, preset); _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(card)); },
+                    (preset) => { _ = Task.Run(() => presetService.SetNrPreset(capturedGameName, capturedInstallPath, preset)); PatchNvSummary(d => d with { NrPreset = preset }); },
                     originalVersion: card.DlssDetection?.OriginalDlssnrVersion,
                     driverOverrideActive: nrDriverOverride);
 
-                // Spacer before deploy row — matches the spacing FG uses before Multi Frame Gen
-                // Always add a preset placeholder so Deploy DLL aligns with Multi Frame Gen.
-                // When NR is not installed the placeholder is invisible but still takes space.
-                if (!hasDlssnr)
-                {
-                    var presetPlaceholderLabel = new TextBlock { Text = "Preset", FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0), Opacity = 0 };
-                    var presetPlaceholderCombo = new ComboBox { ItemsSource = new[] { "Default" }, SelectedIndex = 0, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = false, Opacity = 0 };
-                    nrCol.Children.Add(presetPlaceholderLabel);
-                    nrCol.Children.Add(presetPlaceholderCombo);
-                }
-                nrCol.Children.Add(new TextBlock { Text = " ", FontSize = 10, Margin = new Thickness(0, 2, 0, 0) });
-                var deployRow = new Grid { ColumnSpacing = 6 };
-                deployRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                deployRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var deployNrBtn = new Button
-                {
-                    Content = "Deploy DLL",
-                    FontSize = 11,
-                    Height = 32,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    Background = UIFactory.Brush(ResourceKeys.AccentBlueBgBrush),
-                    Foreground = UIFactory.Brush(ResourceKeys.AccentBlueBrush),
-                    BorderBrush = UIFactory.Brush(ResourceKeys.AccentBlueBorderBrush),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(8),
-                };
-                ToolTipService.SetToolTip(deployNrBtn, "Download and copy nvngx_dlssnr.dll to the game folder. Supports RTX 40 and 50 Series GPUs. Can also be deployed automatically via the RenoDX DLSS5 addon in the Addons picker.");
-
-                var deleteNrBtn = new Button
-                {
-                    Width = 36,
-                    Height = 32,
-                    Padding = new Thickness(0),
-                    Background = UIFactory.Brush(ResourceKeys.AccentRedBgBrush),
-                    Foreground = UIFactory.Brush(ResourceKeys.AccentRedBrush),
-                    BorderBrush = UIFactory.Brush(ResourceKeys.AccentPurpleBorderBrush),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(8),
-                    IsEnabled = hasDlssnr,
-                    Opacity = hasDlssnr ? 1.0 : 0.0,
-                    IsHitTestVisible = hasDlssnr,
-                    Content = new TextBlock { Text = "✕", FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Foreground = UIFactory.Brush(ResourceKeys.AccentRedBrush) },
-                };
-                ToolTipService.SetToolTip(deleteNrBtn, "Delete nvngx_dlssnr.dll from the game folder.");
-
-                deployNrBtn.Click += async (s, ev) =>
-                {
-                    var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
-                    if (tc == null || string.IsNullOrEmpty(tc.InstallPath)) return;
-
-                    deployNrBtn.IsEnabled = false;
-                    deployNrBtn.Content = "Downloading...";
-
-                    try
-                    {
-                        var destPath = tc.DlssDetection?.DlssnrPath ?? Path.Combine(tc.InstallPath, "nvngx_dlssnr.dll");
-                        var isCustom = nrSelectedVersion == "Custom";
-                        var isDefault = nrSelectedVersion == "Default" || string.IsNullOrEmpty(nrSelectedVersion);
-
-                        if (isCustom)
-                        {
-                            // Deploy from Custom\DLSS\nvngx_dlssnr.dll
-                            if (tc.DlssDetection?.DlssnrPath != null)
-                            {
-                                await dlssService.SwapDlssCustomAsync(tc.DlssDetection.DlssnrPath);
-                                // Write custom marker so version shows as "Custom"
-                                try { File.WriteAllText(tc.DlssDetection.DlssnrPath + ".rhi_custom", ""); } catch { }
-                            }
-                            else
-                            {
-                                // Fresh install — deploy custom file to game root
-                                var customSrc = Path.Combine(
-                                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                    "RHI", "Custom", "DLSS", "nvngx_dlssnr.dll");
-                                if (!File.Exists(customSrc))
-                                {
-                                    _window.DispatcherQueue?.TryEnqueue(() => { deployNrBtn.Content = "Not in Custom/DLSS"; deployNrBtn.IsEnabled = true; });
-                                    return;
-                                }
-                                File.Copy(customSrc, destPath, overwrite: true);
-                                try { File.WriteAllText(destPath + ".rhi_custom", ""); } catch { }
-                                CrashReporter.Log($"[NrDeployBtn] Deployed custom nvngx_dlssnr.dll to '{tc.InstallPath}'");
-                            }
-                        }
-                        else
-                        {
-                            // Deploy a specific managed version (or newest if nothing selected)
-                            string? cachedPath;
-                            var versionToDeploy = isDefault ? null : nrSelectedVersion;
-                            if (string.IsNullOrEmpty(versionToDeploy))
-                            {
-                                cachedPath = await dlssService.EnsureNewestDlssnrCachedAsync().ConfigureAwait(false);
-                            }
-                            else
-                            {
-                                await dlssService.SwapDlssnrAsync(destPath, versionToDeploy).ConfigureAwait(false);
-                                // Clean custom marker if present
-                                try { File.Delete(destPath + ".rhi_custom"); } catch { }
-                                cachedPath = destPath; // SwapDlssnrAsync already wrote to destPath
-                            }
-
-                            if (!isDefault && !string.IsNullOrEmpty(versionToDeploy))
-                            {
-                                // SwapDlssnrAsync handled it — fall through to detection
-                            }
-                            else if (cachedPath == null)
-                            {
-                                _window.DispatcherQueue?.TryEnqueue(() => { deployNrBtn.Content = "Not available"; deployNrBtn.IsEnabled = true; });
-                                return;
-                            }
-                            else if (isDefault)
-                            {
-                                // Fresh install of newest
-                                File.Copy(cachedPath, destPath, overwrite: true);
-                                try { File.Delete(destPath + ".rhi_custom"); } catch { }
-                                CrashReporter.Log($"[NrDeployBtn] Deployed nvngx_dlssnr.dll (newest) to '{tc.InstallPath}'");
-                            }
-                        }
-
-                        // Deploy nvngx_dlss.dll alongside nvngx_dlssnr.dll — always to install path root
-                        // Creates a .original backup if the file already exists
-                        try
-                        {
-                            var dlssDest = Path.Combine(tc.InstallPath, "nvngx_dlss.dll");
-                            var cachedDlss = await dlssService.EnsureNewestDlssCachedAsync().ConfigureAwait(false);
-                            if (cachedDlss != null)
-                            {
-                                var backup = dlssDest + ".original";
-                                if (File.Exists(dlssDest) && !File.Exists(backup))
-                                    File.Copy(dlssDest, backup);
-                                File.Copy(cachedDlss, dlssDest, overwrite: true);
-                                CrashReporter.Log($"[NrDeployBtn] Deployed nvngx_dlss.dll to '{tc.InstallPath}'");
-                            }
-                        }
-                        catch (Exception dlssEx)
-                        {
-                            CrashReporter.Log($"[NrDeployBtn] nvngx_dlss.dll deploy failed — {dlssEx.Message}");
-                        }
-
-                        var detection = dlssService.Detect(tc.InstallPath);
-                        if (detection.HasAny)
-                        {
-                            dlssService.RecordDlssFound(tc.GameName);
-                            dlssService.RecordTrustedPath(tc.GameName, detection);
-                        }
-                        _window.DispatcherQueue?.TryEnqueue(() =>
-                        {
-                            tc.DlssDetection = detection;
-                            tc.ApplyDlssDetection(detection);
-                            tc.RefreshDlssVersions(dlssService);
-                            BuildOverridesPanel(tc);
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        CrashReporter.Log($"[NrDeployBtn] Failed — {ex.Message}");
-                        _window.DispatcherQueue?.TryEnqueue(() => { deployNrBtn.Content = "Deploy DLL"; deployNrBtn.IsEnabled = true; });
-                    }
-                };
-
-                deleteNrBtn.Click += (s, ev) =>
-                {
-                    var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
-                    if (tc == null || tc.DlssDetection?.DlssnrPath == null) return;
-                    try
-                    {
-                        dlssService.Restore(tc.DlssDetection.DlssnrPath);
-                        File.Delete(tc.DlssDetection.DlssnrPath);
-                        CrashReporter.Log($"[NrDeleteBtn] Deleted nvngx_dlssnr.dll from '{tc.InstallPath}'");
-                        var detection = dlssService.Detect(tc.InstallPath);
-                        if (detection.HasAny)
-                            dlssService.RecordTrustedPath(tc.GameName, detection);
-                        else
-                            dlssService.RecordNoDlssFound(tc.GameName);
-                        _window.DispatcherQueue?.TryEnqueue(() =>
-                        {
-                            tc.DlssDetection = detection;
-                            tc.ApplyDlssDetection(detection);
-                            tc.RefreshDlssVersions(dlssService);
-                            BuildOverridesPanel(tc);
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        CrashReporter.Log($"[NrDeleteBtn] Failed — {ex.Message}");
-                    }
-                };
-
-                Grid.SetColumn(deployNrBtn, 0);
-                Grid.SetColumn(deleteNrBtn, 1);
-                deployRow.Children.Add(deployNrBtn);
-                deployRow.Children.Add(deleteNrBtn);
-                nrCol.Children.Add(deployRow);
-
-                // Override column opacity so deploy buttons aren't dimmed when NR not present.
-                // Manually dim only the version/preset controls.
-                if (!hasDlssnr)
-                {
-                    nrCol.Opacity = 1.0;
-                    foreach (var child in nrCol.Children.OfType<UIElement>())
-                    {
-                        if (child != deployRow)
-                            child.Opacity = 0.4;
-                    }
-                }
                 Grid.SetColumn(nrCol, 8);
                 dlssRowGrid.Children.Add(nrCol);
-
-                dlssRowGrid.Children.Add(MakeDlssDivider(7));
+                _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody:NR done({capturedGameName})");                dlssRowGrid.Children.Add(MakeDlssDivider(7));
             }
 
             // SL column (no preset)
@@ -426,8 +458,7 @@ public partial class DetailPanelBuilder
             // Check if custom Streamline marker exists — override version to "Custom"
             // Only show "Custom" if we can't read a real version from the DLL
             var slVersionFromDll = card.StreamlineInstalledVersion;
-            var slInstalledVersion = (hasStreamline && !string.IsNullOrEmpty(card.DlssDetection?.StreamlineFolder)
-                && DlssStreamlineService.IsCustomStreamlineActive(card.DlssDetection.StreamlineFolder)
+            var slInstalledVersion = (hasStreamline && card.StreamlineIsCustom
                 && (string.IsNullOrEmpty(slVersionFromDll) || slVersionFromDll == "Unknown"))
                 ? "Custom"
                 : slVersionFromDll;
@@ -437,30 +468,35 @@ public partial class DetailPanelBuilder
                 {
                     var tc = _window.ViewModel.AllCards.FirstOrDefault(c => c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                     if (tc?.DlssDetection?.StreamlineFolder == null) return;
-                    if (version == "Default") dlssService.RestoreStreamline(tc.DlssDetection.StreamlineFolder);
+                    if (version.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (dlssService.RestoreStreamline(tc.DlssDetection.StreamlineFolder, tc.InstallPath) > 0)
+                            await ShowDlssSwapErrorAsync(L("Some Streamline files were left as they are because another RHI component placed or uses them. Uninstall that component to put the game's own files back."));
+                    }
                     else if (version == "Custom") await dlssService.SwapStreamlineCustomAsync(tc.DlssDetection.StreamlineFolder);
                     else await dlssService.SwapStreamlineAsync(tc.DlssDetection.StreamlineFolder, version);
-                    tc.RefreshDlssVersions(dlssService);
-                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
+                    await Task.Run(() => tc.RefreshDlssVersions(dlssService)); // sync disk I/O — keep off UI thread
+                    _window.DispatcherQueue?.TryEnqueue(() => BuildNvidiaProfileSection(tc, tc.GameName));
                 },
                 null,
                 originalVersion: card.DlssDetection?.OriginalStreamlineVersion);
 
-            int slColumn = FeatureFlags.DlssNr ? 6 : 6;
+            int slColumn = 6; // after SR, RR, FG, MFG, NR and their spacers
 
             // Add Restore All button into the SL column (fills the preset slot)
             // Enabled when any backup exists OR any preset is non-default
-            bool hasNonDefaultPreset = (presetService.IsSupported && hasDlss && presetService.GetSrPreset(card.GameName, card.InstallPath) != 0)
-                || (presetService.IsSupported && hasDlssd && presetService.GetRrPreset(card.GameName, card.InstallPath) != 0)
-                || (presetService.IsSupported && hasDlssg && presetService.GetFgPreset(card.GameName, card.InstallPath) != 0)
-                || (FeatureFlags.DlssNr && presetService.IsSupported && card.HasDlssnr && presetService.GetNrPreset(card.GameName, card.InstallPath) != 0)
-                || (presetService.IsSupported && hasDlss && presetService.GetSrRenderScale(card.GameName, card.InstallPath) != 0)
-                || (presetService.IsSupported && hasDlssd && presetService.GetRrRenderScale(card.GameName, card.InstallPath) != 0)
-                || (presetService.IsSupported && hasDlssg && presetService.GetMfgMode(card.GameName, card.InstallPath) != 0);
+            bool hasNonDefaultPreset = (presetService.IsSupported && hasDlss  && (dlssData?.SrPreset ?? 0u) != 0)
+                || (presetService.IsSupported && hasDlssd && (dlssData?.RrPreset ?? 0u) != 0)
+                || (presetService.IsSupported && hasDlssg && (dlssData?.FgPreset ?? 0u) != 0)
+                || (FeatureFlags.DlssNr && presetService.IsSupported && card.HasDlssnr && (dlssData?.NrPreset ?? 0u) != 0)
+                || (presetService.IsSupported && hasDlss  && (dlssData?.SrRenderScale ?? 0u) != 0)
+                || (presetService.IsSupported && hasDlssd && (dlssData?.RrRenderScale ?? 0u) != 0)
+                || (presetService.IsSupported && hasDlssg && (dlssData?.MfgMode ?? 0u) != 0)
+                || (presetService.IsSupported && (dlssData?.SrDriverOverride == true || dlssData?.RrDriverOverride == true || dlssData?.FgDriverOverride == true));
             bool restoreEnabled = card.HasAnyDlssBackup || hasNonDefaultPreset;
             var dlssRestoreBtn = new Button
             {
-                Content = "Restore DLSS/SL",
+                Content = L("Restore DLSS/SL"),
                 FontSize = 11,
                 Height = 32,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -477,21 +513,29 @@ public partial class DetailPanelBuilder
                     c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                 if (targetCard?.DlssDetection != null)
                 {
-                    dlssService.RestoreAll(targetCard.DlssDetection);
-                    presetService.SetSrPreset(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.SetRrPreset(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.SetFgPreset(targetCard.GameName, targetCard.InstallPath, 0);
-                    if (FeatureFlags.DlssNr && targetCard.HasDlssnr)
-                        presetService.SetNrPreset(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.SetSrRenderScale(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.SetRrRenderScale(targetCard.GameName, targetCard.InstallPath, 0);
-                    // Reset MFG settings
-                    presetService.SetMfgMode(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.SetMfgGenerationFactor(targetCard.GameName, targetCard.InstallPath, 0);
-                    presetService.DeleteMfgDynamicMaxCount(targetCard.GameName, targetCard.InstallPath);
-                    presetService.DeleteMfgDynamicTargetFps(targetCard.GameName, targetCard.InstallPath);
-                    targetCard.RefreshDlssVersions(dlssService);
-                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(targetCard));
+                    var tc = targetCard;
+                    var hasDlssnrForReset = FeatureFlags.DlssNr && tc.HasDlssnr;
+                    dlssService.RestoreAll(tc.DlssDetection, tc.InstallPath);
+                    _ = Task.Run(() =>
+                    {
+                        presetService.SetSrPreset(tc.GameName, tc.InstallPath, 0);
+                        presetService.SetRrPreset(tc.GameName, tc.InstallPath, 0);
+                        presetService.SetFgPreset(tc.GameName, tc.InstallPath, 0);
+                        if (hasDlssnrForReset)
+                            presetService.SetNrPreset(tc.GameName, tc.InstallPath, 0);
+                        presetService.SetSrRenderScale(tc.GameName, tc.InstallPath, 0);
+                        presetService.SetRrRenderScale(tc.GameName, tc.InstallPath, 0);
+                        // Reset MFG settings
+                        presetService.SetMfgMode(tc.GameName, tc.InstallPath, 0);
+                        presetService.SetMfgGenerationFactor(tc.GameName, tc.InstallPath, 0);
+                        presetService.DeleteMfgDynamicMaxCount(tc.GameName, tc.InstallPath);
+                        presetService.DeleteMfgDynamicTargetFps(tc.GameName, tc.InstallPath);
+                        // Clear any NVIDIA driver DLL override selections
+                        if (presetService.IsSupported)
+                            presetService.ClearAllDriverOverrides(tc.GameName, tc.InstallPath ?? "");
+                    });
+                    tc.RefreshDlssVersions(dlssService);
+                    _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(tc));
                 }
             };
             // Add spacer label to align buttons with the Preset/RenderScale rows in other columns
@@ -508,11 +552,14 @@ public partial class DetailPanelBuilder
                 || _window.ViewModel.Settings.DefaultFgPreset != 0
                 || _window.ViewModel.Settings.DefaultSrRenderScale != 0
                 || _window.ViewModel.Settings.DefaultRrRenderScale != 0
+                || _window.ViewModel.Settings.DefaultSrDriverOverride
+                || _window.ViewModel.Settings.DefaultRrDriverOverride
+                || _window.ViewModel.Settings.DefaultFgDriverOverride
                 || (FeatureFlags.DlssNr && (!string.IsNullOrEmpty(_window.ViewModel.Settings.DefaultDlssnrVersion) || _window.ViewModel.Settings.DefaultNrPreset != 0));
 
             var applyBtn = new Button
             {
-                Content = "Quick Apply",
+                Content = L("Quick Apply"),
                 FontSize = 11,
                 Height = 32,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -523,9 +570,8 @@ public partial class DetailPanelBuilder
                 CornerRadius = new CornerRadius(8),
                 IsEnabled = hasDefaults && card.HasAnyDlssStreamline,
             };
-            ToolTipService.SetToolTip(applyBtn, "Apply your configured DLSS/Streamline default versions, presets, and render scales to this game. Downloads versions on-demand if not cached.");
-            applyBtn.Click += async (s, ev) =>
-            {
+            ToolTipService.SetToolTip(applyBtn, L("Apply your configured DLSS/Streamline default versions, presets, and render scales to this game. Downloads versions on-demand if not cached."));
+            applyBtn.Click += (s, ev) => UIFactory.Safe(async () => {
                 var targetCard = _window.ViewModel.AllCards.FirstOrDefault(c =>
                     c.GameName.Equals(capturedName, StringComparison.OrdinalIgnoreCase));
                 if (targetCard?.DlssDetection == null) return;
@@ -534,72 +580,127 @@ public partial class DetailPanelBuilder
                 var svc = _dlssStreamlineService;
                 var pSvc = _dlssPresetService;
 
+                if (!await ConfirmVacAsync(targetCard, _window.Content?.XamlRoot)) return;
+
                 // Check driver override state — skip DLL swaps for overridden components
                 bool srOverride = pSvc.IsSupported && pSvc.IsSrDriverOverrideActive(targetCard.GameName, targetCard.InstallPath ?? "");
                 bool rrOverride = pSvc.IsSupported && pSvc.IsRrDriverOverrideActive(targetCard.GameName, targetCard.InstallPath ?? "");
                 bool fgOverride = pSvc.IsSupported && pSvc.IsFgDriverOverrideActive(targetCard.GameName, targetCard.InstallPath ?? "");
 
-                if (!string.IsNullOrEmpty(settings.DefaultDlssVersion) && targetCard.HasDlss && targetCard.DlssDetection.DlssPath != null
-                    && !(targetCard.DlssInstalledVersion?.StartsWith("1.") == true) && !srOverride)
+                // Apply driver override defaults if configured — takes priority over version defaults
+                if (pSvc.IsSupported && settings.DefaultSrDriverOverride && targetCard.HasDlss)
+                    pSvc.SetSrDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", true);
+                if (pSvc.IsSupported && settings.DefaultRrDriverOverride && targetCard.HasDlssd)
+                    pSvc.SetRrDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", true);
+                if (pSvc.IsSupported && settings.DefaultFgDriverOverride && targetCard.HasDlssg)
+                    pSvc.SetFgDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", true);
+
+                // If the default is a specific version (NOT NVIDIA Override) but the game currently
+                // has driver override active, clear it first so the DLL swap can take effect.
+                if (pSvc.IsSupported && !settings.DefaultSrDriverOverride && srOverride && !string.IsNullOrEmpty(settings.DefaultDlssVersion))
+                    pSvc.SetSrDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", false);
+                if (pSvc.IsSupported && !settings.DefaultRrDriverOverride && rrOverride && !string.IsNullOrEmpty(settings.DefaultDlssdVersion))
+                    pSvc.SetRrDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", false);
+                if (pSvc.IsSupported && !settings.DefaultFgDriverOverride && fgOverride && !string.IsNullOrEmpty(settings.DefaultDlssgVersion))
+                    pSvc.SetFgDriverOverride(targetCard.GameName, targetCard.InstallPath ?? "", false);
+
+                // Re-read override state after applying defaults (may have just been enabled or disabled above)
+                srOverride = pSvc.IsSupported && settings.DefaultSrDriverOverride;
+                rrOverride = pSvc.IsSupported && settings.DefaultRrDriverOverride;
+                fgOverride = pSvc.IsSupported && settings.DefaultFgDriverOverride;
+
+                try
                 {
-                    if (settings.DefaultDlssVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
-                        await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssPath);
-                    else
-                        await svc.SwapDlssAsync(targetCard.DlssDetection.DlssPath, settings.DefaultDlssVersion);
+                    if (!string.IsNullOrEmpty(settings.DefaultDlssVersion) && targetCard.HasDlss && targetCard.DlssDetection.DlssPath != null
+                        && !(targetCard.DlssInstalledVersion?.StartsWith("1.") == true) && !srOverride)
+                    {
+                        if (settings.DefaultDlssVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                            await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssPath);
+                        else
+                            await svc.SwapDlssAsync(targetCard.DlssDetection.DlssPath, settings.DefaultDlssVersion);
+                    }
+                    if (!string.IsNullOrEmpty(settings.DefaultDlssdVersion) && targetCard.HasDlssd && targetCard.DlssDetection.DlssdPath != null
+                        && !(targetCard.DlssdInstalledVersion?.StartsWith("1.") == true) && !rrOverride)
+                    {
+                        if (settings.DefaultDlssdVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                            await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssdPath);
+                        else
+                            await svc.SwapDlssdAsync(targetCard.DlssDetection.DlssdPath, settings.DefaultDlssdVersion);
+                    }
+                    if (!string.IsNullOrEmpty(settings.DefaultDlssgVersion) && targetCard.HasDlssg && targetCard.DlssDetection.DlssgPath != null
+                        && !fgOverride)
+                    {
+                        if (settings.DefaultDlssgVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                            await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssgPath);
+                        else
+                            await svc.SwapDlssgAsync(targetCard.DlssDetection.DlssgPath, settings.DefaultDlssgVersion);
+                    }
+                    if (!string.IsNullOrEmpty(settings.DefaultStreamlineVersion) && targetCard.HasStreamline && targetCard.DlssDetection.StreamlineFolder != null
+                        && !(targetCard.StreamlineInstalledVersion?.StartsWith("1.") == true))
+                    {
+                        if (settings.DefaultStreamlineVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                            await svc.SwapStreamlineCustomAsync(targetCard.DlssDetection.StreamlineFolder);
+                        else
+                            await svc.SwapStreamlineAsync(targetCard.DlssDetection.StreamlineFolder, settings.DefaultStreamlineVersion);
+                    }
                 }
-                if (!string.IsNullOrEmpty(settings.DefaultDlssdVersion) && targetCard.HasDlssd && targetCard.DlssDetection.DlssdPath != null
-                    && !(targetCard.DlssdInstalledVersion?.StartsWith("1.") == true) && !rrOverride)
+                catch (DlssSwapException ex)
                 {
-                    if (settings.DefaultDlssdVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
-                        await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssdPath);
-                    else
-                        await svc.SwapDlssdAsync(targetCard.DlssDetection.DlssdPath, settings.DefaultDlssdVersion);
-                }
-                if (!string.IsNullOrEmpty(settings.DefaultDlssgVersion) && targetCard.HasDlssg && targetCard.DlssDetection.DlssgPath != null
-                    && !fgOverride)
-                {
-                    if (settings.DefaultDlssgVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
-                        await svc.SwapDlssCustomAsync(targetCard.DlssDetection.DlssgPath);
-                    else
-                        await svc.SwapDlssgAsync(targetCard.DlssDetection.DlssgPath, settings.DefaultDlssgVersion);
-                }
-                if (!string.IsNullOrEmpty(settings.DefaultStreamlineVersion) && targetCard.HasStreamline && targetCard.DlssDetection.StreamlineFolder != null
-                    && !(targetCard.StreamlineInstalledVersion?.StartsWith("1.") == true))
-                {
-                    if (settings.DefaultStreamlineVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
-                        await svc.SwapStreamlineCustomAsync(targetCard.DlssDetection.StreamlineFolder);
-                    else
-                        await svc.SwapStreamlineAsync(targetCard.DlssDetection.StreamlineFolder, settings.DefaultStreamlineVersion);
+                    // Presets and render scales below are driver-profile settings, so still apply them
+                    CrashReporter.Log($"[DetailPanelBuilder.QuickApply] DLL swap failed for '{targetCard.GameName}' — {ex.Message}");
+                    await ShowDlssSwapErrorAsync(ex.Message);
                 }
 
+                var quickApplyInstallPath = targetCard.InstallPath ?? "";
                 if (settings.DefaultSrPreset != 0 && targetCard.HasDlss && !(targetCard.DlssInstalledVersion?.StartsWith("1.") == true))
-                    pSvc.SetSrPreset(targetCard.GameName, targetCard.InstallPath, settings.DefaultSrPreset);
+                    pSvc.SetSrPreset(targetCard.GameName, quickApplyInstallPath, settings.DefaultSrPreset);
                 if (settings.DefaultRrPreset != 0 && targetCard.HasDlssd && !(targetCard.DlssdInstalledVersion?.StartsWith("1.") == true))
-                    pSvc.SetRrPreset(targetCard.GameName, targetCard.InstallPath, settings.DefaultRrPreset);
+                    pSvc.SetRrPreset(targetCard.GameName, quickApplyInstallPath, settings.DefaultRrPreset);
                 if (settings.DefaultFgPreset != 0 && targetCard.HasDlssg)
-                    pSvc.SetFgPreset(targetCard.GameName, targetCard.InstallPath, settings.DefaultFgPreset);
+                    pSvc.SetFgPreset(targetCard.GameName, quickApplyInstallPath, settings.DefaultFgPreset);
 
                 if (FeatureFlags.DlssNr)
                 {
                     if (!string.IsNullOrEmpty(settings.DefaultDlssnrVersion) && targetCard.HasDlssnr && targetCard.DlssDetection?.DlssnrPath != null)
-                        await svc.SwapDlssnrAsync(targetCard.DlssDetection.DlssnrPath, settings.DefaultDlssnrVersion);
+                    {
+                        try
+                        {
+                            await svc.SwapDlssnrAsync(targetCard.DlssDetection.DlssnrPath, settings.DefaultDlssnrVersion);
+                        }
+                        catch (DlssSwapException ex)
+                        {
+                            CrashReporter.Log($"[DetailPanelBuilder.QuickApply] NR swap failed for '{targetCard.GameName}' — {ex.Message}");
+                            await ShowDlssSwapErrorAsync(ex.Message);
+                        }
+                    }
                     if (settings.DefaultNrPreset != 0 && targetCard.HasDlssnr)
-                        pSvc.SetNrPreset(targetCard.GameName, targetCard.InstallPath, settings.DefaultNrPreset);
+                        pSvc.SetNrPreset(targetCard.GameName, quickApplyInstallPath, settings.DefaultNrPreset);
                 }
 
                 if (settings.DefaultSrRenderScale != 0 && targetCard.HasDlss && !(targetCard.DlssInstalledVersion?.StartsWith("1.") == true))
-                    pSvc.SetSrRenderScale(targetCard.GameName, targetCard.InstallPath, settings.DefaultSrRenderScale);
+                    pSvc.SetSrRenderScale(targetCard.GameName, quickApplyInstallPath, settings.DefaultSrRenderScale);
                 if (settings.DefaultRrRenderScale != 0 && targetCard.HasDlssd && !(targetCard.DlssdInstalledVersion?.StartsWith("1.") == true))
-                    pSvc.SetRrRenderScale(targetCard.GameName, targetCard.InstallPath, settings.DefaultRrRenderScale);
+                    pSvc.SetRrRenderScale(targetCard.GameName, quickApplyInstallPath, settings.DefaultRrRenderScale);
 
                 targetCard.RefreshDlssVersions(svc);
                 _window.DispatcherQueue?.TryEnqueue(() => BuildOverridesPanel(targetCard));
-            };
+            });
 
-            // Add buttons to SL column: Quick Apply first, then spacer, then Restore All at bottom
-            slCol.Children.Add(applyBtn);
+            // Add buttons to SL column: Quick Apply first, then spacer, then Restore All at bottom.
+            // Each button sits in a transparent Border: WinUI shows no tooltip on a disabled
+            // button, so the wrapper carries the "why is this disabled" tooltip instead.
+            var applyWrap = new Border { Background = UIFactory.GetBrush("transparent"), Child = applyBtn };
+            if (!applyBtn.IsEnabled)
+                ToolTipService.SetToolTip(applyWrap, !hasDefaults
+                    ? L("Set DLSS defaults in Settings › DLSS / Streamline to use Quick Apply.")
+                    : L("This game has no DLSS or Streamline DLLs to apply defaults to."));
+            var restoreWrap = new Border { Background = UIFactory.GetBrush("transparent"), Child = dlssRestoreBtn };
+            if (!dlssRestoreBtn.IsEnabled)
+                ToolTipService.SetToolTip(restoreWrap,
+                    L("Nothing to restore: no DLLs have been swapped and no presets or overrides are set for this game."));
+            slCol.Children.Add(applyWrap);
             slCol.Children.Add(new TextBlock { Text = " ", FontSize = 10, Margin = new Thickness(0, 2, 0, 0) });
-            slCol.Children.Add(dlssRestoreBtn);
+            slCol.Children.Add(restoreWrap);
 
             // Override column opacity so buttons aren't dimmed by the SL column's 0.4 opacity.
             // Manually dim the SL label and version combo if Streamline isn't present.
@@ -609,18 +710,96 @@ public partial class DetailPanelBuilder
                 // Dim the SL-specific children (label, version sub-label, combo, etc.) but not buttons
                 foreach (var child in slCol.Children.OfType<UIElement>())
                 {
-                    if (child != applyBtn && child != dlssRestoreBtn)
+                    if (child != applyWrap && child != restoreWrap)
                         child.Opacity = 0.4;
                 }
             }
-            ToolTipService.SetToolTip(dlssRestoreBtn, "Restore all DLSS and Streamline DLLs to their original game versions and reset presets to Default.");
+            ToolTipService.SetToolTip(dlssRestoreBtn, L("Restore all DLSS and Streamline DLLs to their original game versions and reset presets to Default."));
 
             Grid.SetColumn(slCol, slColumn);
             dlssRowGrid.Children.Add(slCol);
+            _window.ViewModel.SetLastUiAction($"BuildNvidiaProfileBody:SL done({capturedGameName})");
 
-            _window.NvidiaProfilePanel.Children.Add(dlssRowGrid);
+            nvBody.Children.Add(dlssRowGrid);
         }
 
-        BuildDriverProfileSection(card, capturedName);
+        CrashReporter.Log($"[BuildNvidiaProfileBody] DLSS grid built for '{card.GameName}'");
+
+        UpdateNvSummary(card, dlssData);
+    }
+
+    /// <summary>
+    /// (Re)builds the DLSS / Streamline header summary (Classic's collapsed header, Tabs' At a glance
+    /// and Spotlight's Tune tile). Called after the section builds and when a preset or render scale changes.
+    /// </summary>
+    private void UpdateNvSummary(GameCardViewModel card, DlssProfileData? dlssData)
+    {
+        if (_nvHeaderRow != null)
+        {
+            while (_nvHeaderRow.Children.Count > 3)
+                _nvHeaderRow.Children.RemoveAt(3);
+
+            var nvSummaryEntries = new List<(string, string?)>();
+
+            // Helper: format version + preset + render scale into one string
+            static string FormatDlssEntry(string? version, uint preset, (string Name, uint Value)[] presets, uint renderScale)
+            {
+                var parts = new List<string>();
+                if (!string.IsNullOrEmpty(version)) parts.Add(version!);
+                if (preset != 0)
+                {
+                    var name = presets.FirstOrDefault(p => p.Value == preset).Name;
+                    if (!string.IsNullOrEmpty(name))
+                    {
+                        // Show only the letter part — strip " - suffix" (e.g. "M - TF2" → "M")
+                        var letter = name.Contains(" - ") ? name.Substring(0, name.IndexOf(" - ")).Trim() : name;
+                        parts.Add(letter);
+                    }
+                }
+                if (renderScale != 0) parts.Add($"{renderScale}%");
+                return string.Join(" · ", parts);
+            }
+
+            if (card.HasDlss)
+            {
+                var val = card.CachedSrDriverOverride ? L("NV Override")
+                    : FormatDlssEntry(card.DlssInstalledVersion, dlssData?.SrPreset ?? 0u, DlssPresetService.SrPresets, dlssData?.SrRenderScale ?? 0u);
+                nvSummaryEntries.Add(("SR", val));
+            }
+            if (card.HasDlssd)
+            {
+                var val = card.CachedRrDriverOverride ? L("NV Override")
+                    : FormatDlssEntry(card.DlssdInstalledVersion, dlssData?.RrPreset ?? 0u, DlssPresetService.RrPresets, dlssData?.RrRenderScale ?? 0u);
+                nvSummaryEntries.Add(("RR", val));
+            }
+            if (card.HasDlssg)
+            {
+                var val = card.CachedFgDriverOverride ? L("NV Override")
+                    : FormatDlssEntry(card.DlssgInstalledVersion, dlssData?.FgPreset ?? 0u, DlssPresetService.FgPresets, 0u);
+                nvSummaryEntries.Add(("FG", val));
+            }
+            if (FeatureFlags.DlssNr && card.HasDlssnr)
+            {
+                var val = card.CachedNrDriverOverride ? L("NV Override")
+                    : FormatDlssEntry(card.DlssnrInstalledVersion, dlssData?.NrPreset ?? 0u, DlssPresetService.NrPresets, 0u);
+                nvSummaryEntries.Add(("NR", val));
+            }
+            if (card.HasStreamline)
+                nvSummaryEntries.Add(("SL", card.StreamlineInstalledVersion));
+
+            var nvSummaryTip = L("SR = Super Resolution, RR = Ray Reconstruction, FG = Frame Generation, ")
+                + (FeatureFlags.DlssNr && card.HasDlssnr ? L("NR = Neural Rendering, ") : "")
+                + L("SL = Streamline.\nEach shows DLL version · preset · render scale.");
+            if (nvSummaryEntries.Any(e => e.Item2 == L("NV Override")))
+                nvSummaryTip += "\n" + L("NV Override = the NVIDIA driver supplies the DLL.");
+            var nvSummaryTb = DetailPanelBuilder.MakeSectionSummaryInlines(nvSummaryEntries, nvSummaryTip);
+            if (nvSummaryTb != null)
+            {
+                var nvCollapsed = Layout.IsCollapsed("NvidiaProfileDlss");
+                nvSummaryTb.Visibility = nvCollapsed ? Visibility.Visible : Visibility.Collapsed;
+                _nvHeaderRow.Children.Add(nvSummaryTb);
+            }
+            Layout.SummaryChanged(); // Tabs / Spotlight: refresh the tile
+        }
     }
 }

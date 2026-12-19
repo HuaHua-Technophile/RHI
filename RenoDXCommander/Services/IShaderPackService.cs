@@ -16,6 +16,11 @@ public interface IShaderPackService
     string? GetPackDescription(string packId);
 
     /// <summary>
+    /// Returns the repository webpage URL (e.g. GitHub / GitLab) for a pack, or null if none can be derived.
+    /// </summary>
+    string? GetPackRepoUrl(string packId);
+
+    /// <summary>
     /// Returns the IDs of packs that the given pack requires (dependencies).
     /// Returns empty if the pack has no dependencies.
     /// </summary>
@@ -34,11 +39,22 @@ public interface IShaderPackService
     /// </summary>
     Task EnsurePacksAsync(IEnumerable<string> packIds, IProgress<string>? progress = null);
 
+    /// <summary>Checks only already-downloaded packs for updates (used when "Download all shaders" is off).</summary>
+    Task EnsureDownloadedPacksAsync(IProgress<string>? progress = null);
+
+    /// <summary>Checks packs added or changed by the manifest (call after ApplyManifestOverrides).</summary>
+    Task EnsureManifestPacksAsync(bool includeNotDownloaded, IProgress<string>? progress = null);
+
     /// <summary>
     /// Returns true if the given pack's files are already cached locally
     /// (downloaded and extracted to the staging directory).
     /// </summary>
     bool IsPackCached(string packId);
+
+    /// <summary>
+    /// Returns true if the given pack's files are already cached locally (async-safe version).
+    /// </summary>
+    Task<bool> IsPackCachedAsync(string packId);
 
     void DeployToGameFolder(string gameDir, IEnumerable<string>? packIds = null,
         Dictionary<string, HashSet<string>>? fileExclusions = null);
@@ -51,10 +67,6 @@ public interface IShaderPackService
 
     void SyncGameFolder(string gameDir, IEnumerable<string>? selectedPackIds = null,
         Dictionary<string, HashSet<string>>? fileExclusions = null);
-
-    void SyncShadersToAllLocations(
-        IEnumerable<(string installPath, bool rsInstalled, string? shaderModeOverride)> locations,
-        IEnumerable<string>? selectedPackIds = null);
 
     // ── Per-file include dependency map ──────────────────────────────────────────
 
@@ -76,7 +88,12 @@ public interface IShaderPackService
     /// <summary>Gets the set of shader filenames explicitly excluded by the user for this pack.</summary>
     HashSet<string> GetExcludedFiles(string packId);
 
-    /// <summary>Saves the excluded files for a pack.</summary>
+    /// <summary>Gets the set of shader filenames explicitly excluded by the user for this pack (async-safe version).</summary>
+    Task<HashSet<string>> GetExcludedFilesAsync(string packId);
+
+    /// <summary>Clears the settings.json registration entries for a pack (async-safe version).</summary>
+    Task ClearPackRegistrationAsync(string packId);
+
     void SetExcludedFiles(string packId, IEnumerable<string> excluded);
 
     /// <summary>

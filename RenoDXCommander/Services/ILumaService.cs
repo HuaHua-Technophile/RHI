@@ -9,6 +9,9 @@ public interface ILumaService
 {
     Task<List<LumaMod>> FetchCompletedModsAsync(IProgress<string>? progress = null);
 
+    /// <summary>Fetches LumaMod stubs from GitHub release assets (fills gaps not in the wiki).</summary>
+    Task<List<LumaMod>> FetchReleasesModsAsync();
+
     /// <summary>
     /// Fetches and parses the Luma Framework generic Unreal Engine wiki table.
     /// Returns per-game entries with notes, Engine.ini keys, HDR flag, UE version,
@@ -25,7 +28,8 @@ public interface ILumaService
         string? screenshotHotkey = null,
         string? gameName = null,
         IProgress<(string message, double percent)>? progress = null,
-        string? store = null);
+        string? store = null,
+        Func<LumaFormat, Task<string?>>? beforeExtract = null);
 
     void Uninstall(LumaInstalledRecord record);
 
@@ -45,17 +49,28 @@ public interface ILumaService
         string? screenshotHotkey = null,
         string? gameName = null,
         Func<List<string>, Task<string?>>? folderPicker = null,
-        string? store = null);
+        string? store = null,
+        Func<LumaFormat, Task<string?>>? beforeExtract = null);
 
     void SaveLumaRecord(LumaInstalledRecord record);
 
     void RemoveLumaRecord(string gameName, string installPath);
 
     /// <summary>
+    /// Install folder migration: points every record of <paramref name="gameName"/> at
+    /// <paramref name="oldPath"/> to <paramref name="newPath"/>. A record already at the new path
+    /// wins (the old one is dropped). Returns how many records changed.
+    /// </summary>
+    int RepointRecords(string gameName, string oldPath, string newPath);
+
+    /// <summary>
     /// Fetches the latest Luma-Framework release build number from GitHub.
     /// Returns 0 if the fetch fails.
     /// </summary>
     Task<int> GetLatestBuildNumberAsync();
+
+    /// <summary>The build number the last successful <see cref="GetLatestBuildNumberAsync"/> found (0 = not known yet).</summary>
+    int LastKnownBuildNumber { get; }
 
     /// <summary>
     /// Checks whether a newer Luma-Framework release is available compared to

@@ -2,19 +2,42 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
 // ReShade status, install state, and computed properties
 public partial class GameCardViewModel
 {
-    // ── Testable seam for VulkanLayerService.IsLayerInstalled() ────────────────────
+    // ── Cached Vulkan layer state (set via SetVulkanLayerInstalled from background threads) ────
+    private bool _vulkanLayerInstalled;
+
+    /// <summary>Cached Vulkan layer installation status. Updated by SetVulkanLayerInstalled().</summary>
+    public bool VulkanLayerInstalled => _vulkanLayerInstalled;
+
+    /// <summary>Cached Vulkan layer version string. Updated in RefreshBackupState().</summary>
+    private string? _vulkanLayerInstalledVersion;
+    public string? VulkanLayerInstalledVersion => _vulkanLayerInstalledVersion;
+
+    /// <summary>Updates the cached layer version after RHI replaced the layer DLL. UI thread.</summary>
+    public void SetVulkanLayerInstalledVersion(string? version)
+    {
+        _vulkanLayerInstalledVersion = version;
+        OnPropertyChanged(nameof(VulkanLayerInstalledVersion));
+    }
+
     /// <summary>
-    /// Delegate used by computed properties to check Vulkan layer status.
-    /// Defaults to <see cref="VulkanLayerService.IsLayerInstalled()"/>.
-    /// Tests can replace this with a custom func to control the result.
+    /// Updates the cached Vulkan layer state and notifies dependents.
+    /// Call from background threads after checking VulkanLayerService.IsLayerInstalled().
     /// </summary>
-    internal static Func<bool> IsLayerInstalledFunc = VulkanLayerService.IsLayerInstalled;
+    public void SetVulkanLayerInstalled(bool value)
+    {
+        if (_vulkanLayerInstalled != value)
+        {
+            _vulkanLayerInstalled = value;
+            NotifyRsStatusDependents();
+        }
+    }
 
     // ── RS computed properties ─────────────────────────────────────────────────────
 
@@ -26,23 +49,19 @@ public partial class GameCardViewModel
     {
         get
         {
-            if (RsIsInstalling) return "Installing...";
-            // RE Engine games require REFramework before ReShade can be installed
-            // (unless user has excluded REF via Update Inclusion toggle)
-            if (IsREEngineGame && !IsRefInstalled && !EffectiveLumaMode && !ExcludeFromUpdateAllRef)
-                return "⚠  RE Framework required";
+            if (RsIsInstalling) return L("Installing...");
             if (RequiresVulkanInstall)
             {
-                bool layerInstalled = IsLayerInstalledFunc();
+                bool layerInstalled = _vulkanLayerInstalled;
                 if (RsStatus == GameStatus.UpdateAvailable && layerInstalled && IsVulkanRsActive)
-                    return "⬆  Update Vulkan ReShade";
-                if (layerInstalled && IsVulkanRsActive) return "↺  Reinstall Vulkan ReShade";
-                if (layerInstalled) return "⬇  Install Vulkan ReShade";
-                return "⬇  Install Vulkan Layer";
+                    return L("⬆  Update Vulkan ReShade");
+                if (layerInstalled && IsVulkanRsActive) return L("↺  Reinstall Vulkan ReShade");
+                if (layerInstalled) return L("⬇  Install Vulkan ReShade");
+                return L("⬇  Install Vulkan Layer");
             }
-            return RsStatus == GameStatus.UpdateAvailable ? "⬆  Update ReShade"
-                 : RsStatus == GameStatus.Installed       ? "↺  Reinstall ReShade"
-                 : "⬇  Install ReShade";
+            return RsStatus == GameStatus.UpdateAvailable ? L("⬆  Update ReShade")
+                 : RsStatus == GameStatus.Installed       ? L("↺  Reinstall ReShade")
+                 : L("⬇  Install ReShade");
         }
     }
 
@@ -58,17 +77,16 @@ public partial class GameCardViewModel
                                                ? Visibility.Visible : Visibility.Collapsed;
 
     // Component table: RS short status text + short action labels
-    public string RsStatusText => RsIsInstalling ? "Installing…"
-        : RsStatus == GameStatus.UpdateAvailable ? (RsInstalledVersion ?? "Update")
-        : RsStatus == GameStatus.Installed       ? (RsInstalledVersion ?? "Installed")
-        : "Ready";
+    public string RsStatusText => RsIsInstalling ? N("Installing…")
+        : RsStatus == GameStatus.UpdateAvailable ? (RsInstalledVersion ?? N("Update"))
+        : RsStatus == GameStatus.Installed       ? (RsInstalledVersion ?? N("Installed"))
+        : N("Ready");
     public string RsStatusColor => RsIsInstalling ? "#D4A856"
         : RsStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : RsStatus == GameStatus.Installed       ? "#5ECB7D"
         : "#A0AABB";
     /// <summary>True when this is a Vulkan game and reshade.ini already exists in the game folder.</summary>
-    private bool IsVulkanRsActive => RequiresVulkanInstall
-        && File.Exists(Path.Combine(InstallPath, "reshade.ini"));
+    private bool IsVulkanRsActive => RequiresVulkanInstall && _vulkanRsIniExists;
 
     public string RsShortAction
     {
@@ -77,16 +95,16 @@ public partial class GameCardViewModel
             if (RsIsInstalling) return "…";
             if (RequiresVulkanInstall)
             {
-                bool layerInstalled = IsLayerInstalledFunc();
+                bool layerInstalled = _vulkanLayerInstalled;
                 if (RsStatus == GameStatus.UpdateAvailable && layerInstalled && IsVulkanRsActive)
-                    return "⬆ Update";
-                if (layerInstalled && IsVulkanRsActive) return "↺ Reinstall";
-                if (layerInstalled) return "⬇ Vulkan RS";
-                return "⬇ Install";
+                    return L("⬆ Update");
+                if (layerInstalled && IsVulkanRsActive) return L("↺ Reinstall");
+                if (layerInstalled) return L("⬇ Vulkan RS");
+                return L("⬇ Install");
             }
-            return RsStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-                 : RsStatus == GameStatus.Installed       ? "↺ Reinstall"
-                 : "⬇ Install";
+            return RsStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+                 : RsStatus == GameStatus.Installed       ? L("↺ Reinstall")
+                 : L("⬇ Install");
         }
     }
 
@@ -103,8 +121,16 @@ public partial class GameCardViewModel
         ? "0,0,1,0" : "0";
 
     // ── INI preset existence for RS ───────────────────────────────────────────────
+
+    // Cached INI existence (populated by RefreshBackupState, called from background threads)
+    private bool _rsIniExists;
+    private bool _vulkanRsIniExists;
+
     /// <summary>True when reshade.ini is present in the inis folder — enables the 📋 button.</summary>
-    public bool RsIniExists => File.Exists(AuxInstallService.RsIniPath);
+    public bool RsIniExists => _rsIniExists;
+
+    /// <summary>True when this is a Vulkan game and reshade.ini exists in the game folder.</summary>
+    public bool VulkanRsIniExists => _vulkanRsIniExists;
 
     // INI button corner radius: rounded right when it is the rightmost button (delete hidden)
     private bool RsDeleteVisible => RsStatus == GameStatus.Installed || RsStatus == GameStatus.UpdateAvailable;

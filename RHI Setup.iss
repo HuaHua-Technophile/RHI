@@ -3,40 +3,47 @@
 ; Non-commercial use only
 
 #define MyAppName "RHI"
-#define MyAppVersion "2.0.1"
+#ifndef PublishDir
+  ; Where publish.bat puts the build (same folder tools/release-beta.ps1 passes with /DPublishDir)
+  #define PublishDir "C:\Users\Mark\OneDrive\Documents\RDXC\Publish\RHI"
+#endif
+#ifndef InstallerOutputDir
+  #define InstallerOutputDir SourcePath
+#endif
+#ifndef MyAppVersion
+  #define MyAppVersion GetVersionNumbersString(PublishDir + "\RHI.exe")
+#endif
 #define MyAppPublisher "RankFTW"
 #define MyAppURL "www.github.com/rankftw"
 #define MyAppExeName "RHI.exe"
 
 [Setup]
-; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
-; (To generate a new GUID, click Tools | Generate GUID inside the IDE.)
 AppId={{05342962-55F5-4BA3-BFD3-DBA01D2B8BCB}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-;AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
-; "ArchitecturesAllowed=x64compatible" specifies that Setup cannot run
-; on anything but x64 and Windows 11 on Arm.
 ArchitecturesAllowed=x64compatible
-; "ArchitecturesInstallIn64BitMode=x64compatible" requests that the
-; install be done in "64-bit mode" on x64 or Windows 11 on Arm,
-; meaning it should use the native 64-bit Program Files directory and
-; the 64-bit view of the registry.
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
-; Uncomment the following line to run in non administrative install mode (install for current user only).
-;PrivilegesRequired=lowest
-OutputDir=C:\Users\Mark\OneDrive\Documents\RDXC\Installers
+; Always show the folder page (pre-filled with the previous install folder), so an update run by hand can be
+; pointed at the folder the user actually runs RHI from. Inno's default (auto) skips it once any install is recorded.
+DisableDirPage=no
+OutputDir={#InstallerOutputDir}
 OutputBaseFilename=RHI-Setup
-SetupIconFile=C:\Users\Mark\OneDrive\Documents\RDXC\icon.ico
-SolidCompression=yes
+SetupIconFile={#PublishDir}\icon.ico
+; SolidCompression=no avoids ML false positives (e.g. DeepInstinct) on unsigned high-entropy solid LZMA2 blobs (~3.5 MB larger).
+SolidCompression=no
 WizardStyle=modern dynamic
+#if VER >= 0x06070000
+; Inno Setup 6.7+ enables RedirectionGuard by default and passes it to [Run] children on elevated runs,
+; which blocks RHI from traversing user-created NTFS junctions (error 448).
+RedirectionGuard=no
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -45,21 +52,152 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "C:\Users\Mark\OneDrive\Documents\RDXC\Publish\RHI\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\Mark\OneDrive\Documents\RDXC\Publish\RHI\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; NOTE: Don't use "Flags: ignoreversion" on any shared system files
+; The publish folder is also where RHI is run from during development, so leave out debug symbols, leftovers
+; (*.old / *.tmp / *.bak in any folder) and a portable-mode data folder (settings, GitHub token, unlock.txt).
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.old,*.tmp,*.bak,*.pdb,\Data,\portable.mode"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
+[UninstallRun]
+; Admin Mode's scheduled task starts this install's RHI.exe by full path: left behind, a later install elsewhere
+; (or the portable copy) would launch nothing when Admin Mode relaunches through it (issue #147)
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""RHI Admin Mode"" /F"; Flags: runhidden; RunOnceId: "DeleteAdminModeTask"
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\RHI"
+Type: filesandordirs; Name: "{app}\Data"
+Type: files; Name: "{app}\portable.mode"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent; BeforeInstall: BeginForegroundHandoff; AfterInstall: CompleteForegroundHandoff
+; RHI's in-app updater runs this installer with /SILENT (no wizard pages, issue #76): reopen RHI afterwards. As the
+; user who started the update, so an RHI that ran unelevated stays unelevated (Admin Mode elevates it through its task).
+; No foreground hand-off page here: it needs the wizard, which a silent install doesn't show.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [Code]
+const
+  ForegroundReadyProperty = 'RHI.ForegroundReady.v1';
+  ForegroundRequestMessage = 'RHI.ForegroundRequest.v1';
+
+var
+  ForegroundProgress: TOutputProgressWizardPage;
+
+function FindNextTopLevelWindow(Parent, AfterWindow: HWND; ClassName, WindowName: Longint): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
+function ReadWindowProperty(Window: HWND; Name: String): THandle;
+  external 'GetPropW@user32.dll stdcall';
+function ReadWindowProcessId(Window: HWND; var ProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenTargetProcess(Access: DWORD; InheritHandle: BOOL; ProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function ReadProcessImage(Process: THandle; Flags: DWORD; FileName: String; var Size: DWORD): BOOL;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function CloseTargetHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+function GrantForegroundPermission(ProcessId: DWORD): BOOL;
+  external 'AllowSetForegroundWindow@user32.dll stdcall';
+function RegisterForegroundMessage(Name: String): UINT;
+  external 'RegisterWindowMessageW@user32.dll stdcall';
+function PostForegroundMessage(Window: HWND; Message: UINT; WParam: LongWord; LParam: Longint): BOOL;
+  external 'PostMessageW@user32.dll stdcall';
+
+function IsInstalledRhiProcess(ProcessId: DWORD): Boolean;
+var
+  Process: THandle;
+  ImagePath: String;
+  Size: DWORD;
+begin
+  Result := False;
+  Process := OpenTargetProcess($1000, False, ProcessId);
+  if Process = 0 then Exit;
+  try
+    Size := 32768;
+    SetLength(ImagePath, Size);
+    if ReadProcessImage(Process, 0, ImagePath, Size) then
+    begin
+      SetLength(ImagePath, Size);
+      Result := CompareText(ImagePath, ExpandConstant('{app}\{#MyAppExeName}')) = 0;
+    end;
+  finally
+    CloseTargetHandle(Process);
+  end;
+end;
+
+function FindReadyRhiWindow(var ProcessId: DWORD): HWND;
+var
+  Window: HWND;
+begin
+  Result := 0;
+  Window := FindNextTopLevelWindow(0, 0, 0, 0);
+  while Window <> 0 do
+  begin
+    if ReadWindowProperty(Window, ForegroundReadyProperty) = 1 then
+    begin
+      ProcessId := 0;
+      ReadWindowProcessId(Window, ProcessId);
+      if (ProcessId <> 0) and IsInstalledRhiProcess(ProcessId) then
+      begin
+        Result := Window;
+        Exit;
+      end;
+    end;
+    Window := FindNextTopLevelWindow(0, Window, 0, 0);
+  end;
+end;
+
+procedure BeginForegroundHandoff;
+begin
+  ForegroundProgress := CreateOutputProgressPage('Starting RHI', 'Waiting for the application window...');
+  ForegroundProgress.SetText('Starting RHI (including Admin Mode, if enabled)...', '');
+  ForegroundProgress.Show;
+end;
+
+procedure CompleteForegroundHandoff;
+var
+  Window: HWND;
+  ProcessId, CurrentProcessId: DWORD;
+  Message: UINT;
+  Attempt: Integer;
+begin
+  Window := 0;
+  ProcessId := 0;
+  try
+    for Attempt := 0 to 199 do
+    begin
+      ForegroundProgress.SetProgress(Attempt, 200);
+      Window := FindReadyRhiWindow(ProcessId);
+      if Window <> 0 then Break;
+      Sleep(50);
+    end;
+  finally
+    ForegroundProgress.Hide;
+  end;
+
+  if Window = 0 then
+  begin
+    Log('RHI foreground handoff: no ready window within 10 seconds; normal activation remains available.');
+    Exit;
+  end;
+
+  CurrentProcessId := 0;
+  ReadWindowProcessId(Window, CurrentProcessId);
+  if (CurrentProcessId <> ProcessId) or not IsInstalledRhiProcess(ProcessId) then Exit;
+  Message := RegisterForegroundMessage(ForegroundRequestMessage);
+  if Message = 0 then Exit;
+
+  if GrantForegroundPermission(ProcessId) then
+    Log(Format('RHI foreground permission granted to PID %d.', [ProcessId]))
+  else
+    Log(Format('RHI foreground permission refused for PID %d; RHI will use taskbar attention if necessary.', [ProcessId]));
+
+  WizardForm.Hide;
+  if not PostForegroundMessage(Window, Message, 0, 0) then
+    Log('RHI foreground handoff: could not post activation request.');
+end;
+
 function IsRhiRunning(): Boolean;
 var
   WMI: Variant;
@@ -75,24 +213,110 @@ begin
   end;
 end;
 
+function GetRunningRhiDir(): String;
+var
+  WMI, Procs, Proc: Variant;
+  ExePath: String;
+  I: Integer;
+begin
+  Result := '';
+  try
+    WMI := CreateOleObject('WbemScripting.SWbemLocator');
+    WMI := WMI.ConnectServer('.', 'root\cimv2');
+    Procs := WMI.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name="RHI.exe"');
+    if Procs.Count > 0 then
+    begin
+      for I := 0 to Procs.Count - 1 do
+      begin
+        Proc := Procs.ItemIndex(I);
+        if not VarIsNull(Proc.ExecutablePath) then
+        begin
+          ExePath := Proc.ExecutablePath;
+          if ExePath <> '' then
+          begin
+            Result := ExtractFileDir(ExePath);
+            Exit;
+          end;
+        end;
+      end;
+    end;
+  except
+  end;
+end;
+
+function HasVersion10Folder(Pattern: String): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Pattern, FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          Result := True;
+          Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+// The .NET 10 Desktop Runtime (x64) brings both runtimes RHI needs: Microsoft.NETCore.App (RHI, RHI.Cli) and
+// Microsoft.WindowsDesktop.App (RHI.DropHelper). Looks in the install folder (Program Files\dotnet, or
+// Program Files\dotnet\x64 for x64 .NET on Windows on ARM) and in the registry the .NET installer writes (32-bit view).
+function HasDotNet10DesktopRuntime(): Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  Result := HasVersion10Folder(ExpandConstant('{commonpf64}\dotnet\shared\Microsoft.WindowsDesktop.App\10.*'))
+    or HasVersion10Folder(ExpandConstant('{commonpf64}\dotnet\x64\shared\Microsoft.WindowsDesktop.App\10.*'));
+  if Result then Exit;
+  if RegGetValueNames(HKLM32, 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App', Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if Copy(Names[I], 1, 3) = '10.' then
+      begin
+        Result := True;
+        Exit;
+      end;
+end;
+
 function InitializeSetup(): Boolean;
 var
-  SignalDir, SignalPath: String;
-  WaitCount: Integer;
+  RunningDir, SignalDir, SignalPath: String;
+  WaitCount, ErrorCode: Integer;
 begin
   Result := True;
 
-  // Only signal if RHI is actually running
+  if not HasDotNet10DesktopRuntime() then
+  begin
+    if MsgBox(
+      'RHI requires the .NET 10 Desktop Runtime (x64), which was not found on this PC.' + #13#10 + #13#10 +
+      'Open the official Microsoft download page now? (Install it, then run RHI Setup again.)',
+      mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      ShellExec('open', 'https://dotnet.microsoft.com/download/dotnet/10.0', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      Result := False;
+      Exit;
+    end;
+  end;
+
   if not IsRhiRunning() then Exit;
 
-  // Write shutdown signal file to %LocalAppData%\RHI\
-  SignalDir := ExpandConstant('{localappdata}\RHI');
+  RunningDir := GetRunningRhiDir();
+  if (RunningDir <> '') and FileExists(RunningDir + '\portable.mode') then
+    SignalDir := RunningDir + '\Data'
+  else
+    SignalDir := ExpandConstant('{localappdata}\RHI');
   if not DirExists(SignalDir) then
     ForceDirectories(SignalDir);
   SignalPath := SignalDir + '\rhi_shutdown_requested';
   SaveStringToFile(SignalPath, 'update', False);
 
-  // Wait up to 10 seconds for RHI to close itself
   WaitCount := 0;
   while (WaitCount < 20) and IsRhiRunning() do
   begin
@@ -100,6 +324,5 @@ begin
     WaitCount := WaitCount + 1;
   end;
 
-  // If still running, Inno's default CloseApplications will handle it
+  DeleteFile(SignalPath);
 end;
-

@@ -9,13 +9,12 @@ namespace RenoDXCommander.Services;
 /// Enumerates supported display resolutions and changes/restores the desktop resolution.
 /// Used by the Resolution Auto-Toggle feature (dev-only, gated by DevUnlockService).
 /// </summary>
-public static class ResolutionToggleService
+public static partial class ResolutionToggleService
 {
     // ── Win32 P/Invoke ────────────────────────────────────────────────────────
 
     private const int ENUM_CURRENT_SETTINGS = -1;
     private const int CDS_UPDATEREGISTRY = 0x00000001;
-    private const int CDS_TEST = 0x00000002;
     private const int DISP_CHANGE_SUCCESSFUL = 0;
     private const int DM_PELSWIDTH = 0x00080000;
     private const int DM_PELSHEIGHT = 0x00100000;

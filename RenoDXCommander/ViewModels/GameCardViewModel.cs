@@ -1,10 +1,14 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using Microsoft.UI.Dispatching;
 using RenoDXCommander.Models;
 
 namespace RenoDXCommander.ViewModels;
 
 public partial class GameCardViewModel : ObservableObject
 {
+    // ── Dispatcher for UI thread access from background tasks ─────────────────────
+    public DispatcherQueue? DispatcherQueue { get; set; }
+
     // ── Core observable properties ────────────────────────────────────────────────
     [ObservableProperty] private string _gameName = "";
     [ObservableProperty] private string _maintainer = "";
@@ -20,9 +24,13 @@ public partial class GameCardViewModel : ObservableObject
     [ObservableProperty] private bool _isHidden = false;
     [ObservableProperty] private bool _isFavourite = false;
     [ObservableProperty] private bool _isRunning = false;
+    [ObservableProperty] private bool _isSuspended = false;
+    [ObservableProperty] private long _suspendedVramBytes = 0;
 
     [ObservableProperty] private bool _isExternalOnly;
     [ObservableProperty] private bool _isRtxHdrEnabled;
+    [ObservableProperty] private bool _isAutoHdrEnabled;
+    [ObservableProperty] private int  _autoHdrStrength = 50; // 0–100, maps to AutoHDRStrength registry value
     [ObservableProperty] private bool _isGenericMod;
     [ObservableProperty] private string _externalUrl   = "";
     [ObservableProperty] private string _externalLabel = "";
@@ -97,6 +105,27 @@ public partial class GameCardViewModel : ObservableObject
     [ObservableProperty] private string     _refActionMessage = "";
     [ObservableProperty] private string?    _refInstalledVersion;
 
+    // ── MFG Ada Unlock cached state (Extras section) ─────────────────────────────
+    // Pre-computed in BuildCards/CacheLoad so File.Exists() doesn't run on UI thread
+    private bool _mfgAdaInstalled;
+    public bool MfgAdaInstalled => _mfgAdaInstalled;
+
+    private bool _mfgAdaRtx40Conflict;
+    public bool MfgAdaRtx40Conflict => _mfgAdaRtx40Conflict;
+
+    private bool _rtx40MfgInstalled;
+    public bool Rtx40MfgInstalled => _rtx40MfgInstalled;
+
+    /// <summary>
+    /// Sets the cached MFG state. Called from BuildCards/CacheLoad on background threads.
+    /// </summary>
+    public void SetMfgState(bool mfgAdaInstalled, bool mfgAdaRtx40Conflict, bool rtx40MfgInstalled)
+    {
+        _mfgAdaInstalled = mfgAdaInstalled;
+        _mfgAdaRtx40Conflict = mfgAdaRtx40Conflict;
+        _rtx40MfgInstalled = rtx40MfgInstalled;
+    }
+
     // ── DLL Naming Override ─────────────────────────────────────────────────────
     [ObservableProperty] private bool _dllOverrideEnabled = false;
 
@@ -114,6 +143,9 @@ public partial class GameCardViewModel : ObservableObject
     // ── Sidebar selection state ───────────────────────────────────────────────────
     [ObservableProperty] private bool _isSelected;
 
+    /// <summary>One of several games picked in the game list (Ctrl / Shift click), highlighted like the selected one.</summary>
+    [ObservableProperty] private bool _isMultiSelected;
+
     // ── Card grid highlight state ─────────────────────────────────────────────────
     [ObservableProperty] private bool _cardHighlighted = false;
 
@@ -128,6 +160,9 @@ public partial class GameCardViewModel : ObservableObject
     public string? LumaNotesUrlLabel { get; set; }
     public bool IsManuallyAdded { get; set; }
     public DetectedGame? DetectedGame         { get; set; }
+
+    /// <summary>True when Steam's appinfo.vdf flags this game with Valve Anti-Cheat (category_8).</summary>
+    public bool IsVacProtected => DetectedGame?.IsVacProtected == true;
     public InstalledModRecord? InstalledRecord { get; set; }
 
     /// <summary>Set by MainViewModel for games that default to UE-Extended + Native HDR label.</summary>
@@ -136,11 +171,17 @@ public partial class GameCardViewModel : ObservableObject
     /// <summary>Set by MainViewModel for games in the manifest ueExtendedGames list (but NOT native HDR).</summary>
     public bool IsManifestUeExtended { get; set; }
 
-    /// <summary>Set by MainViewModel for games in the manifest lumaRenodxCompat list — allows RenoDX alongside Luma.</summary>
-    public bool LumaRenodxCompatible { get; set; }
 
     /// <summary>Set by MainViewModel for games in the manifest engineIniPathOverrides — overrides auto-detected project name for Engine.ini deployment.</summary>
     public string? EngineIniProjectOverride { get; set; }
+
+    /// <summary>
+    /// Cached result of resolving the game's AppData/Documents config root path.
+    /// Pre-computed on background threads in BuildCards and CacheLoad so the UI thread never
+    /// does filesystem I/O when painting the detail panel.
+    /// Null means no resolvable config folder was found (AppData button hidden).
+    /// </summary>
+    public string? GameConfigRootPath { get; set; }
 
     /// <summary>True if this card represents an emulator (e.g. Ryubing). Affects install flow (bundle download).</summary>
     public bool IsEmulator { get; set; }
@@ -166,7 +207,12 @@ public partial class GameCardViewModel : ObservableObject
         {
             await Task.Delay(delayMs);
             if (_fadeTokens.TryGetValue(tokenKey, out var current) && current == token)
-                setter("");
+            {
+                if (DispatcherQueue != null)
+                    DispatcherQueue.TryEnqueue(() => setter(""));
+                else
+                    setter("");  // Fallback (rare) — if dispatcher not set, risk PropertyChanged on bg thread
+            }
         });
     }
 
@@ -190,12 +236,23 @@ public partial class GameCardViewModel : ObservableObject
     /// </summary>
     public void NotifyAll()
     {
+        // The list is the same for every card and every call: build it once.
+        foreach (var args in s_notifyAllArgs ??= BuildNotifyAllList())
+            OnPropertyChanged(args);
+    }
+
+    private static System.ComponentModel.PropertyChangedEventArgs[]? s_notifyAllArgs;
+
+    /// <summary>Every property <see cref="NotifyAll"/> raises, each once, in order.</summary>
+    private static System.ComponentModel.PropertyChangedEventArgs[] BuildNotifyAllList()
+    {
         var notified = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<System.ComponentModel.PropertyChangedEventArgs>(256);
 
         void NotifyOnce(string propertyName)
         {
             if (notified.Add(propertyName))
-                OnPropertyChanged(propertyName);
+                list.Add(new System.ComponentModel.PropertyChangedEventArgs(propertyName));
         }
 
         // ── RenoDX: Status dependents ─────────────────────────────────────────
@@ -362,6 +419,28 @@ public partial class GameCardViewModel : ObservableObject
         NotifyOnce(nameof(IsOsNotInstalling));
         NotifyOnce(nameof(OsIniExists));
 
+        // ── INI existence cached properties ──────────────────────────
+        NotifyOnce(nameof(DcIniExists));
+        NotifyOnce(nameof(UlIniExists));
+        NotifyOnce(nameof(VulkanRsIniExists));
+
+        // ── DLSS/Streamline backup cached properties ─────────────────
+        NotifyOnce(nameof(DlssHasBackup));
+        NotifyOnce(nameof(DlssdHasBackup));
+        NotifyOnce(nameof(DlssgHasBackup));
+        NotifyOnce(nameof(DlssnrHasBackup));
+        NotifyOnce(nameof(StreamlineHasBackup));
+        NotifyOnce(nameof(HasAnyDlssBackup));
+
+        // ── Vulkan layer cached properties ───────────────────────────
+        NotifyOnce(nameof(VulkanLayerInstalled));
+        NotifyOnce(nameof(VulkanLayerInstalledVersion));
+
+        // ── MFG Ada cached properties ────────────────────────────────
+        NotifyOnce(nameof(MfgAdaInstalled));
+        NotifyOnce(nameof(MfgAdaRtx40Conflict));
+        NotifyOnce(nameof(Rtx40MfgInstalled));
+
         // ── DXVK: DxvkStatus dependents ─────────────────────────────
         NotifyOnce(nameof(DxvkStatusDot));
         NotifyOnce(nameof(DxvkActionLabel));
@@ -451,5 +530,7 @@ public partial class GameCardViewModel : ObservableObject
         // ── Nexus Mods / PCGW link computed properties ───────────────────────
         NotifyOnce(nameof(HasNexusModsUrl));
         NotifyOnce(nameof(HasPcgwUrl));
+
+        return list.ToArray();
     }
 }

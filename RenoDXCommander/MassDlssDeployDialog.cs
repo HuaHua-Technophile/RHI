@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Services;
 using RenoDXCommander.ViewModels;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander;
 
@@ -19,9 +20,10 @@ public class MassDlssDeployDialog
     private readonly XamlRoot _xamlRoot;
     private readonly Action? _onComplete;
 
-    private const string NoneOption = "None";
-    private const string DefaultOption = "Default (Restore)";
-    private const string CustomOption = "Custom";
+    // Shown in the combos and compared with SelectedItem in this file only (the language can't change while RHI runs)
+    private static string NoneOption => L("None");
+    private static string DefaultOption => L("Default (Restore)");
+    private static string CustomOption => L("Custom");
 
     public MassDlssDeployDialog(MainViewModel viewModel, IDlssStreamlineService dlssService, XamlRoot xamlRoot, Action? onComplete = null)
     {
@@ -43,9 +45,9 @@ public class MassDlssDeployDialog
         {
             var emptyDialog = new ContentDialog
             {
-                Title = "No DLSS/Streamline Games",
-                Content = "No games with DLSS or Streamline DLLs were detected.\nRun a Full Refresh to scan for them.",
-                CloseButtonText = "OK",
+                Title = L("No DLSS/Streamline Games"),
+                Content = L("No games with DLSS or Streamline DLLs were detected.\nRun a Full Refresh to scan for them."),
+                CloseButtonText = L("OK"),
                 XamlRoot = _xamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -65,30 +67,30 @@ public class MassDlssDeployDialog
                 Content = card.GameName,
                 FontSize = 12,
                 IsEnabled = !isV1,
-                Foreground = new SolidColorBrush(isV1
+                Foreground = UIFactory.ThemedBrush(isV1
                     ? Windows.UI.Color.FromArgb(255, 120, 120, 120)
                     : Windows.UI.Color.FromArgb(255, 220, 220, 220)),
             };
             if (isV1)
-                ToolTipService.SetToolTip(cb, "Skipped — v1.x DLSS/Streamline not compatible with newer versions");
+                ToolTipService.SetToolTip(cb, L("Skipped — v1.x DLSS/Streamline not compatible with newer versions"));
             checkBoxes.Add(cb);
             gameListPanel.Children.Add(cb);
         }
 
         var selectAllBtn = new Button
         {
-            Content = "Select All", FontSize = 11, Padding = new Thickness(8, 4, 8, 4),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 30, 40, 60)),
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
+            Content = L("Select All"), FontSize = 11, Padding = new Thickness(8, 4, 8, 4),
+            Background = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 30, 40, 60)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
             CornerRadius = new CornerRadius(6),
         };
         selectAllBtn.Click += (_, _) => { foreach (var cb in checkBoxes) if (cb.IsEnabled) cb.IsChecked = true; };
 
         var deselectAllBtn = new Button
         {
-            Content = "Deselect All", FontSize = 11, Padding = new Thickness(8, 4, 8, 4),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 30, 40, 60)),
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
+            Content = L("Deselect All"), FontSize = 11, Padding = new Thickness(8, 4, 8, 4),
+            Background = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 30, 40, 60)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
             CornerRadius = new CornerRadius(6),
         };
         deselectAllBtn.Click += (_, _) => { foreach (var cb in checkBoxes) cb.IsChecked = false; };
@@ -108,49 +110,73 @@ public class MassDlssDeployDialog
 
         // ── Right side: Version dropdowns (pre-populated with saved defaults) ──
         var settings = _viewModel.Settings;
-        var dlssCombo = BuildVersionCombo(_dlssService.DlssVersions, settings.DefaultDlssVersion);
-        var dlssdCombo = BuildVersionCombo(_dlssService.DlssdVersions, settings.DefaultDlssdVersion);
-        var dlssgCombo = BuildVersionCombo(_dlssService.DlssgVersions, settings.DefaultDlssgVersion);
-        var slCombo = BuildVersionCombo(_dlssService.StreamlineVersions, settings.DefaultStreamlineVersion);
+        var dlssCombo  = BuildVersionCombo(_dlssService.DlssVersions,       settings.DefaultDlssVersion,  includeDriverOverride: true, currentDriverOverride: settings.DefaultSrDriverOverride);
+        var dlssdCombo = BuildVersionCombo(_dlssService.DlssdVersions,      settings.DefaultDlssdVersion, includeDriverOverride: true, currentDriverOverride: settings.DefaultRrDriverOverride);
+        var dlssgCombo = BuildVersionCombo(_dlssService.DlssgVersions,      settings.DefaultDlssgVersion, includeDriverOverride: true, currentDriverOverride: settings.DefaultFgDriverOverride);
+        var slCombo    = BuildVersionCombo(_dlssService.StreamlineVersions,  settings.DefaultStreamlineVersion);
+
+        // WinUI 3 ContentDialog ComboBoxes can leave stale text rendered in ContentPresenter when
+        // switching selections; force ContentPresenter to rebind to the new SelectedItem cleanly.
+        static void RefreshComboPresenter(ComboBox cb)
+        {
+            cb.SelectionChanged += (_, _) =>
+            {
+                if (FindDescendant<ContentPresenter>(cb, "ContentPresenter") is { } cp)
+                {
+                    cp.Content = null;
+                    cp.Content = cb.SelectedItem;
+                }
+            };
+        }
+        RefreshComboPresenter(dlssCombo);
+        RefreshComboPresenter(dlssdCombo);
+        RefreshComboPresenter(dlssgCombo);
+        RefreshComboPresenter(slCombo);
 
         // ── Preset dropdowns (pre-populated with saved defaults) ──
         var srPresetCombo = BuildPresetCombo(DlssPresetService.SrPresets, settings.DefaultSrPreset);
         var rrPresetCombo = BuildPresetCombo(DlssPresetService.RrPresets, settings.DefaultRrPreset);
         var fgPresetCombo = BuildPresetCombo(DlssPresetService.FgPresets, settings.DefaultFgPreset);
+        RefreshComboPresenter(srPresetCombo);
+        RefreshComboPresenter(rrPresetCombo);
+        RefreshComboPresenter(fgPresetCombo);
 
-        var rightPanel = new StackPanel { Spacing = 8, Width = 280 };
-        rightPanel.Children.Add(BuildDropdownSection("DLSS Super Resolution", dlssCombo));
-        rightPanel.Children.Add(BuildDropdownSection("DLSS Ray Reconstruction", dlssdCombo));
-        rightPanel.Children.Add(BuildDropdownSection("DLSS Frame Generation", dlssgCombo));
+        var rightPanel = new StackPanel { Spacing = 8, Width = 320 };
+        rightPanel.Children.Add(BuildDropdownSection(L("DLSS Super Resolution"), dlssCombo));
+        rightPanel.Children.Add(BuildDropdownSection(L("DLSS Ray Reconstruction"), dlssdCombo));
+        rightPanel.Children.Add(BuildDropdownSection(L("DLSS Frame Generation"), dlssgCombo));
         rightPanel.Children.Add(BuildDropdownSection("Streamline", slCombo));
 
         // Presets section
         rightPanel.Children.Add(new Border
         {
             Height = 1,
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
+            Background = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
             Margin = new Thickness(0, 4, 0, 4),
         });
-        rightPanel.Children.Add(BuildDropdownSection("SR Preset", srPresetCombo));
-        rightPanel.Children.Add(BuildDropdownSection("RR Preset", rrPresetCombo));
-        rightPanel.Children.Add(BuildDropdownSection("FG Preset", fgPresetCombo));
+        rightPanel.Children.Add(BuildDropdownSection(L("SR Preset"), srPresetCombo));
+        rightPanel.Children.Add(BuildDropdownSection(L("RR Preset"), rrPresetCombo));
+        rightPanel.Children.Add(BuildDropdownSection(L("FG Preset"), fgPresetCombo));
 
         // Auto-create profiles checkbox
         var autoCreateCheck = new CheckBox
         {
-            Content = "Auto-create NVIDIA profiles",
+            Content = L("Auto-create NVIDIA profiles"),
             IsChecked = true,
             FontSize = 11,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 180, 190, 220)),
             Margin = new Thickness(0, 4, 0, 0),
         };
+        ToolTipService.SetToolTip(autoCreateCheck,
+            L("If a game has no matching NVIDIA driver profile, create one so the presets can be applied. "
+            + "Also adds the game's exe to a matched profile that's missing it."));
         rightPanel.Children.Add(autoCreateCheck);
 
         // ── Separator ──
         var separator = new Border
         {
             Width = 1,
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
+            Background = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
             VerticalAlignment = VerticalAlignment.Stretch,
             Margin = new Thickness(16, 0, 16, 0),
         };
@@ -159,7 +185,7 @@ public class MassDlssDeployDialog
         var rightSeparator = new Border
         {
             Width = 1,
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
+            Background = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 60, 70, 90)),
             VerticalAlignment = VerticalAlignment.Stretch,
             Margin = new Thickness(16, 0, 0, 0),
         };
@@ -182,15 +208,15 @@ public class MassDlssDeployDialog
         // ── Dialog ──
         var dialog = new ContentDialog
         {
-            Title = "Batch DLSS & Streamline Deploy",
+            Title = L("Batch DLSS & Streamline Deploy"),
             Content = mainGrid,
-            PrimaryButtonText = "Deploy",
-            SecondaryButtonText = "Restore",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = L("Deploy"),
+            SecondaryButtonText = L("Restore"),
+            CloseButtonText = L("Cancel"),
             XamlRoot = _xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
-        dialog.Resources["ContentDialogMaxWidth"] = 750.0;
+        dialog.Resources["ContentDialogMaxWidth"] = 800.0;
 
         var result = await DialogService.ShowSafeAsync(dialog);
 
@@ -211,25 +237,31 @@ public class MassDlssDeployDialog
         ComboBox srPresetCombo, ComboBox rrPresetCombo, ComboBox fgPresetCombo,
         bool autoCreateProfiles)
     {
-        var dlssVersion = dlssCombo.SelectedItem as string;
+        var dlssVersion  = dlssCombo.SelectedItem  as string;
         var dlssdVersion = dlssdCombo.SelectedItem as string;
         var dlssgVersion = dlssgCombo.SelectedItem as string;
-        var slVersion = slCombo.SelectedItem as string;
+        var slVersion    = slCombo.SelectedItem    as string;
 
         var srPresetSelection = srPresetCombo.SelectedItem as string;
         var rrPresetSelection = rrPresetCombo.SelectedItem as string;
         var fgPresetSelection = fgPresetCombo.SelectedItem as string;
 
+        // "NVIDIA Override" in the version combo means: write the driver DLL override, skip file swap
+        bool srDriverEnable = dlssVersion  == NvidiaOverrideOption;
+        bool rrDriverEnable = dlssdVersion == NvidiaOverrideOption;
+        bool fgDriverEnable = dlssgVersion == NvidiaOverrideOption;
+
         // Nothing selected at all
-        bool anyDllSelected = dlssVersion != NoneOption || dlssdVersion != NoneOption || dlssgVersion != NoneOption || slVersion != NoneOption;
+        bool anyDllSelected    = dlssVersion  != NoneOption || dlssdVersion != NoneOption || dlssgVersion != NoneOption || slVersion != NoneOption;
         bool anyPresetSelected = srPresetSelection != NoneOption || rrPresetSelection != NoneOption || fgPresetSelection != NoneOption;
         if (!anyDllSelected && !anyPresetSelected)
             return;
 
         int dlssCount = 0, dlssdCount = 0, dlssgCount = 0, slCount = 0;
         int srPresetCount = 0, rrPresetCount = 0, fgPresetCount = 0, presetMissedCount = 0;
-        int skippedNoComponent = 0, skippedAlreadyAtVersion = 0;
-
+        int srDriverCount = 0, rrDriverCount = 0, fgDriverCount = 0;
+        int skippedNoComponent = 0, skippedAlreadyAtVersion = 0, skippedOwned = 0;
+        var failedGames = new List<string>();
         // Set auto-create flag on preset service
         var presetService = App.Services.GetRequiredService<DlssPresetService>();
         var previousAutoCreate = presetService.AutoCreateProfiles;
@@ -239,9 +271,9 @@ public class MassDlssDeployDialog
         // Show progress
         var progressText = new TextBlock
         {
-            Text = "Deploying to selected games...",
+            Text = L("Deploying to selected games..."),
             FontSize = 12,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 200, 200, 200)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 200, 200, 200)),
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -268,14 +300,14 @@ public class MassDlssDeployDialog
 
         var progressDialog = new ContentDialog
         {
-            Title = "Deploying...",
+            Title = L("Deploying..."),
             Content = progressContainer,
             XamlRoot = _xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
 
-        _ = DialogService.ShowSafeAsync(progressDialog);
-        await Task.Delay(100); // Let dialog render
+        await using var progressSession = await DialogService.ShowProgressAsync(progressDialog, 10);
+        if (progressSession == null) return;
 
         // Count selected games for progress
         int totalSelected = 0;
@@ -292,122 +324,155 @@ public class MassDlssDeployDialog
             var detection = card.DlssDetection;
             if (detection == null) { skippedNoComponent++; continue; }
 
+            // Skip games whose install folder no longer exists — avoids hangs on
+            // deleted/moved/disconnected paths
+            if (string.IsNullOrEmpty(card.InstallPath) || !Directory.Exists(card.InstallPath))
+            {
+                CrashReporter.Log($"[MassDlssDeployDialog] Skipping '{card.GameName}' — install path not found: '{card.InstallPath}'");
+                skippedNoComponent++;
+                continue;
+            }
+
             processed++;
             progressText.Text = $"[{processed}/{totalSelected}] {card.GameName}";
             await Task.Delay(1); // Yield to UI thread so text updates visually
-
-            // DLSS SR — skip v1.x
-            if (dlssVersion != NoneOption && detection.DlssPath != null
-                && !(card.DlssInstalledVersion?.StartsWith("1.") == true))
+            try
             {
-                if (dlssVersion == DefaultOption)
+
+                // DLSS SR — skip v1.x
+                if (dlssVersion != NoneOption && detection.DlssPath != null
+                    && !(card.DlssInstalledVersion?.StartsWith("1.") == true))
                 {
-                    if (_dlssService.HasBackup(detection.DlssPath))
-                    { _dlssService.Restore(detection.DlssPath); dlssCount++; }
+                    if (srDriverEnable)
+                    {
+                        if (presetService.IsSupported && card.HasDlss)
+                        { presetService.SetSrDriverOverride(card.GameName, card.InstallPath, true); srDriverCount++; }
+                    }
+                    else if (dlssVersion == DefaultOption)
+                    {
+                        if (_dlssService.HasBackup(detection.DlssPath))
+                        { if (_dlssService.Restore(detection.DlssPath, card.InstallPath)) dlssCount++; else skippedOwned++; }
+                    }
+                    else if (dlssVersion == CustomOption)
+                    {
+                        await _dlssService.SwapDlssCustomAsync(detection.DlssPath); dlssCount++;
+                    }
+                    else
+                    {
+                        var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssPath));
+                        if (installed == dlssVersion) { skippedAlreadyAtVersion++; }
+                        else { await _dlssService.SwapDlssAsync(detection.DlssPath, dlssVersion!); dlssCount++; }
+                    }
                 }
-                else if (dlssVersion == CustomOption)
+                else if (dlssVersion != NoneOption && detection.DlssPath == null) { skippedNoComponent++; }
+
+                // DLSS RR
+                if (dlssdVersion != NoneOption && detection.DlssdPath != null)
                 {
-                    await _dlssService.SwapDlssCustomAsync(detection.DlssPath); dlssCount++;
+                    if (rrDriverEnable)
+                    {
+                        if (presetService.IsSupported && card.HasDlssd)
+                        { presetService.SetRrDriverOverride(card.GameName, card.InstallPath, true); rrDriverCount++; }
+                    }
+                    else if (dlssdVersion == DefaultOption)
+                    {
+                        if (_dlssService.HasBackup(detection.DlssdPath))
+                        { if (_dlssService.Restore(detection.DlssdPath, card.InstallPath)) dlssdCount++; else skippedOwned++; }
+                    }
+                    else if (dlssdVersion == CustomOption)
+                    {
+                        await _dlssService.SwapDlssCustomAsync(detection.DlssdPath); dlssdCount++;
+                    }
+                    else
+                    {
+                        var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssdPath));
+                        if (installed == dlssdVersion) { skippedAlreadyAtVersion++; }
+                        else { await _dlssService.SwapDlssdAsync(detection.DlssdPath, dlssdVersion!); dlssdCount++; }
+                    }
                 }
-                else
+                else if (dlssdVersion != NoneOption && detection.DlssdPath == null) { skippedNoComponent++; }
+
+                // DLSS FG
+                if (dlssgVersion != NoneOption && detection.DlssgPath != null)
                 {
-                    var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssPath));
-                    if (installed == dlssVersion) { skippedAlreadyAtVersion++; }
-                    else { await _dlssService.SwapDlssAsync(detection.DlssPath, dlssVersion!); dlssCount++; }
+                    if (fgDriverEnable)
+                    {
+                        if (presetService.IsSupported && card.HasDlssg)
+                        { presetService.SetFgDriverOverride(card.GameName, card.InstallPath, true); fgDriverCount++; }
+                    }
+                    else if (dlssgVersion == DefaultOption)
+                    {
+                        if (_dlssService.HasBackup(detection.DlssgPath))
+                        { if (_dlssService.Restore(detection.DlssgPath, card.InstallPath)) dlssgCount++; else skippedOwned++; }
+                    }
+                    else if (dlssgVersion == CustomOption)
+                    {
+                        await _dlssService.SwapDlssCustomAsync(detection.DlssgPath); dlssgCount++;
+                    }
+                    else
+                    {
+                        var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssgPath));
+                        if (installed == dlssgVersion) { skippedAlreadyAtVersion++; }
+                        else { await _dlssService.SwapDlssgAsync(detection.DlssgPath, dlssgVersion!); dlssgCount++; }
+                    }
+                }
+                else if (dlssgVersion != NoneOption && detection.DlssgPath == null) { skippedNoComponent++; }
+
+                // Streamline — skip v1.x
+                if (slVersion != NoneOption && detection.StreamlineFolder != null
+                    && !(card.StreamlineInstalledVersion?.StartsWith("1.") == true))
+                {
+                    if (slVersion == DefaultOption)
+                    {
+                        if (_dlssService.RestoreStreamline(detection.StreamlineFolder, card.InstallPath) == 0) slCount++; else skippedOwned++;
+                    }
+                    else if (slVersion == CustomOption)
+                    {
+                        await _dlssService.SwapStreamlineCustomAsync(detection.StreamlineFolder); slCount++;
+                    }
+                    else
+                    {
+                        var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.StreamlineInterposerPath!));
+                        if (installed == slVersion) { skippedAlreadyAtVersion++; }
+                        else { await _dlssService.SwapStreamlineAsync(detection.StreamlineFolder, slVersion!); slCount++; }
+                    }
+                }
+                else if (slVersion != NoneOption && detection.StreamlineFolder == null) { skippedNoComponent++; }
+
+                // ── Apply presets ──
+                if (anyPresetSelected)
+                {
+                    var profileCountBefore = presetService.IsSupported ? 0 : -1; // can't track if not supported
+                    bool presetApplied = false;
+
+                    if (srPresetSelection != NoneOption)
+                    {
+                        var srValue = GetPresetValue(DlssPresetService.SrPresets, srPresetSelection!);
+                        if (presetService.SetSrPreset(card.GameName, card.InstallPath, srValue))
+                        { srPresetCount++; presetApplied = true; }
+                        else if (!presetApplied) presetMissedCount++;
+                    }
+                    if (rrPresetSelection != NoneOption)
+                    {
+                        var rrValue = GetPresetValue(DlssPresetService.RrPresets, rrPresetSelection!);
+                        if (presetService.SetRrPreset(card.GameName, card.InstallPath, rrValue))
+                        { rrPresetCount++; presetApplied = true; }
+                        else if (!presetApplied) presetMissedCount++;
+                    }
+                    if (fgPresetSelection != NoneOption)
+                    {
+                        var fgValue = GetPresetValue(DlssPresetService.FgPresets, fgPresetSelection!);
+                        if (presetService.SetFgPreset(card.GameName, card.InstallPath, fgValue))
+                        { fgPresetCount++; presetApplied = true; }
+                        else if (!presetApplied) presetMissedCount++;
+                    }
                 }
             }
-            else if (dlssVersion != NoneOption && detection.DlssPath == null) { skippedNoComponent++; }
-
-            // DLSS RR
-            if (dlssdVersion != NoneOption && detection.DlssdPath != null)
+            catch (DlssSwapException ex)
             {
-                if (dlssdVersion == DefaultOption)
-                {
-                    if (_dlssService.HasBackup(detection.DlssdPath))
-                    { _dlssService.Restore(detection.DlssdPath); dlssdCount++; }
-                }
-                else if (dlssdVersion == CustomOption)
-                {
-                    await _dlssService.SwapDlssCustomAsync(detection.DlssdPath); dlssdCount++;
-                }
-                else
-                {
-                    var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssdPath));
-                    if (installed == dlssdVersion) { skippedAlreadyAtVersion++; }
-                    else { await _dlssService.SwapDlssdAsync(detection.DlssdPath, dlssdVersion!); dlssdCount++; }
-                }
-            }
-            else if (dlssdVersion != NoneOption && detection.DlssdPath == null) { skippedNoComponent++; }
-
-            // DLSS FG
-            if (dlssgVersion != NoneOption && detection.DlssgPath != null)
-            {
-                if (dlssgVersion == DefaultOption)
-                {
-                    if (_dlssService.HasBackup(detection.DlssgPath))
-                    { _dlssService.Restore(detection.DlssgPath); dlssgCount++; }
-                }
-                else if (dlssgVersion == CustomOption)
-                {
-                    await _dlssService.SwapDlssCustomAsync(detection.DlssgPath); dlssgCount++;
-                }
-                else
-                {
-                    var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.DlssgPath));
-                    if (installed == dlssgVersion) { skippedAlreadyAtVersion++; }
-                    else { await _dlssService.SwapDlssgAsync(detection.DlssgPath, dlssgVersion!); dlssgCount++; }
-                }
-            }
-            else if (dlssgVersion != NoneOption && detection.DlssgPath == null) { skippedNoComponent++; }
-
-            // Streamline — skip v1.x
-            if (slVersion != NoneOption && detection.StreamlineFolder != null
-                && !(card.StreamlineInstalledVersion?.StartsWith("1.") == true))
-            {
-                if (slVersion == DefaultOption)
-                {
-                    _dlssService.RestoreStreamline(detection.StreamlineFolder); slCount++;
-                }
-                else if (slVersion == CustomOption)
-                {
-                    await _dlssService.SwapStreamlineCustomAsync(detection.StreamlineFolder); slCount++;
-                }
-                else
-                {
-                    var installed = DlssStreamlineService.FormatVersion(_dlssService.GetFileVersion(detection.StreamlineInterposerPath!));
-                    if (installed == slVersion) { skippedAlreadyAtVersion++; }
-                    else { await _dlssService.SwapStreamlineAsync(detection.StreamlineFolder, slVersion!); slCount++; }
-                }
-            }
-            else if (slVersion != NoneOption && detection.StreamlineFolder == null) { skippedNoComponent++; }
-
-            // ── Apply presets ──
-            if (anyPresetSelected)
-            {
-                var profileCountBefore = presetService.IsSupported ? 0 : -1; // can't track if not supported
-                bool presetApplied = false;
-
-                if (srPresetSelection != NoneOption)
-                {
-                    var srValue = GetPresetValue(DlssPresetService.SrPresets, srPresetSelection!);
-                    if (presetService.SetSrPreset(card.GameName, card.InstallPath, srValue))
-                    { srPresetCount++; presetApplied = true; }
-                    else if (!presetApplied) presetMissedCount++;
-                }
-                if (rrPresetSelection != NoneOption)
-                {
-                    var rrValue = GetPresetValue(DlssPresetService.RrPresets, rrPresetSelection!);
-                    if (presetService.SetRrPreset(card.GameName, card.InstallPath, rrValue))
-                    { rrPresetCount++; presetApplied = true; }
-                    else if (!presetApplied) presetMissedCount++;
-                }
-                if (fgPresetSelection != NoneOption)
-                {
-                    var fgValue = GetPresetValue(DlssPresetService.FgPresets, fgPresetSelection!);
-                    if (presetService.SetFgPreset(card.GameName, card.InstallPath, fgValue))
-                    { fgPresetCount++; presetApplied = true; }
-                    else if (!presetApplied) presetMissedCount++;
-                }
+                // Keep going with the other games; report this one at the end
+                CrashReporter.Log($"[MassDlssDeployDialog] '{card.GameName}' failed — {ex.Message}");
+                failedGames.Add($"{card.GameName}: {L(ex.Message)}");
             }
 
             // Refresh card versions
@@ -415,34 +480,43 @@ public class MassDlssDeployDialog
             card.NotifyAll();
         }
 
-        // Close progress dialog by dismissing it
-        progressDialog.Hide();
+        // Close progress dialog — release gate explicitly before Hide
+        await progressSession.DisposeAsync();
 
         // Restore auto-create flag
         presetService.AutoCreateProfiles = previousAutoCreate;
 
         // ── Show results ──
         var report = new System.Text.StringBuilder();
-        if (dlssCount > 0) report.AppendLine($"DLSS SR deployed to {dlssCount} game(s)");
-        if (dlssdCount > 0) report.AppendLine($"DLSS RR deployed to {dlssdCount} game(s)");
-        if (dlssgCount > 0) report.AppendLine($"DLSS FG deployed to {dlssgCount} game(s)");
-        if (slCount > 0) report.AppendLine($"Streamline deployed to {slCount} game(s)");
-        if (srPresetCount > 0) report.AppendLine($"SR Preset applied to {srPresetCount} game(s)");
-        if (rrPresetCount > 0) report.AppendLine($"RR Preset applied to {rrPresetCount} game(s)");
-        if (fgPresetCount > 0) report.AppendLine($"FG Preset applied to {fgPresetCount} game(s)");
+        if (dlssCount > 0) report.AppendLine(L("DLSS SR deployed to {0} game(s)", dlssCount));
+        if (dlssdCount > 0) report.AppendLine(L("DLSS RR deployed to {0} game(s)", dlssdCount));
+        if (dlssgCount > 0) report.AppendLine(L("DLSS FG deployed to {0} game(s)", dlssgCount));
+        if (slCount > 0) report.AppendLine(L("Streamline deployed to {0} game(s)", slCount));
+        if (srPresetCount > 0) report.AppendLine(L("SR Preset applied to {0} game(s)", srPresetCount));
+        if (rrPresetCount > 0) report.AppendLine(L("RR Preset applied to {0} game(s)", rrPresetCount));
+        if (fgPresetCount > 0) report.AppendLine(L("FG Preset applied to {0} game(s)", fgPresetCount));
+        if (srDriverCount > 0) report.AppendLine(L("SR NVIDIA Override set on {0} game(s)", srDriverCount));
+        if (rrDriverCount > 0) report.AppendLine(L("RR NVIDIA Override set on {0} game(s)", rrDriverCount));
+        if (fgDriverCount > 0) report.AppendLine(L("FG NVIDIA Override set on {0} game(s)", fgDriverCount));
         if (autoCreateProfiles && presetService.ProfilesCreatedCount > 0)
-            report.AppendLine($"NVIDIA profiles created: {presetService.ProfilesCreatedCount}");
-        if (skippedAlreadyAtVersion > 0) report.AppendLine($"\nSkipped: {skippedAlreadyAtVersion} (already at selected version)");
-        if (skippedNoComponent > 0) report.AppendLine($"Skipped: {skippedNoComponent} (component not present)");
-        if (presetMissedCount > 0) report.AppendLine($"Presets missed: {presetMissedCount} game(s) (no NVIDIA profile found)");
+            report.AppendLine(L("NVIDIA profiles created: {0}", presetService.ProfilesCreatedCount));
+        if (skippedAlreadyAtVersion > 0) report.AppendLine("\n" + L("Skipped: {0} (already at selected version)", skippedAlreadyAtVersion));
+        if (skippedNoComponent > 0) report.AppendLine(L("Skipped: {0} (component not present)", skippedNoComponent));
+        if (skippedOwned > 0) report.AppendLine(L("Left as they are: {0} (placed or used by another RHI component)", skippedOwned));
+        if (presetMissedCount > 0) report.AppendLine(L("Presets missed: {0} game(s) (no NVIDIA profile found)", presetMissedCount));
+        if (failedGames.Count > 0)
+        {
+            report.AppendLine("\n" + L("Failed: {0} game(s)", failedGames.Count));
+            foreach (var f in failedGames) report.AppendLine($"  • {f}");
+        }
 
-        if (report.Length == 0) report.Append("No changes made.");
+        if (report.Length == 0) report.Append(L("No changes made."));
 
         var resultDialog = new ContentDialog
         {
-            Title = "Batch Deploy Complete",
+            Title = L("Batch Deploy Complete"),
             Content = new TextBlock { Text = report.ToString().TrimEnd(), TextWrapping = TextWrapping.Wrap, FontSize = 12 },
-            CloseButtonText = "OK",
+            CloseButtonText = L("OK"),
             XamlRoot = _xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
@@ -453,15 +527,16 @@ public class MassDlssDeployDialog
     private async Task ExecuteRestoreAllAsync(List<GameCardViewModel> eligibleCards, List<CheckBox> checkBoxes)
     {
         int restoredCount = 0;
+        int keptCount = 0;
         int presetsResetCount = 0;
         var presetService = App.Services.GetRequiredService<DlssPresetService>();
 
         // Show progress
         var progressText = new TextBlock
         {
-            Text = "Restoring selected games...",
+            Text = L("Restoring selected games..."),
             FontSize = 12,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 200, 200, 200)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 200, 200, 200)),
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -480,14 +555,14 @@ public class MassDlssDeployDialog
 
         var progressDialog = new ContentDialog
         {
-            Title = "Restoring...",
+            Title = L("Restoring..."),
             Content = progressContainer,
             XamlRoot = _xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
 
-        _ = DialogService.ShowSafeAsync(progressDialog);
-        await Task.Delay(100);
+        await using var progressSession = await DialogService.ShowProgressAsync(progressDialog, 10);
+        if (progressSession == null) return;
 
         for (int i = 0; i < eligibleCards.Count; i++)
         {
@@ -498,43 +573,47 @@ public class MassDlssDeployDialog
             var detection = card.DlssDetection;
             if (detection == null) continue;
 
-            progressText.Text = $"Restoring {card.GameName}...";
+            progressText.Text = L("Restoring {0}...", card.GameName);
             await Task.Delay(1);
 
             // Restore DLL backups
             if (card.HasAnyDlssBackup)
             {
-                _dlssService.RestoreAll(detection);
+                // Files another RHI component placed or uses are left alone: don't count those games as restored
+                if (_dlssService.RestoreAll(detection, card.InstallPath) == 0) restoredCount++;
+                else keptCount++;
                 card.RefreshDlssVersions(_dlssService);
                 card.NotifyAll();
-                restoredCount++;
             }
 
-            // Reset presets to Default (0x0)
+            // Reset presets to Default (0x0) and clear driver overrides
             bool presetReset = false;
             if (presetService.SetSrPreset(card.GameName, card.InstallPath, 0)) presetReset = true;
             if (presetService.SetRrPreset(card.GameName, card.InstallPath, 0)) presetReset = true;
             if (presetService.SetFgPreset(card.GameName, card.InstallPath, 0)) presetReset = true;
+            if (presetService.IsSupported)
+                presetService.ClearAllDriverOverrides(card.GameName, card.InstallPath ?? "");
             if (presetReset) presetsResetCount++;
         }
 
-        progressDialog.Hide();
+        await progressSession.DisposeAsync();
 
         var reportText = new System.Text.StringBuilder();
-        if (restoredCount > 0) reportText.AppendLine($"Restored {restoredCount} game(s) to default DLLs.");
-        if (presetsResetCount > 0) reportText.AppendLine($"Reset presets to Default on {presetsResetCount} game(s).");
-        if (restoredCount == 0 && presetsResetCount == 0) reportText.Append("No games had backups to restore or presets to reset.");
+        if (restoredCount > 0) reportText.AppendLine(L("Restored {0} game(s) to default DLLs.", restoredCount));
+        if (keptCount > 0) reportText.AppendLine(L("Left some DLLs as they are in {0} game(s): another RHI component placed or uses them.", keptCount));
+        if (presetsResetCount > 0) reportText.AppendLine(L("Reset presets to Default on {0} game(s).", presetsResetCount));
+        if (restoredCount == 0 && keptCount == 0 && presetsResetCount == 0) reportText.Append(L("No games had backups to restore or presets to reset."));
 
         var resultDialog = new ContentDialog
         {
-            Title = "Restore Complete",
+            Title = L("Restore Complete"),
             Content = new TextBlock
             {
                 Text = reportText.ToString().TrimEnd(),
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
             },
-            CloseButtonText = "OK",
+            CloseButtonText = L("OK"),
             XamlRoot = _xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
@@ -551,27 +630,52 @@ public class MassDlssDeployDialog
         return false;
     }
 
-    private ComboBox BuildVersionCombo(IReadOnlyList<string> versions, string savedDefault = "")
+    private static string NvidiaOverrideOption => L("NVIDIA Override");
+
+    private ComboBox BuildVersionCombo(IReadOnlyList<string> versions, string savedDefault = "", bool includeDriverOverride = false, bool currentDriverOverride = false)
     {
         var items = new List<string> { NoneOption, DefaultOption };
         items.AddRange(versions);
         items.Add(CustomOption);
+        if (includeDriverOverride)
+            items.Add(NvidiaOverrideOption);
 
         int selectedIdx = 0; // Default to "None"
-        if (!string.IsNullOrEmpty(savedDefault))
+        if (includeDriverOverride && currentDriverOverride)
         {
-            var idx = items.IndexOf(savedDefault);
+            selectedIdx = items.Count - 1; // "NVIDIA Override" is last
+        }
+        else if (!string.IsNullOrEmpty(savedDefault))
+        {
+            // Settings save the English "Custom" (DlssDefaultsDialog); the list shows it translated
+            var idx = items.IndexOf(savedDefault == "Custom" ? CustomOption : savedDefault);
             if (idx >= 0) selectedIdx = idx;
         }
 
-        return new ComboBox
+        var combo = new ComboBox
         {
-            ItemsSource = items,
-            SelectedIndex = selectedIdx,
             FontSize = 12,
             CornerRadius = new CornerRadius(6),
             HorizontalAlignment = HorizontalAlignment.Stretch,
         };
+        foreach (var item in items)
+            combo.Items.Add(item);
+        combo.SelectedIndex = selectedIdx;
+        return combo;
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root, string? name = null) where T : FrameworkElement
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match && (name == null || match.Name == name))
+                return match;
+            var nested = FindDescendant<T>(child, name);
+            if (nested != null) return nested;
+        }
+        return null;
     }
 
     private static StackPanel BuildDropdownSection(string label, ComboBox combo)
@@ -582,7 +686,7 @@ public class MassDlssDeployDialog
             Text = label,
             FontSize = 12,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 200, 210, 230)),
+            Foreground = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(255, 200, 210, 230)),
         });
         panel.Children.Add(combo);
         return panel;
@@ -601,14 +705,18 @@ public class MassDlssDeployDialog
             if (presetIdx >= 0) selectedIdx = presetIdx + 1; // +1 for "None" at index 0
         }
 
-        return new ComboBox
+        var presetCombo = new ComboBox
         {
-            ItemsSource = items,
-            SelectedIndex = selectedIdx,
             FontSize = 12,
             CornerRadius = new CornerRadius(6),
             HorizontalAlignment = HorizontalAlignment.Stretch,
         };
+        foreach (var item in items)
+            presetCombo.Items.Add(item);
+        presetCombo.SelectedIndex = selectedIdx;
+        ToolTipService.SetToolTip(presetCombo,
+            L("Preset applied through each game's NVIDIA driver profile. None leaves each game's current preset unchanged."));
+        return presetCombo;
     }
 
     private static uint GetPresetValue((string Name, uint Value)[] presets, string selection)

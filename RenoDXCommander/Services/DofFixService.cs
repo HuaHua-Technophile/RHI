@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -14,10 +15,11 @@ public class DofFixService : IDofFixService
 {
     private const string AddonFileName = "renodx-universal_ue-dof-fix.addon64";
     private const string TagPrefix = "ue-dof-fix-";
-    private const string GitHubApiUrl = "https://api.github.com/repos/RankFTW/rhi-repo/releases";
+    private const string GitHubApiUrl = "https://api.github.com/repos/RankFTW/rhi-repo/releases?per_page=100";
     private const string DefaultDownloadBaseUrl = "https://github.com/RankFTW/rhi-repo/releases/download";
 
     private readonly HttpClient _http;
+    private readonly IGitHubReleaseClient _releases;
     private readonly ICrashReporter _crashReporter;
     private readonly string _stagingDir;
     private readonly string _versionFile;
@@ -28,13 +30,12 @@ public class DofFixService : IDofFixService
     /// <summary>Games to force-enable DOF Fix eligibility regardless of engine detection.</summary>
     private List<string>? _forceGames;
 
-    public DofFixService(HttpClient http, ICrashReporter crashReporter)
+    public DofFixService(HttpClient http, ICrashReporter crashReporter, IGitHubReleaseClient releases)
     {
         _http = http;
+        _releases = releases;
         _crashReporter = crashReporter;
-        _stagingDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RHI", "ue-dof-fix");
+        _stagingDir = RhiPaths.Combine("ue-dof-fix");
         _versionFile = Path.Combine(_stagingDir, "version.txt");
     }
 
@@ -84,7 +85,7 @@ public class DofFixService : IDofFixService
         }
 
         Directory.CreateDirectory(_stagingDir);
-        progress?.Report(("Downloading DOF Fix...", 10));
+        progress?.Report((L("Downloading DOF Fix..."), 10));
 
         var (version, downloadUrl, body) = await FetchLatestReleaseInfoAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(version) || string.IsNullOrEmpty(downloadUrl))
@@ -93,24 +94,26 @@ public class DofFixService : IDofFixService
             return;
         }
 
-        progress?.Report(("Downloading DOF Fix...", 30));
+        progress?.Report((L("Downloading DOF Fix..."), 30));
 
         try
         {
             var bytes = await _http.GetByteArrayAsync(downloadUrl).ConfigureAwait(false);
             var destPath = Path.Combine(_stagingDir, AddonFileName);
-            await File.WriteAllBytesAsync(destPath, bytes).ConfigureAwait(false);
+            await FileHelper.WriteBytesAtomicAsync(destPath, bytes).ConfigureAwait(false);
+            var previousVersion = StagedVersion;
             File.WriteAllText(_versionFile, version);
             ReleaseNotes = body;
             HasUpdate = false;
             _crashReporter.Log($"[DofFixService.EnsureStagingAsync] Downloaded v{version} ({bytes.Length} bytes)");
+            UpdateHistory.Record("Addon", "UE DOF Fix", previousVersion, version, bytes.Length);
         }
         catch (Exception ex)
         {
             _crashReporter.Log($"[DofFixService.EnsureStagingAsync] Download failed ({downloadUrl}) — {ex.Message}");
         }
 
-        progress?.Report(("DOF Fix ready", 100));
+        progress?.Report((L("DOF Fix ready"), 100));
     }
 
     /// <summary>
@@ -128,7 +131,8 @@ public class DofFixService : IDofFixService
         LatestVersion = version;
         ReleaseNotes = body;
         var current = StagedVersion;
-        HasUpdate = !string.Equals(current, version, StringComparison.OrdinalIgnoreCase);
+        HasUpdate = !string.Equals(current, version, StringComparison.OrdinalIgnoreCase)
+            && !PulledReleases.Holds("UE DOF Fix", current, version);
         _crashReporter.Log($"[DofFixService.CheckForUpdateAsync] Cached={current ?? "(none)"}, Remote={version}, HasUpdate={HasUpdate}");
     }
 
@@ -142,7 +146,7 @@ public class DofFixService : IDofFixService
         await EnsureStagingAsync(progress).ConfigureAwait(false);
         if (!IsStagingReady) return false;
 
-        progress?.Report(("Deploying DOF Fix...", 70));
+        progress?.Report((L("Deploying DOF Fix..."), 70));
 
         var src = Path.Combine(_stagingDir, AddonFileName);
         var dest = Path.Combine(installPath, AddonFileName);
@@ -150,7 +154,7 @@ public class DofFixService : IDofFixService
         {
             File.Copy(src, dest, overwrite: true);
             _crashReporter.Log($"[DofFixService.InstallAsync] Deployed to {installPath}");
-            progress?.Report(("DOF Fix installed!", 100));
+            progress?.Report((L("DOF Fix installed!"), 100));
             return true;
         }
         catch (Exception ex)
@@ -237,71 +241,32 @@ public class DofFixService : IDofFixService
         return true;
     }
 
-    /// <summary>
-    /// Determines if a game is eligible for DOF Fix based on engine hint (static, no skip list).
-    /// </summary>
-    public static bool IsEligible(string? engineHint, bool is32Bit)
-    {
-        if (is32Bit) return false;
-        if (string.IsNullOrEmpty(engineHint)) return false;
-        if (!engineHint.Contains("Unreal Engine 5")) return false;
-        var idx = engineHint.IndexOf("5.", StringComparison.Ordinal);
-        if (idx < 0) return true; // Just "Unreal Engine 5" with no minor version — assume eligible
-        var afterFive = engineHint.Substring(idx + 2);
-        var dotIdx = afterFive.IndexOf('.');
-        var minorStr = dotIdx >= 0 ? afterFive.Substring(0, dotIdx) : afterFive.TrimEnd(' ', ')');
-        if (int.TryParse(minorStr, out var minor))
-            return minor >= 0 && minor <= 6;
-        return true;
-    }
-
     // ── Private helpers ───────────────────────────────────────────────────────
 
     private async Task<(string? version, string? downloadUrl, string? body)> FetchLatestReleaseInfoAsync()
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, GitHubApiUrl);
-            request.Headers.Add("User-Agent", "RHI");
-            request.Headers.Add("Accept", "application/vnd.github+json");
-
-            using var response = await _http.SendAsync(request).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            var releases = await _releases.GetReleasesAsync(GitHubApiUrl).ConfigureAwait(false);
+            if (releases == null)
             {
-                _crashReporter.Log($"[DofFixService] GitHub API returned {response.StatusCode}");
+                _crashReporter.Log($"[DofFixService] GitHub API request failed");
                 return (null, null, null);
             }
-
-            var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(json);
 
             // Collect all matching releases, then pick the highest version
             var candidates = new List<(string version, string? downloadUrl, string? body, Version parsed)>();
 
-            foreach (var release in doc.RootElement.EnumerateArray())
+            foreach (var release in releases)
             {
-                if (!release.TryGetProperty("tag_name", out var tagEl)) continue;
-                var tag = tagEl.GetString();
-                if (tag == null || !tag.StartsWith(TagPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                var tag = release.Tag;
+                if (!tag.StartsWith(TagPrefix, StringComparison.OrdinalIgnoreCase)) continue;
 
                 var version = tag.Substring(TagPrefix.Length);
-                var body = release.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
+                var body = release.Body;
 
-                // Find the addon asset download URL
-                string? downloadUrl = null;
-                if (release.TryGetProperty("assets", out var assets))
-                {
-                    foreach (var asset in assets.EnumerateArray())
-                    {
-                        if (asset.TryGetProperty("name", out var nameEl)
-                            && nameEl.GetString() == AddonFileName
-                            && asset.TryGetProperty("browser_download_url", out var urlEl))
-                        {
-                            downloadUrl = urlEl.GetString();
-                            break;
-                        }
-                    }
-                }
+                // Find the addon asset download URL (exact, case-sensitive name, as before)
+                string? downloadUrl = release.FindAsset(a => a.Name == AddonFileName)?.Url;
 
                 // Use manifest URL override or construct default
                 if (!string.IsNullOrEmpty(ManifestUrlOverride))

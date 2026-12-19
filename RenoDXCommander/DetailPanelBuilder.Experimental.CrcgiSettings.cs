@@ -1,0 +1,206 @@
+// DetailPanelBuilder.Experimental.CrcgiSettings.cs -- CRCGI's ⚙: the build (Auto / Compute / Pixel, MainViewModel.Crcgi),
+// the effect's main settings and quality switches in the game's ReShade preset (compact grid, help in tooltips), and a
+// reset to CRCGI's own defaults. The other settings (ADV / EXPERT) and the compute add-on's own options stay in ReShade's
+// overlay (tuned per game while watching it). Writes go through CrcgiService.Settings.cs; values follow ReShade's own
+// format (floats as 1.000000).
+
+using System.Globalization;
+using Microsoft.Extensions.DependencyInjection;
+using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
+using RenoDXCommander.ViewModels;
+
+namespace RenoDXCommander;
+
+public partial class DetailPanelBuilder
+{
+    /// <summary>One ⚙ setting: a uniform (key in the effect's section) or a compile-time switch (IsDefine).</summary>
+    private sealed record CrcgiSetting(string Label, string Help, string Key, bool IsDefine, string[] Displays, string[] Values, string Default);
+
+    private static string F(double v) => v.ToString("0.000000", CultureInfo.InvariantCulture);
+    private static readonly string[] CrcgiOffOn = { N("Off"), N("On") }; // English; translated where shown (Cell)
+    private static readonly string[] CrcgiZeroOne = { "0", "1" };
+
+    /// <summary>Defaults and ranges from CRCGI_v3.fx (README: every setting at 1 or half its range). Labels, help and
+    /// displays are English (N()), translated where shown (Cell).</summary>
+    private static readonly CrcgiSetting[] CrcgiSettings =
+    {
+        new(N("GI Intensity"), N("How strong the bounced light is. 1 is CRCGI's default; above 2 is very strong."),
+            "Intensity", false, new[] { "0.5", "0.75", N("1 (default)"), "1.25", "1.5", "2", "3" },
+            new[] { F(0.5), F(0.75), F(1), F(1.25), F(1.5), F(2), F(3) }, F(1)),
+        new(N("Shadow Amount"), N("Soft contact shadows in crevices and corners. Below 0 lights them instead of darkening them."),
+            "ShadowAmount", false, new[] { N("-0.5 (lighter)"), N("0 (off)"), "0.5", N("1 (default)") },
+            new[] { F(-0.5), F(0), F(0.5), F(1) }, F(1)),
+        new(N("Multibounce"), N("Light keeps bouncing from surface to surface over a few frames, filling rooms more evenly."),
+            "Multibounce", false, CrcgiOffOn, CrcgiZeroOne, "1"),
+        new(N("Multibounce strength"), N("How much light each extra bounce passes on."),
+            "MultibounceAmount", false, new[] { "0.5", N("1 (default)"), "1.5", "2" },
+            new[] { F(0.5), F(1), F(1.5), F(2) }, F(1)),
+        new(N("Sky Light"), N("Adds ambient light from the sky to open areas (its strength and colour are in the Sky settings in the overlay)."),
+            "ProcessSkyColor", false, CrcgiOffOn, CrcgiZeroOne, "0"),
+        new(N("Dark Area Boost"), N("Lifts the bounced light in dark scenes."),
+            "DarkAreaBoost", false, new[] { N("0 (default)"), "0.5", "1", "2" },
+            new[] { F(0), F(0.5), F(1), F(2) }, F(0)),
+        new(N("Frames Accumulated"), N("How many frames the light is averaged over: more is smoother and less noisy, fewer reacts faster with less trailing."),
+            "TemporalFrames", false, new[] { "8", N("16 (default)"), "32", "64" },
+            new[] { F(8), F(16), F(32), F(64) }, F(16)),
+        new(N("Effect resolution"), N("The resolution the light is worked out at (the biggest performance lever). Higher costs much more GPU time."),
+            "CRCGI_RESOLUTION_DIVISOR", true, new[] { N("Full"), N("Half"), N("Quarter (default)") },
+            new[] { "1", "2", "4" }, "4"),
+        new(N("Cascades"), N("How far the light reaches: each extra cascade adds a longer range, more rays and more memory."),
+            "CRCGI_CASCADES", true, new[] { "4", N("5 (default)"), "6" },
+            new[] { "4", "5", "6" }, "5"),
+    };
+
+    private static int CrcgiIndex(string[] values, string? current, string def)
+    {
+        var v = current ?? def;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (string.Equals(values[i], v, StringComparison.OrdinalIgnoreCase)) return i;
+            if (double.TryParse(values[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var a)
+                && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var b) && Math.Abs(a - b) < 1e-4)
+                return i;
+        }
+        return -1;
+    }
+
+    internal async Task ShowCrcgiSettingsAsync(GameCardViewModel card)
+    {
+        var installPath = card.InstallPath ?? "";
+        bool isInstalled = CrcgiService.IsInstalledIn(installPath);
+        bool isOurs = isInstalled && CrcgiService.IsRhiInstalled(installPath);
+        var svc = App.Services.GetRequiredService<CrcgiService>();
+        var section = isInstalled ? CrcgiService.EffectSection(installPath) : null;
+        bool canEdit = section != null;
+        bool reopen = false;
+
+        // Read before the dialog: the preset text, the build and the player's build choice
+        var presetText = canEdit ? await Task.Run(() => CrcgiService.ReadPreset(installPath)) : null;
+        var build = isOurs ? CrcgiService.InstalledBuild(installPath) : null;
+        var choice = isOurs ? CrcgiService.InstalledChoice(installPath) : CrcgiService.ChoiceAuto;
+
+        var cog = new CogDialog("CRCGI", _window.Content.XamlRoot);
+        cog.AddIntro(L("CRCGI adds global illumination: light bouncing off lit surfaces onto nearby ones, sky light, and soft contact and overhang shadows. "
+            + "It's a ReShade effect built on radiance cascades that works from the picture and the depth buffer. It costs GPU time."));
+        cog.AddWarning(L("Single player only: the compute build's add-on hooks the game's rendering. Never use it online."));
+        if (card.IsRunning)
+            cog.AddWarning(L("The game is running: ReShade reads these at the next start (or reload the preset in ReShade). Saving in ReShade's overlay overwrites them."));
+
+        cog.AddSection(L("This game"));
+        cog.AddNote(!isInstalled ? L("Not installed. Install CRCGI to change its settings here.")
+            : !isOurs ? L("Installed by hand (not by RHI). Install replaces it with the latest release and RHI keeps it updated.")
+            : build == CrcgiService.BuildCompute
+              ? L("Installed: v{0}, compute build ({1} with the {2}-bit Compute Offload add-on). "
+                + "RHI turned the effect on in the game's ReShade preset and turned on ReShade's Generic Depth add-on, which it reads depth through.",
+                  CrcgiService.InstalledVersion(installPath) ?? "?", section ?? "", card.Is32Bit ? "32" : "64")
+            : build == CrcgiService.BuildPixel
+              ? L("Installed: v{0}, pixel shader build ({1}, no add-on). "
+                + "RHI turned the effect on in the game's ReShade preset and turned on ReShade's Generic Depth add-on, which it reads depth through.",
+                  CrcgiService.InstalledVersion(installPath) ?? "?", section ?? "")
+            : L("Installed: v{0}, an older CRCGI. RHI updates it to the latest release at the next check.", CrcgiService.InstalledVersion(installPath) ?? "?"));
+
+        // ── Build ─────────────────────────────────────────────────────────────
+        if (isOurs)
+        {
+            var vm = _window.ViewModel;
+            string[] choices = { CrcgiService.ChoiceAuto, CrcgiService.BuildCompute, CrcgiService.BuildPixel };
+            var note = vm.ResolveCrcgiBuild(card, choice).Note;
+            var autoName = vm.ResolveCrcgiBuild(card, CrcgiService.ChoiceAuto).Build == CrcgiService.BuildCompute ? L("Compute") : L("Pixel shader");
+            cog.AddSection(L("Build"));
+            cog.AddCompactGrid(cog.CompactCombo(L("Build"),
+                L("Compute: CRCGI's Compute Offload add-on runs the effect as compute shaders (faster; DirectX 11, 12 and Vulkan, 64-bit). "
+                + "Pixel shader: one plain ReShade effect with no add-on (works everywhere, slower). "
+                + "Auto picks compute for 64-bit DirectX 11, 12, Vulkan and DXVK games."),
+                new[] { L("Auto ({0})", autoName), L("Compute"), L("Pixel shader") }, Math.Max(0, Array.IndexOf(choices, choice)), i =>
+                {
+                    if (card.IsRunning) { cog.SetError(L("Close the game first: its files are in use.")); return false; }
+                    var picked = choices[i];
+                    _ = SwitchCrcgiBuildAsync(picked);
+                    return true;
+                }));
+            if (note != null) cog.AddNote(note); // the choice resolves to the pixel shader build, and why
+
+            async Task SwitchCrcgiBuildAsync(string picked)
+            {
+                try
+                {
+                    cog.SetStatus(L("Changing the build..."));
+                    var err = await vm.SetCrcgiBuildAsync(card, picked);
+                    if (err != null) { cog.SetError(err); return; }
+                    reopen = true; // show the new state
+                    cog.Hide();
+                    RequestExperimentalRebuild(card);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
+                                              or System.Runtime.InteropServices.COMException)
+                {
+                    CrashReporter.Log($"[ShowCrcgiSettings] Build switch to {picked} failed — {ex.Message}");
+                    cog.SetError(L("Couldn't change CRCGI's build: {0}", ex.Message));
+                }
+            }
+        }
+
+        // ── Main settings + quality ───────────────────────────────────────────
+        CogDialog.CompactCell Cell(CrcgiSetting s)
+        {
+            var current = !canEdit ? null
+                : s.IsDefine ? CrcgiPreset.GetDefine(presetText, section!, s.Key)
+                : CrcgiPreset.GetValue(presetText, section!, s.Key);
+            var displays = s.Displays.Select(d => L(d)).ToArray();
+            var values = s.Values;
+            int idx = CrcgiIndex(values, current, s.Default);
+            if (idx < 0 && current != null)
+            {
+                // A value set in the overlay that isn't in the list: show it as it is
+                displays = displays.Append(current).ToArray();
+                values = values.Append(current).ToArray();
+                idx = values.Length - 1;
+            }
+            if (idx < 0) idx = Math.Max(0, Array.IndexOf(values, s.Default));
+            return cog.CompactCombo(L(s.Label), L(s.Help), displays, idx, i =>
+            {
+                if (!canEdit) return false;
+                var value = values[i];
+                bool ok = svc.EditPreset(installPath,
+                    t => s.IsDefine ? CrcgiPreset.SetDefine(t, section!, s.Key, value) : CrcgiPreset.SetValue(t, section!, s.Key, value),
+                    $"{s.Key}={value}");
+                if (ok) cog.SetSuccess(card.IsRunning ? L("Saved. Reload the preset in ReShade (or restart the game) to see it.") : L("Saved."));
+                else cog.SetError(L("Couldn't write the game's ReShade preset. Close the game and try again."));
+                return ok;
+            }, isEnabled: canEdit);
+        }
+
+        cog.AddSection(L("Light"));
+        cog.AddCompactGrid(CrcgiSettings.Where(s => !s.IsDefine && s.Key is not "TemporalFrames").Select(Cell).ToArray());
+        cog.AddSection(L("Quality and speed"));
+        cog.AddNote(L("Changing these makes ReShade recompile the effect (a short pause)."));
+        cog.AddCompactGrid(CrcgiSettings.Where(s => s.IsDefine || s.Key is "TemporalFrames").Select(Cell).ToArray());
+
+        // ── Files / reset ─────────────────────────────────────────────────────
+        cog.AddSection(L("More"));
+        cog.AddNote(L("The other settings are in ReShade's overlay under CRCGI (set CRCGI_ADVANCED_SETTINGS=1 or CRCGI_EXPERT_MODE=1 in ReShade's preprocessor definitions to see them all); "
+            + "the compute add-on's own options are under ReShade › Add-ons. "
+            + "Reset puts every value RHI can change back to CRCGI's defaults; values you set in the overlay that RHI doesn't show are kept."));
+        var resetBtn = cog.MakeButton(L("Reset to CRCGI's defaults"), CogButtonKind.Secondary, () =>
+        {
+            if (!canEdit) return;
+            bool ok = svc.EditPreset(installPath, t =>
+            {
+                var r = CrcgiPreset.RemoveKeys(t, section!, CrcgiSettings.Where(s => !s.IsDefine).Select(s => s.Key));
+                foreach (var d in CrcgiSettings.Where(s => s.IsDefine)) r = CrcgiPreset.SetDefine(r, section!, d.Key, null);
+                return r;
+            }, "Reset to defaults");
+            if (ok) { reopen = true; cog.Hide(); }
+            else cog.SetError(L("Couldn't write the game's ReShade preset. Close the game and try again."));
+        });
+        resetBtn.IsEnabled = canEdit;
+        cog.AddButtons(resetBtn,
+            cog.MakeOpenFileButton(L("Open ReShade preset"), canEdit ? CrcgiService.PresetFile(installPath) : null),
+            cog.MakeButton(L("Open README"), CogButtonKind.Secondary,
+                async () => { await Windows.System.Launcher.LaunchUriAsync(new Uri(CrcgiService.ReadmeUrl)); }));
+
+        await cog.ShowAsync();
+        if (reopen) await ShowCrcgiSettingsAsync(card);
+    }
+}

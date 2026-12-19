@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -13,28 +14,27 @@ public partial class GameCardViewModel
     {
         get
         {
-            if (IsInstalling) return "Installing...";
-            if (IsRtxHdrEnabled) return "Configure RTX HDR";
-            if (!IsRsInstalled && !ExcludeFromUpdateAllReShade && Mod?.SnapshotUrl != null && !IsExternalOnly)
-                return "⚠  ReShade required";
+            if (IsInstalling) return L("Installing...");
+            if (IsRtxHdrEnabled) return L("Configure RTX HDR");
+            if (IsAutoHdrEnabled) return L("Configure Auto HDR");
             // No mod available and nothing manually installed
             if (Mod?.SnapshotUrl == null && !IsExternalOnly && string.IsNullOrEmpty(InstalledAddonFileName))
-                return "No RenoDX mod available";
+                return L("No RenoDX mod available");
             var name = UseUeExtended ? "UE-Extended" : "RenoDX";
-            return Status == GameStatus.UpdateAvailable ? $"⬆  Update {name}"
-                 : Status == GameStatus.Installed       ? $"↺  Reinstall {name}"
-                 : $"⬇  Install {name}";
+            return Status == GameStatus.UpdateAvailable ? L("⬆  Update {0}", name)
+                 : Status == GameStatus.Installed       ? L("↺  Reinstall {0}", name)
+                 : L("⬇  Install {0}", name);
         }
     }
 
-    public bool CanInstall => IsRtxHdrEnabled || (Mod?.SnapshotUrl != null && !IsInstalling && !IsExternalOnly && (IsRsInstalled || ExcludeFromUpdateAllReShade));
+    public bool CanInstall => IsRtxHdrEnabled || IsAutoHdrEnabled || (Mod?.SnapshotUrl != null && !IsInstalling && !IsExternalOnly);
 
     public string GenericModLabel => IsGenericMod
         ? (EngineHint.Contains("Unity")
-           ? "Generic Unity"
-           : (IsNativeHdrGame ? "UE Extended Native HDR"
-              : (IsManifestUeExtended || UseUeExtended) ? "UE Extended"
-              : "Generic UE"))
+           ? L("Generic Unity")
+           : (IsNativeHdrGame ? L("UE Extended Native HDR")
+              : (IsManifestUeExtended || UseUeExtended) ? L("UE Extended")
+              : L("Generic UE")))
         : "";
 
     // Update button colours — purple when an update is available, normal blue otherwise
@@ -43,7 +43,7 @@ public partial class GameCardViewModel
     public string InstallBtnBorderBrush => Status == GameStatus.UpdateAvailable ? "#3A2860" : "#2A4468";
 
     // UE-Extended toggle label and styling
-    public string UeExtendedLabel      => UseUeExtended ? "⚡ UE Extended" : "⚡ Standard UE";
+    public string UeExtendedLabel      => UseUeExtended ? L("⚡ UE Extended") : L("⚡ Standard UE");
     public string UeExtendedBackground => UseUeExtended ? "#201838" : "#1E242C";
     public string UeExtendedForeground => UseUeExtended ? "#B898E8" : "#6B7A8E";
     public string UeExtendedBorderBrush => UseUeExtended ? "#3A2860" : "#283240";
@@ -54,9 +54,6 @@ public partial class GameCardViewModel
             ? Visibility.Visible : Visibility.Collapsed;
 
     // ── Combined status for simplified card ──────────────────────────────────────
-    /// <summary>True when all components that are relevant are installed (or N/A).</summary>
-    private bool AllInstalled => (Mod == null || Status == GameStatus.Installed || Status == GameStatus.UpdateAvailable)
-                              && (RsStatus == GameStatus.Installed || RsStatus == GameStatus.UpdateAvailable || RsStatus == GameStatus.NotInstalled);
 
     private bool AnyInstalling => IsInstalling || RsIsInstalling;
 
@@ -69,17 +66,17 @@ public partial class GameCardViewModel
     {
         get
         {
-            if (AnyInstalling) return "Installing…";
+            if (AnyInstalling) return L("Installing…");
             if (IsExternalOnly)
             {
                 // External-only: no RenoDX to install, only ReShade
-                if (RsStatus == GameStatus.UpdateAvailable) return "⬆  Update ReShade";
-                if (RsStatus == GameStatus.Installed) return "↺  Reinstall ReShade";
-                return "⬇  Install ReShade";
+                if (RsStatus == GameStatus.UpdateAvailable) return L("⬆  Update ReShade");
+                if (RsStatus == GameStatus.Installed) return L("↺  Reinstall ReShade");
+                return L("⬇  Install ReShade");
             }
-            if (AnyUpdateAvailable) return "⬆  Update All";
-            if (Status == GameStatus.Installed) return "↺  Reinstall All";
-            return "⬇  Install All";
+            if (AnyUpdateAvailable) return L("⬆  Update All");
+            if (Status == GameStatus.Installed) return L("↺  Reinstall All");
+            return L("⬇  Install All");
         }
     }
 
@@ -105,18 +102,40 @@ public partial class GameCardViewModel
     public string ChevronBorderThickness => ReinstallRowVisibility == Visibility.Visible ? "1,1,0,1" : "1";
 
     // ── Component table: RDX short status text + short action labels ─────────────
-    public string RdxStatusText => IsInstalling ? "Installing…"
-        : Status == GameStatus.UpdateAvailable ? (RdxInstalledVersion ?? "Update")
-        : Status == GameStatus.Installed       ? (RdxInstalledVersion ?? "Installed")
-        : Mod?.SnapshotUrl != null             ? "Ready" : "—";
+    public string RdxStatusText => IsInstalling ? N("Installing…")
+        : Status == GameStatus.UpdateAvailable ? (RdxInstalledVersion ?? N("Update"))
+        : Status == GameStatus.Installed       ? (RdxInstalledVersion ?? N("Installed"))
+        : HdrToggleName != null                ? $"{HdrToggleName} on"
+        : Mod?.SnapshotUrl != null             ? N("Ready") : "—";
+    /// <summary><see cref="RdxStatusText"/> as shown (it stays English for Copy Report and comparisons).</summary>
+    public string RdxStatusDisplay =>
+        !IsInstalling && Status is not (GameStatus.UpdateAvailable or GameStatus.Installed) && HdrToggleName != null
+            ? L("{0} on", HdrToggleName)
+            : L(RdxStatusText);
     public string RdxStatusColor => IsInstalling ? "#D4A856"
         : Status == GameStatus.UpdateAvailable ? "#B898E8"
         : Status == GameStatus.Installed       ? "#5ECB7D"
+        : HdrToggleName != null                ? "#5ECB7D"
         : Mod?.SnapshotUrl != null             ? "#A0AABB" : "#404858";
+
+    /// <summary>
+    /// "RTX HDR" / "Auto HDR" when one of them gives this game its HDR instead of a RenoDX mod
+    /// (both are set on the RenoDX row), else null. A mod installed alongside still shows the mod.
+    /// </summary>
+    public string? HdrToggleName => IsRtxHdrEnabled ? "RTX HDR" : IsAutoHdrEnabled ? "Auto HDR" : null;
+
+    partial void OnIsRtxHdrEnabledChanged(bool value) => NotifyHdrToggle();
+    partial void OnIsAutoHdrEnabledChanged(bool value) => NotifyHdrToggle();
+    private void NotifyHdrToggle()
+    {
+        OnPropertyChanged(nameof(HdrToggleName));
+        OnPropertyChanged(nameof(RdxStatusText));
+        OnPropertyChanged(nameof(RdxStatusColor));
+    }
     public string RdxShortAction => IsInstalling ? "…"
-        : Status == GameStatus.UpdateAvailable ? "⬆ Update"
-        : Status == GameStatus.Installed       ? "↺ Reinstall"
-        : "⬇ Install";
+        : Status == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : Status == GameStatus.Installed       ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     // Negated installing flag — used for IsEnabled bindings to avoid converter in DataTemplate
     public bool IsNotInstalling => !IsInstalling;
@@ -145,10 +164,22 @@ public partial class GameCardViewModel
     // ── External link label: "Update" when Nexus update available, "Redownload" when installed ──
     public string ExternalDisplayLabel =>
         Status == GameStatus.UpdateAvailable && IsRdxInstalled
-            ? "⬆  Update RenoDX"
+            ? L("⬆  Update RenoDX")
             : IsRdxInstalled && !string.IsNullOrEmpty(ExternalLabel)
-                ? "↺  " + ExternalLabel.Replace("Download", "Redownload")
-                : "⬇  " + ExternalLabel;
+                ? "↺  " + ShownExternalLabel(ExternalLabel, redownload: true)
+                : "⬇  " + ShownExternalLabel(ExternalLabel, redownload: false);
+
+    /// <summary>
+    /// ExternalLabel is a value (RHI's two built-in labels in English, or a manifest label): RHI's own are shown
+    /// translated; a manifest label stays as written (with the old English "Redownload" rewrite).
+    /// </summary>
+    private static string ShownExternalLabel(string? label, bool redownload) => label switch
+    {
+        "Download from Nexus Mods" => redownload ? L("Redownload from Nexus Mods") : L("Download from Nexus Mods"),
+        "Download from Discord"    => redownload ? L("Redownload from Discord")    : L("Download from Discord"),
+        null                       => "",
+        _                          => redownload ? label.Replace("Download", "Redownload") : label,
+    };
 
     // Compact list item highlight — purple when any component has an update available
     private bool AnyUpdateAvailable => Status == GameStatus.UpdateAvailable

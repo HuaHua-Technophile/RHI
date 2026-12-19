@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
@@ -18,90 +19,142 @@ public sealed partial class MainWindow
 
     private async void UpdateAllButton_Click(object sender, RoutedEventArgs e)
     {
-        // Build the progress dialog
-        var statusText = new TextBlock
-        {
-            Text = "Preparing...",
-            FontSize = 12,
-            Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
-            TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-        };
-        var progressBar = new ProgressBar
-        {
-            IsIndeterminate = true,
-            Height = 3,
-            CornerRadius = new CornerRadius(2),
-            Margin = new Thickness(0, 8, 0, 0),
-        };
-        var panel = new StackPanel { Spacing = 4 };
-        panel.Children.Add(statusText);
-        panel.Children.Add(progressBar);
-
-        var dialog = new ContentDialog
-        {
-            Title = "Updating All Components",
-            Content = panel,
-            XamlRoot = Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-
-        // Show dialog non-blocking (it stays open while updates run)
-        var dialogTask = DialogService.ShowSafeAsync(dialog);
-
+        if (WaitsForSafeMode()) return;
         try
         {
-            if (!ViewModel.Settings.GlobalSkipRsUpdates)
+            // Build the progress dialog
+            var statusText = new TextBlock
             {
-                statusText.Text = "Updating ReShade...";
-                await ViewModel.UpdateAllReShadeAsync();
-            }
-            if (!ViewModel.Settings.GlobalSkipRdxUpdates)
+                Text = L("Preparing..."),
+                FontSize = 12,
+                Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
+                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+            };
+            var progressBar = new ProgressBar
             {
-                statusText.Text = "Updating RenoDX...";
-                await ViewModel.UpdateAllRenoDxAsync();
-            }
-            if (!ViewModel.Settings.GlobalSkipUlUpdates)
+                IsIndeterminate = true,
+                Height = 3,
+                CornerRadius = new CornerRadius(2),
+                Margin = new Thickness(0, 8, 0, 0),
+            };
+            var panel = new StackPanel { Spacing = 4 };
+            panel.Children.Add(statusText);
+            panel.Children.Add(progressBar);
+
+            var dialog = new ContentDialog
             {
-                statusText.Text = "Updating ReLimiter...";
-                await ViewModel.UpdateAllUlAsync();
-            }
-            if (!ViewModel.Settings.GlobalSkipDcUpdates)
+                Title = L("Updating All Components"),
+                Content = panel,
+                XamlRoot = Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+
+            await using var progressSession = await DialogService.ShowProgressAsync(dialog);
+            if (progressSession == null) return;
+
+            try
             {
-                statusText.Text = "Updating Display Commander...";
-                await ViewModel.UpdateAllDcAsync();
+                if (!ViewModel.Settings.GlobalSkipRsUpdates)
+                {
+                    statusText.Text = L("Updating ReShade...");
+                    await ViewModel.UpdateAllReShadeAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipRdxUpdates)
+                {
+                    statusText.Text = L("Updating RenoDX...");
+                    await ViewModel.UpdateAllRenoDxAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipUlUpdates)
+                {
+                    statusText.Text = L("Updating ReLimiter...");
+                    await ViewModel.UpdateAllUlAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipDcUpdates)
+                {
+                    statusText.Text = L("Updating Display Commander...");
+                    await ViewModel.UpdateAllDcAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipOsUpdates)
+                {
+                    statusText.Text = L("Updating OptiScaler...");
+                    await ViewModel.UpdateAllOsAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipRefUpdates)
+                {
+                    statusText.Text = L("Updating RE Framework...");
+                    await ViewModel.UpdateAllRefAsync();
+                }
+                statusText.Text = L("Updating Gyro4All...");
+                await ViewModel.UpdateAllGyro4AllAsync();
+                if (!ViewModel.Settings.GlobalSkipDxvkUpdates)
+                {
+                    statusText.Text = L("Updating DXVK...");
+                    await ViewModel.UpdateAllDxvkAsync();
+                }
+                if (!ViewModel.Settings.GlobalSkipLumaUpdates)
+                {
+                    statusText.Text = L("Updating Luma...");
+                    await ViewModel.UpdateAllLumaAsync();
+                }
+                statusText.Text = L("Updating DOF Fix...");
+                await ViewModel.UpdateAllDofFixAsync();
             }
-            if (!ViewModel.Settings.GlobalSkipOsUpdates)
+            catch (Exception ex)
             {
-                statusText.Text = "Updating OptiScaler...";
-                await ViewModel.UpdateAllOsAsync();
+                _crashReporter.Log($"[MainWindow.UpdateAllButton_Click] Error during Update All — {ex.Message}");
             }
-            if (!ViewModel.Settings.GlobalSkipRefUpdates)
-            {
-                statusText.Text = "Updating RE Framework...";
-                await ViewModel.UpdateAllRefAsync();
-            }
-            statusText.Text = "Updating DXVK...";
-            await ViewModel.UpdateAllDxvkAsync();
-            statusText.Text = "Updating Luma...";
-            await ViewModel.UpdateAllLumaAsync();
-            statusText.Text = "Updating DOF Fix...";
-            await ViewModel.UpdateAllDofFixAsync();
+
+            // Close the dialog
+            await progressSession.DisposeAsync();
+            await FlushDispatcherAsync(); // the last status changes are still queued
+            ViewModel.NotifyUpdateButtonChanged();
+            await ShowUpdatesLeftAsync();
         }
         catch (Exception ex)
         {
-            _crashReporter.Log($"[MainWindow.UpdateAllButton_Click] Error during Update All — {ex.Message}");
+            CrashReporter.Log($"[MainWindow.UpdateAllButton_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
         }
-
-        // Close the dialog
-        dialog.Hide();
-        ViewModel.NotifyUpdateButtonChanged();
     }
 
-    private async void UpdateAllRenoDx_Click(object sender, RoutedEventArgs e)
-        => await ViewModel.UpdateAllRenoDxAsync();
+    /// <summary>After Update All: which updates weren't installed, and why when the component says so.</summary>
+    private async Task ShowUpdatesLeftAsync()
+    {
+        var left = ViewModel.UpdateAllItems().ToList();
+        if (left.Count == 0) return;
+        foreach (var i in left)
+            _crashReporter.Log($"[MainWindow.UpdateAllButton_Click] Not updated: {i.Card.GameName} — {i.Component} ({i.Message})");
 
-    private async void UpdateAllReShade_Click(object sender, RoutedEventArgs e)
-        => await ViewModel.UpdateAllReShadeAsync();
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = L("To try one again, select the game and use the component's own button."),
+            FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
+        });
+        foreach (var i in left.OrderBy(i => i.Card.GameName, StringComparer.OrdinalIgnoreCase))
+        {
+            var row = new StackPanel { Spacing = 1 };
+            row.Children.Add(new TextBlock
+            {
+                Text = $"{i.Card.GameName}: {i.Component}", FontSize = 13, TextWrapping = TextWrapping.Wrap,
+                Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            });
+            if (!string.IsNullOrWhiteSpace(i.Message))
+                row.Children.Add(new TextBlock
+                {
+                    Text = i.Message, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+                    Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
+                });
+            panel.Children.Add(row);
+        }
+        await DialogService.ShowSafeAsync(new ContentDialog
+        {
+            Title = L("Some updates weren't installed"),
+            Content = new ScrollViewer { Content = panel, MaxHeight = 420 },
+            CloseButtonText = L("Close"),
+            XamlRoot = Content.XamlRoot,
+            RequestedTheme = ElementTheme.Dark,
+        });
+    }
 
     internal void InstallUlButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.InstallUlButton_Click(sender, e);
@@ -121,110 +174,91 @@ public sealed partial class MainWindow
     internal void UninstallOsButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.UninstallOsButton_Click(sender, e);
 
+    internal void OsCogButton_ClickInternal(object sender, RoutedEventArgs e)
+        => OsCogButton_Click(sender, e);
+
     internal void InstallRefButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.InstallRefButton_Click(sender, e);
 
     internal void UninstallRefButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.UninstallRefButton_Click(sender, e);
 
-    private void UlIniButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-        if (string.IsNullOrEmpty(card.InstallPath)) return;
-        try
-        {
-            AuxInstallService.CopyUlIni(card.InstallPath);
-            card.UlActionMessage = "✅ relimiter.ini copied to game folder.";
-        }
-        catch (Exception ex)
-        {
-            card.UlActionMessage = $"❌ {ex.Message}";
-        }
-    }
-
-    private void DcIniButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-        if (string.IsNullOrEmpty(card.InstallPath)) return;
-        try
-        {
-            AuxInstallService.CopyDcIni(card.InstallPath);
-            card.DcActionMessage = "✅ DisplayCommander.ini copied to game folder.";
-            card.FadeMessage(m => card.DcActionMessage = m, card.DcActionMessage);
-        }
-        catch (Exception ex)
-        {
-            card.DcActionMessage = $"❌ {ex.Message}";
-        }
-    }
-
-    private void CopyOsIniButton_Click(object sender, RoutedEventArgs e)
-        => _installEventHandler.CopyOsIniButton_Click(sender, e);
-
     // ── DXVK event handlers ──────────────────────────────────────────────────
 
-    private async void InstallDxvkButton_Click(object sender, RoutedEventArgs e)
+    internal Task<bool> ConfirmVacAsync(GameCardViewModel card, XamlRoot? xamlRoot = null)
+        => _detailPanelBuilder.ConfirmVacAsync(card, xamlRoot ?? Content?.XamlRoot);
+
+    internal async void InstallDxvkButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-        if (card.DxvkIsInstalling) return;
-        if (card.DxvkStatus == GameStatus.UpdateAvailable)
-            await ViewModel.UpdateDxvkAsync(card);
-        else if (card.DxvkStatus == GameStatus.Installed)
-            await ViewModel.InstallDxvkAsync(card, Content.XamlRoot); // reinstall
-        else
-            await ViewModel.InstallDxvkAsync(card, Content.XamlRoot);
+        try
+        {
+            if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
+            if (card.DxvkIsInstalling) return;
+            if (!await ConfirmVacAsync(card, (sender as FrameworkElement)?.XamlRoot)) return;
+            if (card.DxvkStatus == GameStatus.UpdateAvailable)
+                await ViewModel.UpdateDxvkAsync(card);
+            else if (card.DxvkStatus == GameStatus.Installed)
+                await ViewModel.InstallDxvkAsync(card, Content.XamlRoot); // reinstall
+            else
+                await ViewModel.InstallDxvkAsync(card, Content.XamlRoot);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.InstallDxvkButton_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
-    private void UninstallDxvkButton_Click(object sender, RoutedEventArgs e)
+    internal void UninstallDxvkButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
         ViewModel.UninstallDxvk(card);
     }
 
-    private void CopyDxvkConfButton_Click(object sender, RoutedEventArgs e)
+    internal async void DxvkInfoButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-        ViewModel.CopyDxvkConf(card);
-    }
-
-    private async void DxvkInfoButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-
-        // Build DXVK info content with game-specific notes from manifest
-        var content = "DXVK translates DirectX 8/9/10/11 API calls into Vulkan.\n\n"
-            + "Benefits:\n"
-            + "• Enables ReShade compute shaders on older DX games\n"
-            + "• May improve performance and reduce shader stutter\n"
-            + "• Enables HDR output via dxvk.conf\n"
-            + "• Borderless fullscreen recommended over exclusive fullscreen\n\n"
-            + "⚠ Anti-cheat games may ban players using DXVK.\n"
-            + "⚠ Game overlays (Steam, NVIDIA, RTSS) may conflict.";
-
-        // Append game-specific notes from manifest
-        var manifest = ViewModel.Manifest;
-        if (manifest?.DxvkGameNotes != null
-            && manifest.DxvkGameNotes.TryGetValue(card.GameName, out var noteEntry)
-            && !string.IsNullOrWhiteSpace(noteEntry.Notes))
+        try
         {
-            content += $"\n\n── Game Notes ──\n{noteEntry.Notes}";
-        }
+            if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
 
-        var dialog = new ContentDialog
-        {
-            Title = "ℹ DXVK Info",
-            Content = new TextBlock
+            // Build DXVK info content with game-specific notes from manifest
+            var content = L("DXVK translates DirectX 8/9/10/11 API calls into Vulkan.\n\n"
+                + "Benefits:\n"
+                + "• Enables ReShade compute shaders on older DX games\n"
+                + "• May improve performance and reduce shader stutter\n"
+                + "• Enables HDR output via dxvk.conf\n"
+                + "• Borderless fullscreen recommended over exclusive fullscreen\n\n"
+                + "⚠ Anti-cheat games may ban players using DXVK.\n"
+                + "⚠ Game overlays (Steam, NVIDIA, RTSS) may conflict.");
+
+            // Append game-specific notes from manifest
+            var manifest = ViewModel.Manifest;
+            if (manifest?.DxvkGameNotes != null
+                && manifest.DxvkGameNotes.TryGetValue(card.GameName, out var noteEntry)
+                && !string.IsNullOrWhiteSpace(noteEntry.Notes))
             {
-                Text = content,
-                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                FontSize = 13,
-                Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
-            },
-            CloseButtonText = "OK",
-            XamlRoot = Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        await DialogService.ShowSafeAsync(dialog);
+                content += "\n\n" + L("── Game Notes ──") + "\n" + noteEntry.Notes;
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = L("ℹ DXVK Info"),
+                Content = new TextBlock
+                {
+                    Text = content,
+                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                    FontSize = 13,
+                    Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+                },
+                CloseButtonText = L("OK"),
+                XamlRoot = Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            await DialogService.ShowSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DxvkInfoButton_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private void DxvkVariantCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -233,61 +267,79 @@ public sealed partial class MainWindow
     private void ReShadeChannelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         => _settingsHandler.ReShadeChannelCombo_SelectionChanged(sender, e);
 
-    private async void DetailOsStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
-    {
-        var card = ViewModel.SelectedGame;
-        if (card == null) return;
-
-        if (card.IsOsInstalled)
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri("https://github.com/optiscaler/OptiScaler/wiki"));
-    }
-
     private async void DetailUlStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card == null) return;
+        try
+        {
+            var card = ViewModel.SelectedGame;
+            if (card == null) return;
 
-        if (card.UlStatus == Models.GameStatus.UpdateAvailable && ViewModel.LatestUlReleasePageUrl != null)
-            await Windows.System.Launcher.LaunchUriAsync(new Uri(ViewModel.LatestUlReleasePageUrl));
-        else if (card.UlStatus == Models.GameStatus.Installed || card.UlStatus == Models.GameStatus.UpdateAvailable)
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri("https://github.com/RankFTW/ReLimiter?tab=readme-ov-file#relimiter--comprehensive-feature-guide"));
+            if (card.UlStatus == Models.GameStatus.UpdateAvailable && ViewModel.LatestUlReleasePageUrl != null)
+                await Windows.System.Launcher.LaunchUriAsync(new Uri(ViewModel.LatestUlReleasePageUrl));
+            else if (card.UlStatus == Models.GameStatus.Installed || card.UlStatus == Models.GameStatus.UpdateAvailable)
+                await Windows.System.Launcher.LaunchUriAsync(
+                    new Uri("https://github.com/RankFTW/ReLimiter?tab=readme-ov-file#relimiter--comprehensive-feature-guide"));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailUlStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DetailDcStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card == null) return;
+        try
+        {
+            var card = ViewModel.SelectedGame;
+            if (card == null) return;
 
-        if (card.IsDcInstalled)
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri("https://github.com/pmnoxx/display-commander/releases/tag/latest_build"));
+            if (card.IsDcInstalled)
+                await Windows.System.Launcher.LaunchUriAsync(
+                    new Uri("https://github.com/pmnoxx/display-commander/releases/tag/latest_build"));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailDcStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DetailLumaStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card == null) return;
+        try
+        {
+            var card = ViewModel.SelectedGame;
+            if (card == null) return;
 
-        if (card.IsLumaInstalled)
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri("https://github.com/Filoppi/Luma-Framework/releases"));
+            if (card.IsLumaInstalled)
+                await Windows.System.Launcher.LaunchUriAsync(
+                    new Uri("https://github.com/Filoppi/Luma-Framework/releases"));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailLumaStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
-    private async void DetailDxvkStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    internal async void DetailDxvkStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card == null || !card.IsDxvkInstalled) return;
-
-        var variant = ViewModel.ResolveDxvkVariant(card.GameName, card.Source ?? "");
-        var url = variant switch
+        try
         {
-            Models.DxvkVariant.LiliumHdr => "https://github.com/EndlesslyFlowering/dxvk/releases",
-            Models.DxvkVariant.Stable => "https://github.com/doitsujin/dxvk/releases",
-            _ => "https://github.com/doitsujin/dxvk/releases", // Development doesn't have a stable release page
-        };
-        await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+            var card = ViewModel.SelectedGame;
+            if (card == null || !card.IsDxvkInstalled) return;
+
+            var variant = ViewModel.ResolveDxvkVariant(card.GameName, card.Source ?? "");
+            var url = variant switch
+            {
+                Models.DxvkVariant.LiliumHdr => "https://github.com/EndlesslyFlowering/dxvk/releases",
+                Models.DxvkVariant.Stable => "https://github.com/doitsujin/dxvk/releases",
+                _ => "https://github.com/doitsujin/dxvk/releases", // Development doesn't have a stable release page
+            };
+            await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailDxvkStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     // ── DOF Fix event handlers ───────────────────────────────────────────────
@@ -295,39 +347,57 @@ public sealed partial class MainWindow
     private async void InstallDofFixButton_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-        if (card.DofFixIsInstalling || string.IsNullOrEmpty(card.InstallPath)) return;
+        await InstallDofFixAsync(card);
+    }
 
-        card.DofFixIsInstalling = true;
-        card.DofFixActionMessage = "Installing DOF Fix...";
-        card.DofFixProgress = 0;
+    /// <summary>The DOF Fix install behind the button; awaitable for the backup restore (MainWindow.Restore.cs).</summary>
+    /// <param name="confirmVac">False when the caller already settled the VAC warning (control pipe).</param>
+    internal async Task InstallDofFixAsync(GameCardViewModel card, bool confirmVac = true)
+    {
         try
         {
-            var progress = new Progress<(string msg, double pct)>(p =>
+            if (card.DofFixIsInstalling || string.IsNullOrEmpty(card.InstallPath)) return;
+            if (confirmVac && !await ConfirmVacAsync(card)) return;
+
+            // Auto-install ReShade (and RE Framework on RE Engine games) if missing
+            if (!await ViewModel.EnsureReShadePrerequisiteAsync(card, m => card.DofFixActionMessage = m)) return;
+
+            card.DofFixIsInstalling = true;
+            card.DofFixActionMessage = L("Installing DOF Fix...");
+            card.DofFixProgress = 0;
+            try
             {
-                card.DofFixActionMessage = p.msg;
-                card.DofFixProgress = p.pct;
-            });
-            var success = await _dofFixService.InstallAsync(card.InstallPath, progress);
-            if (success)
-            {
-                card.DofFixInstalledVersion = _dofFixService.StagedVersion;
-                card.DofFixStatus = Models.GameStatus.Installed;
-                card.DofFixActionMessage = "✅ DOF Fix installed!";
-                card.NotifyAll();
-                card.FadeMessage(m => card.DofFixActionMessage = m, card.DofFixActionMessage);
+                var progress = new Progress<(string msg, double pct)>(p =>
+                {
+                    card.DofFixActionMessage = p.msg;
+                    card.DofFixProgress = p.pct;
+                });
+                var success = await _dofFixService.InstallAsync(card.InstallPath, progress);
+                if (success)
+                {
+                    card.DofFixInstalledVersion = _dofFixService.StagedVersion;
+                    card.DofFixStatus = Models.GameStatus.Installed;
+                    card.DofFixActionMessage = L("✅ DOF Fix installed!");
+                    card.NotifyAll();
+                    card.FadeMessage(m => card.DofFixActionMessage = m, card.DofFixActionMessage);
+                }
+                else
+                {
+                    card.DofFixActionMessage = L("❌ Install failed");
+                }
             }
-            else
+            catch (Exception ex)
             {
-                card.DofFixActionMessage = "❌ Install failed";
+                card.DofFixActionMessage = $"❌ {ex.Message}";
+            }
+            finally
+            {
+                card.DofFixIsInstalling = false;
             }
         }
         catch (Exception ex)
         {
-            card.DofFixActionMessage = $"❌ {ex.Message}";
-        }
-        finally
-        {
-            card.DofFixIsInstalling = false;
+            CrashReporter.Log($"[MainWindow.InstallDofFixAsync] Unhandled error — {ex.Message}\n{ex.StackTrace}");
         }
     }
 
@@ -341,98 +411,135 @@ public sealed partial class MainWindow
         {
             card.DofFixStatus = Models.GameStatus.NotInstalled;
             card.DofFixInstalledVersion = null;
-            card.DofFixActionMessage = "✖ DOF Fix removed.";
+            card.DofFixActionMessage = L("✖ DOF Fix removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.DofFixActionMessage = m, card.DofFixActionMessage);
         }
         else
         {
-            card.DofFixActionMessage = "❌ Uninstall failed";
+            card.DofFixActionMessage = L("❌ Uninstall failed");
         }
     }
 
     private async void DofFixInfoButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-
-        var notes = _dofFixService.ReleaseNotes;
-        if (string.IsNullOrEmpty(notes))
+        try
         {
-            await _dofFixService.CheckForUpdateAsync();
-            notes = _dofFixService.ReleaseNotes;
-        }
+            if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
 
-        var dialog = new ContentDialog
-        {
-            Title = "UE DOF Fix — Release Notes",
-            Content = new ScrollViewer
+            var notes = _dofFixService.ReleaseNotes;
+            if (string.IsNullOrEmpty(notes))
             {
-                Content = new TextBlock
+                await _dofFixService.CheckForUpdateAsync();
+                notes = _dofFixService.ReleaseNotes;
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = L("UE DOF Fix — Release Notes"),
+                Content = new ScrollViewer
                 {
-                    Text = notes ?? "No release notes available.",
-                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true,
+                    Content = new TextBlock
+                    {
+                        Text = notes ?? L("No release notes available."),
+                        TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true,
+                    },
+                    MaxHeight = 400,
                 },
-                MaxHeight = 400,
-            },
-            CloseButtonText = "OK",
-            XamlRoot = Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        await DialogService.ShowSafeAsync(dialog);
+                CloseButtonText = L("OK"),
+                XamlRoot = Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            await DialogService.ShowSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DofFixInfoButton_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DofFixCogButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new ContentDialog
+        try
         {
-            Title = "DOF Fix Settings",
-            Content = new TextBlock
-            {
-                Text = "No configurable settings available for this component.",
-                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-            },
-            CloseButtonText = "OK",
-            XamlRoot = Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        await DialogService.ShowSafeAsync(dialog);
+            var cog = new CogDialog("DOF Fix", Content.XamlRoot);
+            cog.AddEmpty();
+            await cog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DofFixCogButton_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DetailDofFixStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card == null || !card.IsDofFixInstalled) return;
-
-        var version = card.DofFixInstalledVersion;
-        if (!string.IsNullOrEmpty(version))
+        try
         {
-            var url = _dofFixService.GetReleaseUrl(version);
-            await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+            var card = ViewModel.SelectedGame;
+            if (card == null || !card.IsDofFixInstalled) return;
+
+            var version = card.DofFixInstalledVersion;
+            if (!string.IsNullOrEmpty(version))
+            {
+                var url = _dofFixService.GetReleaseUrl(version);
+                await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailDofFixStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
         }
     }
 
     private async void DetailRsStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        if (ViewModel.SelectedGame?.RsStatus == Models.GameStatus.Installed)
-            await Windows.System.Launcher.LaunchUriAsync(new Uri("https://reshade.me"));
+        try
+        {
+            // Clickable whenever the status is underlined (installed, update available, or Vulkan layer in use)
+            if (sender is TextBlock tb && tb.TextDecorations == Windows.UI.Text.TextDecorations.Underline)
+                await Windows.System.Launcher.LaunchUriAsync(new Uri("https://reshade.me"));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailRsStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DetailRefStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        if (ViewModel.SelectedGame?.IsRefInstalled == true)
-            await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/praydog/REFramework-nightly/releases"));
+        try
+        {
+            if (ViewModel.SelectedGame?.IsRefInstalled == true)
+                await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/praydog/REFramework-nightly/releases"));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailRefStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private async void DetailRdxStatus_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        var card = ViewModel.SelectedGame;
-        if (card?.IsRdxInstalled == true)
+        try
         {
-            var url = !string.IsNullOrEmpty(card.NameUrl)
-                ? card.NameUrl
-                : "https://github.com/clshortfuse/renodx/wiki/Mods";
-            await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+            var card = ViewModel.SelectedGame;
+            if (card?.IsRdxInstalled == true)
+            {
+                string url;
+                if (!string.IsNullOrEmpty(card.NameUrl))
+                    url = card.NameUrl;
+                else if (card.UseUeExtended)
+                    url = "https://github.com/marat569/renodx/commits/main/src/games/ue-extended";
+                else
+                    url = "https://github.com/clshortfuse/renodx/wiki/Mods";
+                await DiscordLinkHelper.OpenAsync(url);
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.DetailRdxStatus_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
         }
     }
 
@@ -440,27 +547,27 @@ public sealed partial class MainWindow
         => _installEventHandler.LumaToggle_Click(sender, e);
 
     // ── Shared cursor handlers for clickable link text ────────────────────────────
-    private static readonly Microsoft.UI.Input.InputCursor _handCursor =
-        Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
-    private static readonly Microsoft.UI.Input.InputCursor _arrowCursor =
-        Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Arrow);
+    // Created on first use (UI thread), not in MainWindow's static initializer: see PadFocusBrush.
+    private static Microsoft.UI.Input.InputCursor? _handCursorCache, _arrowCursorCache;
+    private static Microsoft.UI.Input.InputCursor _handCursor =>
+        _handCursorCache ??= Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Hand);
+    private static Microsoft.UI.Input.InputCursor _arrowCursor =>
+        _arrowCursorCache ??= Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Arrow);
 
-    private void LinkText_PointerEntered(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    internal void LinkText_PointerEntered(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
         if (sender is TextBlock tb && tb.TextDecorations == Windows.UI.Text.TextDecorations.Underline)
         {
-            var prop = typeof(UIElement).GetProperty("ProtectedCursor",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var prop = DetailPanelBuilder.CursorProp;
             prop?.SetValue(tb, _handCursor);
         }
     }
 
-    private void LinkText_PointerExited(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    internal void LinkText_PointerExited(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
         if (sender is FrameworkElement fe)
         {
-            var prop = typeof(UIElement).GetProperty("ProtectedCursor",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var prop = DetailPanelBuilder.CursorProp;
             prop?.SetValue(fe, _arrowCursor);
         }
     }
@@ -469,95 +576,101 @@ public sealed partial class MainWindow
 
     private async void EngineBadge_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
-
-        // Games force-enabled via manifest cannot be toggled off
-        if (_dofFixService.IsForceEligible(card.GameName))
-            return;
-
-        // Games with a specific engine version (from manifest or auto-detection) cannot be toggled.
-        // The badge toggle is only for games with vague "Unreal Engine" (no version suffix).
-        if (card.EngineHint != null && card.EngineHint != "Unreal Engine"
-            && card.EngineHint != "Unreal Engine 5"
-            && System.Text.RegularExpressions.Regex.IsMatch(card.EngineHint, @"Unreal Engine \d"))
-            return;
-
-        // Show first-time warning dialog
-        if (!ViewModel.Settings.EngineBadgeWarningDismissed)
+        try
         {
-            var dontShowCheck = new CheckBox
-            {
-                Content = "Don't show this again",
-                FontSize = 12,
-                Margin = new Thickness(0, 8, 0, 0),
-            };
-            var panel = new StackPanel { Spacing = 8 };
-            panel.Children.Add(new TextBlock
-            {
-                Text = "This toggles the engine version to Unreal Engine 5.0–5.6, making this game eligible for the DOF Fix addon.\n\nUse this when RHI cannot detect the UE version automatically (e.g. Game Pass games).",
-                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                FontSize = 12,
-            });
-            panel.Children.Add(dontShowCheck);
+            if (sender is not FrameworkElement { Tag: GameCardViewModel card }) return;
 
-            var dialog = new ContentDialog
-            {
-                Title = "Engine Version Override",
-                Content = panel,
-                PrimaryButtonText = "Continue",
-                CloseButtonText = "Cancel",
-                XamlRoot = Content.XamlRoot,
-                RequestedTheme = ElementTheme.Dark,
-            };
-            var result = await DialogService.ShowSafeAsync(dialog);
+            // Games force-enabled via manifest cannot be toggled off
+            if (_dofFixService.IsForceEligible(card.GameName))
+                return;
 
-            if (dontShowCheck.IsChecked == true)
+            // Games with a specific engine version (from manifest or auto-detection) cannot be toggled.
+            // The badge toggle is only for games with vague "Unreal Engine" (no version suffix).
+            if (card.EngineHint != null && card.EngineHint != "Unreal Engine"
+                && card.EngineHint != "Unreal Engine 5"
+                && System.Text.RegularExpressions.Regex.IsMatch(card.EngineHint, @"Unreal Engine \d"))
+                return;
+
+            // Show first-time warning dialog
+            if (!ViewModel.Settings.EngineBadgeWarningDismissed)
             {
-                ViewModel.Settings.EngineBadgeWarningDismissed = true;
-                ViewModel.SaveSettingsPublic();
+                var dontShowCheck = new CheckBox
+                {
+                    Content = L("Don't show this again"),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 8, 0, 0),
+                };
+                var panel = new StackPanel { Spacing = 8 };
+                panel.Children.Add(new TextBlock
+                {
+                    Text = L("This toggles the engine version to Unreal Engine 5.0–5.6, making this game eligible for the DOF Fix addon.\n\nUse this when RHI cannot detect the UE version automatically (e.g. Game Pass games)."),
+                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                    FontSize = 12,
+                });
+                panel.Children.Add(dontShowCheck);
+
+                var dialog = new ContentDialog
+                {
+                    Title = L("Engine Version Override"),
+                    Content = panel,
+                    PrimaryButtonText = L("Continue"),
+                    CloseButtonText = L("Cancel"),
+                    XamlRoot = Content.XamlRoot,
+                    RequestedTheme = ElementTheme.Dark,
+                };
+                var result = await DialogService.ShowSafeAsync(dialog);
+
+                if (dontShowCheck.IsChecked == true)
+                {
+                    ViewModel.Settings.EngineBadgeWarningDismissed = true;
+                    ViewModel.SaveSettingsPublic();
+                }
+
+                if (result != ContentDialogResult.Primary) return;
             }
 
-            if (result != ContentDialogResult.Primary) return;
-        }
+            // Toggle between "Unreal Engine" (no DOF Fix) and "Unreal Engine 5" (DOF Fix eligible)
+            var current = card.EngineHint ?? "Unreal Engine";
+            bool isCurrentlyUe5 = current.Contains("Unreal Engine 5", StringComparison.OrdinalIgnoreCase);
+            var next = isCurrentlyUe5 ? "Unreal Engine" : "Unreal Engine 5";
 
-        // Toggle between "Unreal Engine" (no DOF Fix) and "Unreal Engine 5" (DOF Fix eligible)
-        var current = card.EngineHint ?? "Unreal Engine";
-        bool isCurrentlyUe5 = current.Contains("Unreal Engine 5", StringComparison.OrdinalIgnoreCase);
-        var next = isCurrentlyUe5 ? "Unreal Engine" : "Unreal Engine 5";
-
-        // Store or remove override
-        if (next == "Unreal Engine")
-        {
-            _gameNameService.EngineVersionOverrides.Remove(card.GameName);
-
-            // Uninstall DOF Fix addon if it was installed
-            if (card.DofFixStatus == GameStatus.Installed && !string.IsNullOrEmpty(card.InstallPath))
+            // Store or remove override
+            if (next == "Unreal Engine")
             {
-                _dofFixService.Uninstall(card.InstallPath);
-                card.DofFixStatus = GameStatus.NotInstalled;
-                card.DofFixInstalledVersion = null;
+                _gameNameService.EngineVersionOverrides.Remove(card.GameName);
+
+                // Uninstall DOF Fix addon if it was installed
+                if (card.DofFixStatus == GameStatus.Installed && !string.IsNullOrEmpty(card.InstallPath))
+                {
+                    _dofFixService.Uninstall(card.InstallPath);
+                    card.DofFixStatus = GameStatus.NotInstalled;
+                    card.DofFixInstalledVersion = null;
+                }
             }
+            else
+                _gameNameService.EngineVersionOverrides[card.GameName] = next;
+
+            // Update card
+            card.EngineHint = next;
+            card.IsDofFixEligible = _dofFixService.IsGameEligible(next, card.Is32Bit, card.GameName);
+            card.NotifyAll();
+
+            // Persist and rebuild panel
+            ViewModel.SaveSettingsPublic();
+            _detailPanelBuilder?.PopulateDetailPanel(card);
+            _detailPanelBuilder?.UpdateDetailComponentRows(card);
         }
-        else
-            _gameNameService.EngineVersionOverrides[card.GameName] = next;
-
-        // Update card
-        card.EngineHint = next;
-        card.IsDofFixEligible = _dofFixService.IsGameEligible(next, card.Is32Bit, card.GameName);
-        card.NotifyAll();
-
-        // Persist and rebuild panel
-        ViewModel.SaveSettingsPublic();
-        _detailPanelBuilder?.PopulateDetailPanel(card);
-        _detailPanelBuilder?.UpdateDetailComponentRows(card);
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.EngineBadge_PointerPressed] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
     private void EngineBadge_PointerEntered(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
         if (sender is FrameworkElement fe && fe.Tag is GameCardViewModel)
         {
-            var prop = typeof(UIElement).GetProperty("ProtectedCursor",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var prop = DetailPanelBuilder.CursorProp;
             prop?.SetValue(fe, _handCursor);
         }
     }
@@ -566,14 +679,10 @@ public sealed partial class MainWindow
     {
         if (sender is FrameworkElement fe)
         {
-            var prop = typeof(UIElement).GetProperty("ProtectedCursor",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var prop = DetailPanelBuilder.CursorProp;
             prop?.SetValue(fe, _arrowCursor);
         }
     }
-
-    private void SwitchToLumaButton_Click(object sender, RoutedEventArgs e)
-        => _installEventHandler.SwitchToLumaButton_Click(sender, e);
 
     private void InstallLumaButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.InstallLumaButton_Click(sender, e);
@@ -581,32 +690,60 @@ public sealed partial class MainWindow
     private void UninstallLumaButton_Click(object sender, RoutedEventArgs e)
         => _installEventHandler.UninstallLumaButton_Click(sender, e);
 
-    private void UeExtendedFlyoutItem_Click(object sender, RoutedEventArgs e)
-        => _installEventHandler.UeExtendedFlyoutItem_Click(sender, e);
-
-    internal async Task ShowUeExtendedWarningAsync(GameCardViewModel card)
-        => await _dialogService.ShowUeExtendedWarningAsync(card);
-
     internal void HideButton_Click(object sender, RoutedEventArgs e)
     {
         if (GetCardFromSender(sender) is { } card)
             ViewModel.ToggleHideGameCommand.Execute(card);
     }
 
-    internal void LaunchGame_Click(object sender, RoutedEventArgs e)
+    internal async void LaunchGame_Click(object sender, RoutedEventArgs e)
     {
-        var card = GetCardFromSender(sender) ?? ViewModel.SelectedGame;
-        if (card == null) return;
-        LaunchGame(card);
+        try
+        {
+            var card = GetCardFromSender(sender) ?? ViewModel.SelectedGame;
+            if (card == null) return;
+            await LaunchGameAsync(card);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.LaunchGame_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
-    private void GameList_DoubleTapped(object sender, Microsoft.UI.Xaml.Input.DoubleTappedRoutedEventArgs e)
+    private async void GameList_DoubleTapped(object sender, Microsoft.UI.Xaml.Input.DoubleTappedRoutedEventArgs e)
     {
-        if (ViewModel.SelectedGame is { } card)
-            LaunchGame(card);
+        try
+        {
+            // Spamming Mouse4/Mouse5 over GameList or the Spotlight cover shelf can trigger WinUI's DoubleTapped
+            if (LastPointerWasXButton) return;
+            if (ViewModel.SelectedGame is { } card)
+                await LaunchGameAsync(card);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[MainWindow.GameList_DoubleTapped] Unhandled error — {ex.Message}\n{ex.StackTrace}");
+        }
     }
 
-    internal void LaunchGame(GameCardViewModel card)
+    internal async Task LaunchGameAsync(GameCardViewModel card)
+    {
+        if (card.IsSuspended)
+        {
+            await ResumeGameAsync(card);
+            return;
+        }
+        if (card.IsRunning && await FocusRunningGameAsync(card))
+            return;
+        if (!await ConfirmSwitchRunningGameBeforeLaunchAsync(card))
+            return;
+        // Mods still set aside by an earlier safe mode launch come back first
+        if (await PutModsBackForLaunchAsync(card) is { } problem)
+            ShowStatusBarMessage(problem, TimeSpan.FromSeconds(20));
+        else await LaunchGameCoreAsync(card);
+    }
+
+    /// <summary>Launches the game; false when nothing was started.</summary>
+    private async Task<bool> LaunchGameCoreAsync(GameCardViewModel card)
     {
         try
         {
@@ -614,8 +751,40 @@ public sealed partial class MainWindow
 
             // Track recent launches
             TrackRecentLaunch(gameName);
+            GameJournalStore.MarkPlayed(GameKey.FromCard(gameName, card.Source).ToKey());
+            _ = Task.Run(GameJournalStore.Save);
+            if (ViewModel.Settings.GameSortOrder == "LastPlayed") RefreshGameSortSoon();
             var launchArgs = _gameNameService.LaunchArgsOverrides
                 .TryGetValue(gameName, out var args) ? args : null;
+            // Display mode: its launch arguments replace the game's own ("" = none in this mode)
+            if (ViewModel.DisplayModeLaunchValue(card, DisplayModeItemKeys.LaunchArgs) is { } modeArgs)
+            {
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launch arguments from display mode '{ViewModel.ActiveDisplayModeName(card)}': '{modeArgs}'");
+                launchArgs = modeArgs.Length > 0 ? modeArgs : null;
+            }
+
+            // ── Display layout (first: HDR can only be turned on once the display is on its own) ──
+            bool layoutToggled = false;
+            DisplayLayoutSnapshot? layoutToRestore = null;
+            var (layoutValue, layoutSource) = ViewModel.ResolveDisplayLayout(card);
+            if (DisplayLayoutService.IsActive(layoutValue))
+            {
+                ShowStatusBarMessage(L("Switching the display layout..."), TimeSpan.FromSeconds(5));
+                var (snap, result) = await Task.Run(() =>
+                {
+                    var before = DisplayLayoutService.Capture();
+                    return (before, before == null ? new DisplayLayoutResult(false, "couldn't read the current layout") : DisplayLayoutService.Apply(layoutValue!));
+                });
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] Display layout '{layoutValue}' ({layoutSource}): was '{snap?.Summary}' → changed={result.Changed}{(result.Error != null ? $", error: {result.Error}" : "")}");
+                if (result.Changed && snap != null)
+                {
+                    layoutToggled = true;
+                    layoutToRestore = snap;
+                    await Task.Delay(2000); // let Windows settle before HDR / resolution changes
+                }
+                if (result.Error != null)
+                    ShowStatusBarMessage(L("Display layout not changed: {0}", result.Error), TimeSpan.FromSeconds(15));
+            }
 
             // ── HDR Auto-Toggle: resolve whether to enable ──
             var hdrOverride = _gameNameService.HdrToggleOverrides
@@ -623,20 +792,27 @@ public sealed partial class MainWindow
             bool shouldToggleHdr = hdrOverride != null
                 ? string.Equals(hdrOverride, "On", StringComparison.OrdinalIgnoreCase)
                 : ViewModel.Settings.HdrAutoToggle;
+            if (ViewModel.DisplayModeHdrOn(card) is bool modeHdr)
+            {
+                shouldToggleHdr = modeHdr; // the game's display mode sets HDR
+                hdrOverride = $"display mode {ViewModel.ActiveDisplayModeName(card)}";
+            }
 
             bool hdrWasAlreadyOn = false;
             List<uint>? hdrTargets = null;
             if (shouldToggleHdr)
             {
                 hdrWasAlreadyOn = HdrToggleService.IsHdrEnabled();
-                _crashReporter.Log($"[MainWindow.LaunchGame] HDR toggle: shouldToggle={shouldToggleHdr}, wasAlreadyOn={hdrWasAlreadyOn}, override='{hdrOverride}'");
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] HDR toggle: shouldToggle={shouldToggleHdr}, wasAlreadyOn={hdrWasAlreadyOn}, override='{hdrOverride}'");
                 // Always attempt to enable — IsHdrEnabled can report false positives on some configs
-                hdrTargets = ViewModel.Settings.HdrTargetDisplays;
+                hdrTargets = ViewModel.DisplayModeHdrTargets(card) ?? ViewModel.Settings.HdrTargetDisplays;
                 HdrToggleService.EnableHdr(hdrTargets.Count > 0 ? hdrTargets : null);
+                if (layoutToggled)
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Layout after HDR on: '{await Task.Run(() => DisplayLayoutService.Capture()?.Summary)}'");
             }
             else
             {
-                _crashReporter.Log($"[MainWindow.LaunchGame] HDR toggle: disabled for '{gameName}' (override='{hdrOverride}', global={ViewModel.Settings.HdrAutoToggle})");
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] HDR toggle: disabled for '{gameName}' (override='{hdrOverride}', global={ViewModel.Settings.HdrAutoToggle})");
             }
 
             // ── Resolution Auto-Toggle (dev-only) ──
@@ -650,35 +826,70 @@ public sealed partial class MainWindow
                     ? string.Equals(resOverride, "On", StringComparison.OrdinalIgnoreCase)
                     : ViewModel.Settings.ResolutionAutoToggle;
 
-                if (shouldToggleRes && !string.IsNullOrEmpty(ViewModel.Settings.ResolutionTarget))
+                // Display mode: Off, On (Settings target) or its own resolution
+                var resolutionTargetKey = ViewModel.Settings.ResolutionTarget;
+                if (ViewModel.DisplayModeResolution(card) is { } modeRes)
                 {
-                    var targetRes = ResolutionToggleService.DisplayResolution.Parse(ViewModel.Settings.ResolutionTarget);
+                    shouldToggleRes = !modeRes.Equals("Off", StringComparison.OrdinalIgnoreCase);
+                    if (shouldToggleRes && !modeRes.Equals("On", StringComparison.OrdinalIgnoreCase)) resolutionTargetKey = modeRes;
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Resolution from display mode '{ViewModel.ActiveDisplayModeName(card)}': {modeRes}");
+                }
+
+                if (shouldToggleRes && !string.IsNullOrEmpty(resolutionTargetKey))
+                {
+                    var targetRes = ResolutionToggleService.DisplayResolution.Parse(resolutionTargetKey);
                     if (targetRes != null)
                     {
                         resolutionToRestore = ResolutionToggleService.GetCurrentResolution();
-                        _crashReporter.Log($"[MainWindow.LaunchGame] Resolution toggle: switching to {targetRes.Label}, was {resolutionToRestore?.Label}");
+                        _crashReporter.Log($"[MainWindow.LaunchGameAsync] Resolution toggle: switching to {targetRes.Label}, was {resolutionToRestore?.Label}");
                         ResolutionToggleService.SetResolution(targetRes);
                     }
                 }
                 else if (shouldToggleRes)
                 {
-                    _crashReporter.Log($"[MainWindow.LaunchGame] Resolution toggle: enabled but no target resolution set — skipping");
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Resolution toggle: enabled but no target resolution set — skipping");
                     shouldToggleRes = false;
                 }
+            }
+
+            // Saved while the game runs, so a Refresh or restart of RHI still reverts these on exit
+            var session = new LaunchSession
+            {
+                GameName = gameName,
+                Store = card.Source ?? "",
+                InstallPath = card.InstallPath,
+                HdrToggled = shouldToggleHdr,
+                HdrTargets = hdrTargets is { Count: > 0 } ? hdrTargets.ToList() : null,
+                ResToggled = shouldToggleRes,
+                ResolutionToRestore = resolutionToRestore?.Key,
+                LayoutToggled = layoutToggled,
+                LayoutToRestore = layoutToRestore,
+            };
+
+            // Epic games launched from their exe need the Epic launcher running first
+            bool isEpicGame = string.Equals(card.Source, "Epic", StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrEmpty(card.DetectedGame?.EpicAppName);
+            async Task EnsureEpicLauncherAsync()
+            {
+                if (!isEpicGame || await Task.Run(EpicLauncherHelper.IsRunning)) return;
+                ShowStatusBarMessage(L("Starting Epic Games Launcher before launching the game..."), TimeSpan.FromSeconds(30));
+                await EpicLauncherHelper.EnsureRunningAsync(LifetimeToken);
             }
 
             // 1. User override (absolute path)
             if (_gameNameService.LaunchExeOverrides.TryGetValue(gameName, out var userExe)
                 && !string.IsNullOrEmpty(userExe) && File.Exists(userExe))
             {
-                _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via user override: {userExe} {launchArgs}");
+                await EnsureEpicLauncherAsync();
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via user override: {userExe} {launchArgs}");
                 var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(userExe)
                 {
                     Arguments = launchArgs ?? "",
                     UseShellExecute = true,
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(userExe) ?? "",
                 });
-                MonitorProcessForHdr(proc, shouldToggleHdr, hdrWasAlreadyOn, gameName, card.Source, card.InstallPath, hdrTargets, shouldToggleRes, resolutionToRestore);
-                return;
+                MonitorLaunch(proc, session);
+                return true;
             }
 
             // 2. Manifest override (relative path from InstallPath)
@@ -689,13 +900,16 @@ public sealed partial class MainWindow
                 var fullPath = Path.Combine(card.InstallPath, manifestExe);
                 if (File.Exists(fullPath))
                 {
-                    _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via manifest override: {fullPath} {launchArgs}");
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(fullPath)
+                    await EnsureEpicLauncherAsync();
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via manifest override: {fullPath} {launchArgs}");
+                    var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(fullPath)
                     {
                         Arguments = launchArgs ?? "",
                         UseShellExecute = true,
+                        WorkingDirectory = card.InstallPath ?? "",
                     });
-                    return;
+                    MonitorLaunch(proc, session);
+                    return true;
                 }
             }
 
@@ -708,7 +922,7 @@ public sealed partial class MainWindow
                     var steamExe = GetSteamExePath();
                     if (steamExe != null)
                     {
-                        _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via Steam -applaunch {steamAppId} {launchArgs}");
+                        _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via Steam -applaunch {steamAppId} {launchArgs}");
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(steamExe)
                         {
                             Arguments = $"-applaunch {steamAppId} {launchArgs}",
@@ -719,28 +933,29 @@ public sealed partial class MainWindow
                     {
                         // Fallback: use URL protocol (args may not pass reliably)
                         var steamUri = $"steam://rungameid/{steamAppId}";
-                        _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via Steam URL (args may not apply): {steamUri}");
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(steamUri) { UseShellExecute = true });
+                        _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via Steam URL (args may not apply): {steamUri}");
+                        Services.StoreLinkLauncher.Open(steamUri, "MainWindow.LaunchGameAsync");
                     }
                 }
                 else
                 {
                     var steamUri = $"steam://rungameid/{steamAppId}";
-                    _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via Steam: {steamUri}");
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(steamUri) { UseShellExecute = true });
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via Steam: {steamUri}");
+                    Services.StoreLinkLauncher.Open(steamUri, "MainWindow.LaunchGameAsync");
                 }
-                MonitorProcessForHdr(null, shouldToggleHdr, hdrWasAlreadyOn, gameName, card.Source, card.InstallPath, hdrTargets, shouldToggleRes, resolutionToRestore);
-                return;
+                MonitorLaunch(null, session);
+                return true;
             }
 
             // 4. Epic Games Store protocol (skip if args set — protocol doesn't support game args)
             if (!string.IsNullOrEmpty(card.DetectedGame?.EpicAppName) && string.IsNullOrEmpty(launchArgs))
             {
-                var epicUri = $"com.epicgames.launcher://apps/{card.DetectedGame.EpicAppName}?action=launch&silent=true";
-                _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via Epic protocol: {epicUri}");
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(epicUri) { UseShellExecute = true });
-                MonitorProcessForHdr(null, shouldToggleHdr, hdrWasAlreadyOn, gameName, card.Source, card.InstallPath, hdrTargets, shouldToggleRes, resolutionToRestore);
-                return;
+                var dg = card.DetectedGame;
+                var epicUri = Services.GameDetectionService.EpicLaunchUri(dg.EpicCatalogNamespace, dg.EpicCatalogItemId, dg.EpicAppName!);
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via Epic protocol: {epicUri}");
+                Services.StoreLinkLauncher.Open(epicUri, "MainWindow.LaunchGameAsync");
+                MonitorLaunch(null, session);
+                return true;
             }
 
             // 5. Xbox / Game Pass — launch via shell:AppsFolder using AUMID
@@ -749,41 +964,48 @@ public sealed partial class MainWindow
             if (!string.IsNullOrEmpty(card.DetectedGame?.XboxAumid))
             {
                 var uri = $"shell:AppsFolder\\{card.DetectedGame.XboxAumid}";
-                _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via Xbox AUMID: {card.DetectedGame.XboxAumid}");
+                _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via Xbox AUMID: {card.DetectedGame.XboxAumid}");
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri) { UseShellExecute = true });
-                MonitorProcessForHdr(null, shouldToggleHdr, hdrWasAlreadyOn, gameName, card.Source, card.InstallPath, hdrTargets, shouldToggleRes, resolutionToRestore);
-                return;
+                MonitorLaunch(null, session);
+                return true;
             }
 
             // 6. Direct exe — find the game exe in InstallPath
             if (!string.IsNullOrEmpty(card.InstallPath) && Directory.Exists(card.InstallPath))
             {
-                var exes = Directory.GetFiles(card.InstallPath, "*.exe", SearchOption.TopDirectoryOnly);
-                var excludeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                    { "unins000", "UnityCrashHandler64", "UnityCrashHandler32", "CrashReporter", "CrashReportClient", "launcher" };
-                var gameExe = exes
-                    .Where(e => !excludeNames.Contains(Path.GetFileNameWithoutExtension(e)))
-                    .OrderByDescending(e => new FileInfo(e).Length)
-                    .FirstOrDefault();
+                var installPath = card.InstallPath;
+
+                // Run file enumeration on background thread to avoid UI freeze
+                var gameExe = await Task.Run(() => CustomGameExeScorer.FindLargestGameExe(installPath));
 
                 if (gameExe != null)
                 {
-                    _crashReporter.Log($"[MainWindow.LaunchGame] Launching '{gameName}' via auto-detected exe: {gameExe} {launchArgs}");
+                    await EnsureEpicLauncherAsync();
+                    _crashReporter.Log($"[MainWindow.LaunchGameAsync] Launching '{gameName}' via auto-detected exe: {gameExe} {launchArgs}");
                     var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(gameExe)
                     {
                         Arguments = launchArgs ?? "",
                         UseShellExecute = true,
+                        WorkingDirectory = installPath,
                     });
-                    MonitorProcessForHdr(proc, shouldToggleHdr, hdrWasAlreadyOn, gameName, card.Source, card.InstallPath, hdrTargets, shouldToggleRes, resolutionToRestore);
-                    return;
+                    MonitorLaunch(proc, session);
+                    return true;
                 }
             }
 
-            _crashReporter.Log($"[MainWindow.LaunchGame] No launch method found for '{gameName}'");
+            _crashReporter.Log($"[MainWindow.LaunchGameAsync] No launch method found for '{gameName}'");
+            // Nothing was started: undo the display changes made above
+            if (shouldToggleHdr || shouldToggleRes || layoutToggled)
+            {
+                LaunchSessionStore.Default.Add(session);
+                RevertLaunchChanges(session);
+            }
+            return false;
         }
         catch (Exception ex)
         {
-            _crashReporter.Log($"[MainWindow.LaunchGame] Failed to launch '{card.GameName}' — {ex.Message}");
+            _crashReporter.Log($"[MainWindow.LaunchGameAsync] Failed to launch '{card.GameName}' — {ex.Message}");
+            return false;
         }
     }
 
@@ -796,141 +1018,9 @@ public sealed partial class MainWindow
         ViewModel.Settings.RecentLaunches = recent;
         ViewModel.SaveSettingsPublic();
 
-        TrayIconService.UpdateRecentGames(recent);
+        TrayIconService.UpdateRecentGames(ViewModel.Settings.RecentGamesMenu ? recent : new List<string>());
         if (ViewModel.Settings.RecentGamesMenu)
-            TrayIconService.UpdateJumpList(recent);
-    }
-
-    /// <summary>
-    /// Monitors a launched process and disables HDR when it exits (if we enabled it).
-    /// For protocol launches (Steam/Epic URL) where proc is null, polls for the game exe by name.
-    /// </summary>
-    private void MonitorProcessForHdr(System.Diagnostics.Process? proc, bool shouldToggle, bool wasAlreadyOn, string gameName, string? store, string? installPath = null, List<uint>? hdrTargets = null, bool shouldToggleRes = false, ResolutionToggleService.DisplayResolution? resolutionToRestore = null)
-    {
-        // Find the card to set IsRunning — match both name and store for multi-store support
-        var card = ViewModel.AllCards.FirstOrDefault(c =>
-            c.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) &&
-            (string.IsNullOrEmpty(store) || c.Source == store));
-
-        if (proc != null)
-        {
-            // Direct exe launch — monitor the process directly
-            DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = true; });
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await proc.WaitForExitAsync();
-
-                    // The launched process exited — but it might be a wrapper/launcher (SKSE, MO2)
-                    // that spawned the real game process. Check if any game process is still running
-                    // from the same install folder before disabling HDR.
-                    if (!string.IsNullOrEmpty(installPath))
-                    {
-                        var normalizedPath = Path.GetFullPath(installPath).TrimEnd('\\').ToLowerInvariant();
-                        System.Diagnostics.Process? survivingProc = null;
-
-                        // Give the spawned game process a moment to start (wrappers exit almost instantly)
-                        for (int attempt = 0; attempt < 5; attempt++)
-                        {
-                            await Task.Delay(1000);
-                            try
-                            {
-                                survivingProc = System.Diagnostics.Process.GetProcesses()
-                                    .FirstOrDefault(p =>
-                                    {
-                                        try
-                                        {
-                                            var mainMod = p.MainModule?.FileName;
-                                            return mainMod != null
-                                                && Path.GetFullPath(mainMod).ToLowerInvariant().StartsWith(normalizedPath);
-                                        }
-                                        catch { return false; }
-                                    });
-                            }
-                            catch { }
-
-                            if (survivingProc != null) break;
-                        }
-
-                        if (survivingProc != null)
-                        {
-                            // A game process is still running — this was a wrapper launch.
-                            // Monitor the real game process instead.
-                            _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' wrapper exited, found surviving process '{survivingProc.ProcessName}' (PID {survivingProc.Id})");
-                            await survivingProc.WaitForExitAsync();
-                        }
-                    }
-
-                    if (shouldToggle) HdrToggleService.DisableHdr(hdrTargets);
-                    if (shouldToggleRes && resolutionToRestore != null) ResolutionToggleService.SetResolution(resolutionToRestore);
-                    else if (shouldToggleRes) ResolutionToggleService.RestoreResolution();
-                    DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = false; });
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' exited{(shouldToggle ? " — HDR disabled" : "")}{(shouldToggleRes ? " — resolution restored" : "")}");
-                }
-                catch (Exception ex)
-                {
-                    DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = false; });
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' monitoring failed — {ex.Message}");
-                }
-            });
-        }
-        else if (!string.IsNullOrEmpty(installPath))
-        {
-            // Protocol launch (Steam/Epic) — poll for any new process running from the install path
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var normalizedPath = Path.GetFullPath(installPath).TrimEnd('\\').ToLowerInvariant();
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] Polling for game process in '{normalizedPath}'...");
-
-                    // Wait up to 60 seconds for the game process to appear
-                    System.Diagnostics.Process? gameProc = null;
-                    for (int i = 0; i < 60; i++)
-                    {
-                        await Task.Delay(1000);
-                        try
-                        {
-                            gameProc = System.Diagnostics.Process.GetProcesses()
-                                .FirstOrDefault(p =>
-                                {
-                                    try
-                                    {
-                                        var mainMod = p.MainModule?.FileName;
-                                        return mainMod != null
-                                            && Path.GetFullPath(mainMod).ToLowerInvariant().StartsWith(normalizedPath);
-                                    }
-                                    catch { return false; }
-                                });
-                        }
-                        catch { }
-
-                        if (gameProc != null) break;
-                    }
-
-                    if (gameProc == null)
-                    {
-                        _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' — game process not found after 60s");
-                        return;
-                    }
-
-                    DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = true; });
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' — found process '{gameProc.ProcessName}' (PID {gameProc.Id}), waiting for exit...");
-                    await gameProc.WaitForExitAsync();
-                    if (shouldToggle) HdrToggleService.DisableHdr(hdrTargets);
-                    if (shouldToggleRes && resolutionToRestore != null) ResolutionToggleService.SetResolution(resolutionToRestore);
-                    else if (shouldToggleRes) ResolutionToggleService.RestoreResolution();
-                    DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = false; });
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' exited{(shouldToggle ? " — HDR disabled" : "")}{(shouldToggleRes ? " — resolution restored" : "")}");
-                }
-                catch (Exception ex)
-                {
-                    DispatcherQueue?.TryEnqueue(() => { if (card != null) card.IsRunning = false; });
-                    _crashReporter.Log($"[MainWindow.MonitorProcess] '{gameName}' poll monitoring failed — {ex.Message}");
-                }
-            });
-        }
+            _ = Task.Run(() => TrayIconService.UpdateJumpList(recent));
     }
 
     private static string? GetSteamExePath()
@@ -946,26 +1036,8 @@ public sealed partial class MainWindow
                 if (File.Exists(exe)) return exe;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[MainWindow.GetSteamExePath] Failed to read Steam install path from registry — {ex.Message}"); }
         return null;
-    }
-
-    internal async void BrowseFolder_Click(object sender, RoutedEventArgs e)
-    {
-        var card = GetCardFromSender(sender);
-        if (card == null) return;
-        var suggestedPath = card.InstallPath is { Length: > 0 } p && Directory.Exists(p) ? p
-                          : card.DetectedGame?.InstallPath is { Length: > 0 } dp && Directory.Exists(dp) ? dp
-                          : null;
-        var folder = await PickFolderAsync(suggestedPath);
-        if (folder != null)
-        {
-            card.InstallPath = folder;
-            if (card.DetectedGame != null)
-                card.DetectedGame.InstallPath = folder;
-            // Persist the override so it survives Refresh / app restart
-            ViewModel.SetFolderOverride(card.GameName, folder, card.Source);
-        }
     }
 
     private void OpenFolder_Click(object sender, RoutedEventArgs e)
@@ -1005,160 +1077,196 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// Management › Remove from RHI. A game you added yourself is deleted from RHI (add it again to undo);
+    /// a detected game goes on the Removed games list in Settings › Tools &amp; Maintenance, where it can be restored.
+    /// </summary>
     internal async void RemoveManualGame_Click(object sender, RoutedEventArgs e)
     {
-        var card = GetCardFromSender(sender);
-        if (card == null) return;
-
-        if (card.IsManuallyAdded)
+        try
         {
-            // Build a list of installed components to show in the dialog
-            var installed = new List<string>();
-            if (card.RsRecord != null || card.RsStatus == Models.GameStatus.Installed) installed.Add("ReShade");
-            if (card.InstalledRecord != null) installed.Add("RenoDX");
-            if (card.IsUlInstalled) installed.Add("ReLimiter");
-            if (card.IsDcInstalled) installed.Add("Display Commander");
-            if (card.LumaRecord != null) installed.Add("Luma");
-            if (card.IsRefInstalled) installed.Add("RE Framework");
-            if (card.IsOsInstalled) installed.Add("OptiScaler");
-            if (card.DxvkStatus == Models.GameStatus.Installed) installed.Add("DXVK");
+            var card = GetCardFromSender(sender);
+            if (card == null) return;
 
-            ContentDialogResult result;
-            bool uninstallComponents = false;
-
-            if (installed.Count > 0)
             {
-                var componentList = string.Join(", ", installed);
-                var panel = new StackPanel { Spacing = 8 };
-                panel.Children.Add(new TextBlock
-                {
-                    Text = $"Remove {card.GameName} from RHI?",
-                    FontSize = 13,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
-                });
-                panel.Children.Add(new TextBlock
-                {
-                    Text = $"The following components are installed: {componentList}.",
-                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                    FontSize = 12,
-                    Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
-                });
+                string undoNote = card.IsManuallyAdded
+                    ? L("You added this game yourself. To get it back, add it again.")
+                    : L("It won't come back when RHI scans your games. To undo, use Settings › Tools & Maintenance › Removed games.");
+                // Build a list of installed components to show in the dialog
+                var installed = new List<string>();
+                if (card.RsRecord != null || card.RsStatus == Models.GameStatus.Installed) installed.Add("ReShade");
+                if (card.InstalledRecord != null) installed.Add("RenoDX");
+                if (card.IsUlInstalled) installed.Add("ReLimiter");
+                if (card.IsDcInstalled) installed.Add("Display Commander");
+                if (card.LumaRecord != null) installed.Add("Luma");
+                if (card.IsRefInstalled) installed.Add("RE Framework");
+                if (card.IsOsInstalled) installed.Add("OptiScaler");
+                if (card.DxvkStatus == Models.GameStatus.Installed) installed.Add("DXVK");
 
-                var uninstallCheck = new CheckBox
-                {
-                    Content = "Also uninstall all RHI-managed components from game folder",
-                    FontSize = 12,
-                    IsChecked = false,
-                };
-                panel.Children.Add(uninstallCheck);
+                ContentDialogResult result;
+                bool uninstallComponents = false;
 
-                var dialog = new ContentDialog
+                if (installed.Count > 0)
                 {
-                    Title = "Remove Game",
-                    Content = panel,
-                    PrimaryButtonText = "Remove",
-                    CloseButtonText = "Cancel",
-                    XamlRoot = Content.XamlRoot,
-                    RequestedTheme = ElementTheme.Dark,
-                };
-
-                result = await DialogService.ShowSafeAsync(dialog);
-                uninstallComponents = uninstallCheck.IsChecked == true;
-            }
-            else
-            {
-                // No components installed — simple confirm
-                var dialog = new ContentDialog
-                {
-                    Title = "Remove Game",
-                    Content = new TextBlock
+                    var componentList = string.Join(", ", installed);
+                    var panel = new StackPanel { Spacing = 8 };
+                    panel.Children.Add(new TextBlock
                     {
-                        Text = $"Remove {card.GameName} from RHI?",
-                        FontSize = 12,
+                        Text = L("Remove {0} from RHI?", card.GameName),
+                        FontSize = 13,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+                    });
+                    panel.Children.Add(new TextBlock
+                    {
+                        Text = undoNote,
                         TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                    },
-                    PrimaryButtonText = "Remove",
-                    CloseButtonText = "Cancel",
-                    XamlRoot = Content.XamlRoot,
-                    RequestedTheme = ElementTheme.Dark,
-                };
-                result = await DialogService.ShowSafeAsync(dialog);
-            }
+                        FontSize = 12,
+                        Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
+                    });
+                    panel.Children.Add(new TextBlock
+                    {
+                        Text = L("Installed: {0}. If you don't uninstall them, they stay in the game folder and RHI stops updating them.", componentList),
+                        TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                        FontSize = 12,
+                        Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
+                    });
 
-            if (result != ContentDialogResult.Primary) return;
+                    var uninstallCheck = new CheckBox
+                    {
+                        Content = L("Also uninstall all RHI-managed components from game folder"),
+                        FontSize = 12,
+                        IsChecked = false,
+                    };
+                    panel.Children.Add(uninstallCheck);
 
-            // Uninstall components if requested
-            if (uninstallComponents)
-            {
-                try
-                {
-                    if (card.LumaRecord != null) ViewModel.UninstallLuma(card);
-                    if (card.IsOsInstalled) _installEventHandler.UninstallOptiScaler(card);
-                    if (card.DxvkStatus == Models.GameStatus.Installed) ViewModel.UninstallDxvk(card);
-                    if (card.IsUlInstalled) ViewModel.UninstallUl(card);
-                    if (card.IsDcInstalled) ViewModel.UninstallDc(card);
-                    if (card.IsRefInstalled) ViewModel.UninstallREFramework(card);
-                    if (card.InstalledRecord != null) ViewModel.UninstallMod(card);
-                    if (card.RsRecord != null) ViewModel.UninstallReShade(card);
-                    _crashReporter.Log($"[RemoveManualGame] Uninstalled all components for '{card.GameName}'");
+                    var dialog = new ContentDialog
+                    {
+                        Title = L("Remove Game"),
+                        Content = panel,
+                        PrimaryButtonText = L("Remove"),
+                        CloseButtonText = L("Cancel"),
+                        XamlRoot = Content.XamlRoot,
+                        RequestedTheme = ElementTheme.Dark,
+                    };
+
+                    result = await DialogService.ShowSafeAsync(dialog);
+                    uninstallComponents = uninstallCheck.IsChecked == true;
                 }
-                catch (Exception ex)
+                else
                 {
-                    _crashReporter.Log($"[RemoveManualGame] Component uninstall failed for '{card.GameName}' — {ex.Message}");
+                    // No components installed — simple confirm
+                    var dialog = new ContentDialog
+                    {
+                        Title = L("Remove Game"),
+                        Content = new TextBlock
+                        {
+                            Text = L("Remove {0} from RHI?", card.GameName) + "\n\n" + undoNote,
+                            FontSize = 12,
+                            TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                        },
+                        PrimaryButtonText = L("Remove"),
+                        CloseButtonText = L("Cancel"),
+                        XamlRoot = Content.XamlRoot,
+                        RequestedTheme = ElementTheme.Dark,
+                    };
+                    result = await DialogService.ShowSafeAsync(dialog);
                 }
-            }
 
-            ViewModel.RemoveManualGameCommand.Execute(card);
+                if (result != ContentDialogResult.Primary) return;
+
+                // Uninstall components if requested
+                if (uninstallComponents)
+                {
+                    UninstallAllForRemoval(card);
+                }
+
+                RemoveCardFromRhi(card);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            // Auto-detected game — reset folder to original detected path
-            ViewModel.ResetFolderOverride(card);
+            CrashReporter.Log($"[MainWindow.RemoveManualGame_Click] Unhandled error — {ex.Message}\n{ex.StackTrace}");
         }
+    }
+
+    /// <summary>Uninstalls every component before a game is removed from RHI (the dialog's tick, and RHI.Cli).</summary>
+    private void UninstallAllForRemoval(GameCardViewModel card)
+    {
+        try
+        {
+            if (card.LumaRecord != null) ViewModel.UninstallLuma(card);
+            if (card.IsOsInstalled) _installEventHandler.UninstallOptiScaler(card);
+            if (card.DxvkStatus == Models.GameStatus.Installed) ViewModel.UninstallDxvk(card);
+            if (card.IsUlInstalled) ViewModel.UninstallUl(card);
+            if (card.IsDcInstalled) ViewModel.UninstallDc(card);
+            if (card.IsRefInstalled) ViewModel.UninstallREFramework(card);
+            if (card.InstalledRecord != null) ViewModel.UninstallMod(card);
+            if (card.RsRecord != null) ViewModel.UninstallReShade(card);
+            _crashReporter.Log($"[RemoveManualGame] Uninstalled all components for '{card.GameName}'");
+        }
+        catch (Exception ex)
+        {
+            _crashReporter.Log($"[RemoveManualGame] Component uninstall failed for '{card.GameName}' — {ex.Message}");
+        }
+    }
+
+    /// <summary>A game you added yourself is deleted from RHI; a detected one goes on the Removed games list.</summary>
+    private void RemoveCardFromRhi(GameCardViewModel card)
+    {
+        if (card.IsManuallyAdded)
+            ViewModel.RemoveManualGameCommand.Execute(card);
+        else
+            ViewModel.RemoveGameFromRhi(card);
     }
 
     // ── Scroll restore helpers ────────────────────────────────────────────────────
 
-    private async Task RefreshWithScrollRestore()
+    internal async Task RefreshWithScrollRestore()
     {
-        var selectedName = (GameList.SelectedItem as GameCardViewModel)?.GameName;
+        var selected = GameList.SelectedItem as GameCardViewModel;
+        var selectedName = selected?.GameName;
+        SaveSpotlightShelfScroll();
 
-        await ViewModel.RefreshAsync();
+        // The selected game also gets a full rescan (its DLSS state etc.), like Full Refresh but for one game
+        await ViewModel.RefreshAsync(selected);
 
         RestoreScrollAndSelection(selectedName);
 
         // If Settings page is visible, refresh the global NVIDIA driver settings
         if (ViewModel.CurrentPage == AppPage.Settings)
-            _settingsHandler.RefreshGlobalNvidiaSettings();
+            await _settingsHandler.RefreshGlobalNvidiaSettingsAsync();
     }
 
     private async Task FullRefreshWithScrollRestore()
     {
         var selectedName = (GameList.SelectedItem as GameCardViewModel)?.GameName;
+        SaveSpotlightShelfScroll();
 
         // Show progress dialog
         var progressPanel = new StackPanel { Spacing = 8 };
         var progressRow = new StackPanel { Orientation = Microsoft.UI.Xaml.Controls.Orientation.Horizontal, Spacing = 12 };
         var progressRing = new ProgressRing { IsActive = true, Width = 20, Height = 20 };
-        var progressText = new TextBlock { Text = "Clearing caches...", FontSize = 13, Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush) };
+        var progressText = new TextBlock { Text = L("Clearing caches..."), FontSize = 13, Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush) };
         progressRow.Children.Add(progressRing);
         progressRow.Children.Add(progressText);
         progressPanel.Children.Add(progressRow);
 
         var progressDialog = new ContentDialog
         {
-            Title = "Full Refresh",
+            Title = L("Full Refresh"),
             Content = progressPanel,
             XamlRoot = Content.XamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
-        _ = DialogService.ShowSafeAsync(progressDialog);
+
+        await using var progressSession = await DialogService.ShowProgressAsync(progressDialog);
+        if (progressSession == null) return;
 
         var uiProgress = new Progress<string>(msg => DispatcherQueue?.TryEnqueue(() => progressText.Text = msg));
         await ViewModel.FullRefreshAsync(uiProgress);
 
-        progressDialog.Hide();
+        await progressSession.DisposeAsync();
         RestoreScrollAndSelection(selectedName);
     }
 
@@ -1168,6 +1276,7 @@ public sealed partial class MainWindow
         if (!string.IsNullOrEmpty(selectedName))
         {
             _pendingReselect = selectedName;
+            _pendingReselectCard = null;
             DispatcherQueue.TryEnqueue(TryRestoreSelection);
         }
     }

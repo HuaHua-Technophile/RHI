@@ -2,36 +2,45 @@
 set OUT=C:\Users\Mark\OneDrive\Documents\RDXC\Publish\RHI
 set SRC=RenoDXCommander
 
-:: Force close RHI and helpers if running so the publish can replace the EXE
-taskkill /F /IM RHI.exe >nul 2>nul
-taskkill /F /IM RHI-Stats.exe >nul 2>nul
-taskkill /F /IM RHI.DropHelper.exe >nul 2>nul
-timeout /t 2 /nobreak >nul
+:: Close RHI and helpers so the publish can replace the EXE. RHI is asked to close itself first (the
+:: shutdown signal file, which also works when it runs as admin and lets it save its settings); anything
+:: still running after 10 s is force-stopped, and only then is there a 2 s wait for the file locks to go.
+powershell -NoProfile -Command "$out = '%OUT%'; $sig = if (Test-Path (Join-Path $out 'portable.mode')) { Join-Path $out 'Data\rhi_shutdown_requested' } else { Join-Path $env:LOCALAPPDATA 'RHI\rhi_shutdown_requested' }; if (Get-Process RHI -ErrorAction SilentlyContinue) { New-Item -ItemType Directory -Force (Split-Path $sig) | Out-Null; New-Item -ItemType File -Force $sig | Out-Null; $i = 0; while ((Get-Process RHI -ErrorAction SilentlyContinue) -and $i -lt 20) { Start-Sleep -Milliseconds 500; $i++ } }; $left = Get-Process RHI,'RHI-Stats','RHI.DropHelper','RHI.Cli' -ErrorAction SilentlyContinue; if ($left) { $left | Stop-Process -Force -ErrorAction SilentlyContinue; Remove-Item $sig -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }"
 
-dotnet publish %SRC%\RenoDXCommander.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:Platform=x64 --self-contained false -o "%OUT%"
+:: Keep the translation list current before building (en.json is embedded in RHI.exe for the language %),
+:: and say how many German strings still need translating. Not fatal: CI runs the same extract on main.
+python tools\i18n.py extract
+if errorlevel 1 echo WARNING: tools\i18n.py extract failed - en.json may be out of date
+python tools\i18n.py missing de 2>&1 | findstr /b /c:"-- "
+
+dotnet publish %SRC%\RenoDXCommander.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o "%OUT%"
+if not errorlevel 1 goto published
+echo dotnet publish failed, trying MSBuild...
+"C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" %SRC%\RenoDXCommander.csproj /t:Publish /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:SelfContained=false /p:PublishDir="%OUT%"
+if errorlevel 1 ( echo Publish failed & exit /b 1 )
+:published
 
 :: Build and copy the drop helper (non-elevated overlay for admin mode drag-drop)
 dotnet build RHI.DropHelper\RHI.DropHelper.csproj -c Release -v quiet
-copy /y "RHI.DropHelper\bin\x64\Release\net8.0-windows\RHI.DropHelper.exe" "%OUT%\" >nul
-copy /y "RHI.DropHelper\bin\x64\Release\net8.0-windows\RHI.DropHelper.dll" "%OUT%\" >nul 2>nul
-copy /y "RHI.DropHelper\bin\x64\Release\net8.0-windows\RHI.DropHelper.runtimeconfig.json" "%OUT%\" >nul
+if errorlevel 1 ( echo DropHelper build failed & exit /b 1 )
+copy /y "RHI.DropHelper\bin\x64\Release\net10.0-windows\RHI.DropHelper.exe" "%OUT%\" >nul
+copy /y "RHI.DropHelper\bin\x64\Release\net10.0-windows\RHI.DropHelper.dll" "%OUT%\" >nul 2>nul
+copy /y "RHI.DropHelper\bin\x64\Release\net10.0-windows\RHI.DropHelper.runtimeconfig.json" "%OUT%\" >nul
 
-:: Copy content files that the app needs alongside the EXE
-copy /y "%SRC%\icon.ico" "%OUT%\" >nul
-copy /y "%SRC%\7z.exe" "%OUT%\" >nul
-copy /y "%SRC%\7z.dll" "%OUT%\" >nul
-copy /y "%SRC%\ReShade.ini" "%OUT%\" >nul
-copy /y "%SRC%\ReShade.Vulkan.ini" "%OUT%\" >nul
-copy /y "%SRC%\ReShade64.json" "%OUT%\" >nul
-copy /y "%SRC%\RHI_PatchNotes.md" "%OUT%\" >nul
-copy /y "%SRC%\relimiter.ini" "%OUT%\" >nul
-copy /y "%SRC%\reshade.rdr2.ini" "%OUT%\" >nul
-if not exist "%OUT%\Assets\icons" mkdir "%OUT%\Assets\icons"
-copy /y "%SRC%\Assets\icons\*.ico" "%OUT%\Assets\icons\" >nul
-copy /y "%SRC%\Assets\icons\*.png" "%OUT%\Assets\icons\" >nul
-copy /y "%SRC%\OptiScaler_nightly.nvidia.ini" "%OUT%\" >nul
-copy /y "%SRC%\OptiScaler_nightly.amd-dlss.ini" "%OUT%\" >nul
-copy /y "%SRC%\OptiScaler_nightly.amd-nodlss.ini" "%OUT%\" >nul
-copy /y "%SRC%\OptiScaler.nvidia.ini" "%OUT%\" >nul
-copy /y "%SRC%\OptiScaler.amd-dlss.ini" "%OUT%\" >nul
-copy /y "%SRC%\OptiScaler.amd-nodlss.ini" "%OUT%\" >nul
+:: Build and copy the command-line client (scripts and agents drive a running RHI over its control pipe)
+dotnet build RHI.Cli\RHI.Cli.csproj -c Release -v quiet
+if errorlevel 1 ( echo RHI.Cli build failed & exit /b 1 )
+copy /y "RHI.Cli\bin\x64\Release\net10.0-windows\RHI.Cli.exe" "%OUT%\" >nul
+copy /y "RHI.Cli\bin\x64\Release\net10.0-windows\RHI.Cli.dll" "%OUT%\" >nul
+copy /y "RHI.Cli\bin\x64\Release\net10.0-windows\RHI.Cli.runtimeconfig.json" "%OUT%\" >nul
+
+:: Content files (ini templates, 7-Zip, icons, patch notes) and ClrMD (freeze diagnostics, loose beside the EXE)
+:: are published by RenoDXCommander.csproj itself: root *.ini and Assets\icons\* are picked up automatically.
+
+:: Every loose file must be there: a file renamed or dropped from the csproj / a copy hidden by >nul fails here
+for %%F in ("RHI.exe" "RHI.DropHelper.exe" "RHI.DropHelper.runtimeconfig.json" "RHI.Cli.exe" "RHI.Cli.dll" "RHI.Cli.runtimeconfig.json" "icon.ico" "7z.exe" "7z.dll" "ReShade.ini" "ReShade.Vulkan.ini" "ReShade64.json" "RHI_PatchNotes.md" "relimiter.ini" "reshade.rdr2.ini" "DisplayCommander.ini" "dxvk.conf" "RHI.VramEvict.addon64" "Assets\icons\steam.ico" "Assets\icons\Ultra+.png" "OptiScaler_nightly.nvidia.ini" "OptiScaler_nightly.amd-dlss.ini" "OptiScaler_nightly.amd-nodlss.ini" "OptiScaler_dlssnr.nvidia.ini" "OptiScaler_dlssnr.amd-dlss.ini" "OptiScaler_dlssnr.amd-nodlss.ini" "OptiScaler_f5.nvidia.ini" "OptiScaler_f5.amd-dlss.ini" "OptiScaler_f5.amd-nodlss.ini" "OptiScaler.nvidia.ini" "OptiScaler.amd-dlss.ini" "OptiScaler.amd-nodlss.ini" "Microsoft.Diagnostics.Runtime.dll") do (
+    if not exist "%OUT%\%%~F" ( echo MISSING %%~F & exit /b 1 )
+)
+
+:: Show when RHI.exe was written, so an old exe left in place by a failed step is easy to spot
+for %%I in ("%OUT%\RHI.exe") do echo Published RHI.exe %%~tI

@@ -2,9 +2,12 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Services;
 using RenoDXCommander.ViewModels;
+using Windows.Foundation;
 
 namespace RenoDXCommander;
 
@@ -21,9 +24,7 @@ public partial class DialogService
     private readonly IOptiScalerWikiService _optiScalerWikiService;
     private readonly IHdrDatabaseService _hdrDatabaseService;
 
-    private static readonly string PatchNotesDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI");
+    private static readonly string PatchNotesDir = RhiPaths.DataDir;
 
     public DialogService(MainWindow window)
     {
@@ -40,19 +41,6 @@ public partial class DialogService
     private static SolidColorBrush Brush(string key) =>
         (SolidColorBrush)Application.Current.Resources[key];
 
-    /// <summary>Parses a hex colour string like "#1C2848" into a Windows.UI.Color.</summary>
-    private static Windows.UI.Color ParseColor(string hex)
-    {
-        hex = hex.TrimStart('#');
-        byte a = 255;
-        int offset = 0;
-        if (hex.Length == 8) { a = Convert.ToByte(hex[..2], 16); offset = 2; }
-        byte r = Convert.ToByte(hex.Substring(offset, 2), 16);
-        byte g = Convert.ToByte(hex.Substring(offset + 2, 2), 16);
-        byte b = Convert.ToByte(hex.Substring(offset + 4, 2), 16);
-        return Windows.UI.Color.FromArgb(a, r, g, b);
-    }
-
     // ── Helpers ──────────────────────────────────────────────────────────────────
 
     private static GameCardViewModel? GetCardFromSender(object sender) => sender switch
@@ -65,30 +53,59 @@ public partial class DialogService
     // ── Safe dialog guard ────────────────────────────────────────────────────────
     // WinUI3 only allows one ContentDialog open at a time. A second ShowAsync()
     // throws a COMException, and if that's in an async-void handler the exception
-    // goes unobserved, leaving an invisible modal overlay that blocks all input.
-    // This guard serialises all dialog opens so that can never happen.
+    // can leave callers with inconsistent modal state. Ownership includes the
+    // closing animation, not just the calls to ShowAsync and Hide.
 
-    private static readonly SemaphoreSlim _dialogGate = new(1, 1);
+    private static readonly DialogCoordinator _dialogs = new();
 
     /// <summary>
-    /// Shows a <see cref="ContentDialog"/> safely. If another dialog is already
-    /// open, the call is skipped and <see cref="ContentDialogResult.None"/> is
-    /// returned (treated as "cancelled" by callers).
+    /// Shows a <see cref="ContentDialog"/> safely. Waits up to ten seconds for
+    /// another dialog to finish, then returns <see cref="ContentDialogResult.None"/>
+    /// on timeout or shutdown (treated as "cancelled" by callers).
     /// Every <c>ContentDialog.ShowAsync()</c> in the app should go through this.
     /// </summary>
     public static async Task<ContentDialogResult> ShowSafeAsync(ContentDialog dialog)
     {
-        // Wait up to 10 seconds for any existing dialog to close before giving up.
-        // This prevents drag-and-drop and other user-initiated dialogs from being
-        // silently swallowed when a background dialog (e.g. update check) is open.
-        if (!await _dialogGate.WaitAsync(TimeSpan.FromSeconds(10)))
+        // Dismissible dialogs (those with a Close button, i.e. Esc-closeable — never progress dialogs)
+        // also close on Mouse4 Back anywhere in the window or clicking outside the dialog box (issue #208).
+        var attached = new List<(UIElement Element, PointerEventHandler Handler)>();
+        TypedEventHandler<ContentDialog, ContentDialogOpenedEventArgs>? openedHandler = null;
+        if (!string.IsNullOrEmpty(dialog.CloseButtonText))
         {
-            CrashReporter.Log("[DialogService.ShowSafeAsync] Skipped — another dialog is still open after 10s");
-            return ContentDialogResult.None;
+            bool dismissed = false;
+            void Attach(UIElement? target)
+            {
+                if (target == null || attached.Any(a => ReferenceEquals(a.Element, target))) return;
+                PointerEventHandler h = (_, e) =>
+                {
+                    if (dismissed) return;
+                    if (TryDismissDialogOnPointer(dialog, e)) dismissed = true;
+                };
+                target.AddHandler(UIElement.PointerPressedEvent, h, handledEventsToo: true);
+                attached.Add((target, h));
+            }
+
+            Attach(dialog);
+            openedHandler = (_, _) =>
+            {
+                // In WinUI 3, ContentDialog's dimmed smoke layer is a sibling in PopupRoot (not inside
+                // dialog or another Popup), so clicks outside the dialog never reach dialog itself.
+                // Attaching to the topmost visual ancestor (PopupRoot / RootVisual) and XamlRoot.Content
+                // catches both outside clicks and Mouse4 Back anywhere in the window.
+                Attach(TopVisualAncestor(dialog));
+                Attach(dialog.XamlRoot?.Content);
+            };
+            dialog.Opened += openedHandler;
         }
         try
         {
-            return await dialog.ShowAsync();
+            DialogLook.Apply(dialog);
+            Task<ContentDialogResult>? result = null;
+            await using var session = await _dialogs.OpenAsync(
+                () => result = dialog.ShowAsync().AsTask(), dialog.Hide, TimeSpan.FromSeconds(10));
+            if (session == null) return ContentDialogResult.None;
+            await session.Completion;
+            return await result!;
         }
         catch (Exception ex)
         {
@@ -97,38 +114,117 @@ public partial class DialogService
         }
         finally
         {
-            _dialogGate.Release();
+            if (openedHandler != null)
+                dialog.Opened -= openedHandler;
+            foreach (var (el, h) in attached)
+                el.RemoveHandler(UIElement.PointerPressedEvent, h);
         }
     }
 
-    /// <summary>
-    /// Acquires the dialog gate for non-blocking dialog patterns (progress dialogs
-    /// that are shown with ShowAsync() but closed programmatically via Hide()).
-    /// Must be paired with <see cref="ReleaseDialogGate"/>.
-    /// </summary>
-    public static bool TryAcquireDialogGate()
+    private static bool TryDismissDialogOnPointer(ContentDialog dialog, PointerRoutedEventArgs e)
     {
-        return _dialogGate.Wait(0);
+        try
+        {
+            if (dialog.XamlRoot == null || HasPopupAboveDialog(dialog)) return false;
+            var props = e.GetCurrentPoint(null).Properties;
+            if (props.IsXButton1Pressed)
+            {
+                e.Handled = true;
+                dialog.Hide();
+                return true;
+            }
+            if (props.IsLeftButtonPressed)
+            {
+                var box = FindNamedChild(dialog, "BackgroundElement") as FrameworkElement ?? dialog;
+                if (box.ActualWidth > 0 && box.ActualHeight > 0)
+                {
+                    var pt = e.GetCurrentPoint(box).Position;
+                    if (pt.X < 0 || pt.Y < 0 || pt.X > box.ActualWidth || pt.Y > box.ActualHeight)
+                    {
+                        e.Handled = true;
+                        dialog.Hide();
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            CrashReporter.Log($"[DialogService.TryDismissDialogOnPointer] {ex.Message}");
+        }
+        return false;
+    }
+
+    private static UIElement? TopVisualAncestor(DependencyObject node)
+    {
+        UIElement? top = node as UIElement;
+        DependencyObject? cur = VisualTreeHelper.GetParent(node);
+        while (cur != null)
+        {
+            if (cur is UIElement el) top = el;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return top;
+    }
+
+    /// <summary>True when a ComboBox dropdown, MenuFlyout or other popup is open above <paramref name="dialog"/> in Z-order.</summary>
+    private static bool HasPopupAboveDialog(ContentDialog dialog)
+    {
+        if (dialog.XamlRoot == null) return false;
+        // GetOpenPopupsForXamlRoot is ordered topmost-first; stop as soon as we reach dialog's own popup
+        // so the smoke-layer popup behind it is ignored.
+        foreach (var p in VisualTreeHelper.GetOpenPopupsForXamlRoot(dialog.XamlRoot))
+        {
+            if (!p.IsOpen || p.Child == null || p.Child is ToolTip) continue;
+            if (ReferenceEquals(p.Child, dialog) || IsDescendantOf(dialog, p.Child)) return false;
+            if (p.IsHitTestVisible && p.Child.IsHitTestVisible) return true;
+        }
+        return false;
+    }
+
+    private static DependencyObject? FindNamedChild(DependencyObject root, string name)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement fe && string.Equals(fe.Name, name, StringComparison.Ordinal))
+                return fe;
+            if (FindNamedChild(child, name) is { } found) return found;
+        }
+        return null;
+    }
+
+    private static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor)
+    {
+        DependencyObject? cur = node;
+        while (cur != null)
+        {
+            if (ReferenceEquals(cur, ancestor)) return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
     }
 
     /// <summary>
-    /// Waits up to <paramref name="timeoutSeconds"/> for the dialog gate to become
-    /// available. Use this instead of <see cref="TryAcquireDialogGate"/> when the
-    /// action is critical (e.g. app update download) and should not be silently
-    /// skipped if another dialog (e.g. MOTD) is currently showing.
-    /// Must be paired with <see cref="ReleaseDialogGate"/> on success.
+    /// Opens a progress dialog. Dispose the returned session with await using;
+    /// disposal hides the dialog and waits for WinUI to remove its modal overlay.
     /// </summary>
-    public static async Task<bool> WaitDialogGateAsync(int timeoutSeconds = 15)
+    internal static async Task<DialogSession?> ShowProgressAsync(ContentDialog dialog, int timeoutSeconds = 15)
     {
-        return await _dialogGate.WaitAsync(TimeSpan.FromSeconds(timeoutSeconds));
+        try
+        {
+            DialogLook.Apply(dialog);
+            return await _dialogs.OpenAsync(() => dialog.ShowAsync().AsTask(), dialog.Hide,
+                TimeSpan.FromSeconds(timeoutSeconds));
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DialogService.ShowProgressAsync] Dialog failed — {ex.Message}");
+            return null;
+        }
     }
 
-    /// <summary>
-    /// Releases the dialog gate after a non-blocking dialog is closed.
-    /// </summary>
-    public static void ReleaseDialogGate()
-    {
-        try { _dialogGate.Release(); }
-        catch (SemaphoreFullException) { }
-    }
+    public static bool IsDialogOpen => _dialogs.IsOpen;
+    internal static void Stop() => _dialogs.Stop();
 }

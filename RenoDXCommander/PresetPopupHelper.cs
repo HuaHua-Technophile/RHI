@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander;
 
@@ -11,19 +12,27 @@ namespace RenoDXCommander;
 /// </summary>
 public static class PresetPopupHelper
 {
-    public static readonly string PresetsDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "inis", "reshade-presets");
+    public static readonly string PresetsDir = RhiPaths.Combine("inis", "reshade-presets");
 
     /// <summary>
     /// Shows the preset selection popup.
     /// Returns the list of selected preset filenames, or null if cancelled.
     /// </summary>
-    public static async Task<List<string>?> ShowAsync(XamlRoot xamlRoot)
-    {
-        Directory.CreateDirectory(PresetsDir);
+    public static Task<List<string>?> ShowAsync(XamlRoot xamlRoot) =>
+        ShowPickerAsync(xamlRoot, PresetsDir, L("Select ReShade Presets"), L("No preset files found."), L("Presets from: "));
 
-        var iniFiles = Directory.GetFiles(PresetsDir, "*.ini")
+    /// <summary>The same popup for the user's own ReShade.ini files: one at a time, as it replaces the game's.</summary>
+    public static async Task<string?> ShowReShadeIniAsync(XamlRoot xamlRoot) =>
+        (await ShowPickerAsync(xamlRoot, ReShadeIniLibrary.Folder, L("Select ReShade.ini"), L("No ReShade.ini files found. They can have any name."),
+            L("Files from: "), L("Replaces this game's ReShade.ini. The one there now is kept as {0}.", "ReShade.ini" + ReShadeIniLibrary.BackupSuffix),
+            single: true))?.FirstOrDefault();
+
+    private static async Task<List<string>?> ShowPickerAsync(XamlRoot xamlRoot, string folder, string title, string emptyText, string fromLabel,
+        string? note = null, bool single = false)
+    {
+        Directory.CreateDirectory(folder);
+
+        var iniFiles = Directory.GetFiles(folder, "*.ini")
             .Select(Path.GetFileName)
             .Where(f => f != null)
             .Cast<string>()
@@ -40,17 +49,17 @@ public static class PresetPopupHelper
                 TextWrapping = TextWrapping.Wrap,
             };
             var emptyLinkRun = new Microsoft.UI.Xaml.Documents.Hyperlink();
-            emptyLinkRun.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = PresetsDir });
+            emptyLinkRun.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = folder });
             emptyLinkRun.Click += (s, ev) =>
             {
-                try { System.Diagnostics.Process.Start("explorer.exe", PresetsDir); }
-                catch { }
+                try { System.Diagnostics.Process.Start("explorer.exe", folder); }
+                catch (Exception ex) { CrashReporter.Log($"[PresetPopupHelper.ShowAsync] Failed to open the folder — {ex.Message}"); }
             };
             emptyPathLink.Inlines.Add(emptyLinkRun);
 
             var emptyDlg = new ContentDialog
             {
-                Title = "Select ReShade Presets",
+                Title = title,
                 Content = new StackPanel
                 {
                     Spacing = 8,
@@ -58,13 +67,13 @@ public static class PresetPopupHelper
                     {
                         new TextBlock
                         {
-                            Text = "No preset files found.",
+                            Text = emptyText,
                             FontSize = 13,
                             Foreground = Brush(ResourceKeys.TextPrimaryBrush),
                         },
                         new TextBlock
                         {
-                            Text = "Place .ini files in:",
+                            Text = L("Place .ini files in:"),
                             FontSize = 11,
                             Opacity = 0.6,
                             Foreground = Brush(ResourceKeys.TextPrimaryBrush),
@@ -72,8 +81,8 @@ public static class PresetPopupHelper
                         emptyPathLink,
                     },
                 },
-                PrimaryButtonText = "Open Folder",
-                CloseButtonText = "Cancel",
+                PrimaryButtonText = L("Open Folder"),
+                CloseButtonText = L("Cancel"),
                 XamlRoot = xamlRoot,
                 Background = Brush(ResourceKeys.SurfaceOverlayBrush),
                 RequestedTheme = ElementTheme.Dark,
@@ -83,8 +92,8 @@ public static class PresetPopupHelper
             var emptyResult = await DialogService.ShowSafeAsync(emptyDlg);
             if (emptyResult == ContentDialogResult.Primary)
             {
-                try { System.Diagnostics.Process.Start("explorer.exe", PresetsDir); }
-                catch { }
+                try { System.Diagnostics.Process.Start("explorer.exe", folder); }
+                catch (Exception ex) { CrashReporter.Log($"[PresetPopupHelper.ShowAsync] Failed to open the folder — {ex.Message}"); }
             }
             return null;
         }
@@ -100,16 +109,26 @@ public static class PresetPopupHelper
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 6),
         };
-        pathLink.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "Presets from: " });
+        pathLink.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = fromLabel });
         var linkRun = new Microsoft.UI.Xaml.Documents.Hyperlink();
-        linkRun.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = PresetsDir });
+        linkRun.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = folder });
         linkRun.Click += (s, e) =>
         {
-            try { System.Diagnostics.Process.Start("explorer.exe", PresetsDir); }
-            catch { }
+            try { System.Diagnostics.Process.Start("explorer.exe", folder); }
+            catch (Exception ex) { CrashReporter.Log($"[PresetPopupHelper.ShowAsync] Failed to open the folder — {ex.Message}"); }
         };
         pathLink.Inlines.Add(linkRun);
         panel.Children.Add(pathLink);
+        if (note != null)
+            panel.Children.Add(new TextBlock
+            {
+                Text = note,
+                FontSize = 12,
+                Opacity = 0.8,
+                Foreground = Brush(ResourceKeys.TextPrimaryBrush),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6),
+            });
 
         foreach (var file in iniFiles)
         {
@@ -136,20 +155,22 @@ public static class PresetPopupHelper
 
         var dlg = new ContentDialog
         {
-            Title = "Select ReShade Presets",
+            Title = title,
             Content = scrollViewer,
-            PrimaryButtonText = "Deploy",
+            PrimaryButtonText = L("Deploy"),
             IsPrimaryButtonEnabled = false,
-            CloseButtonText = "Cancel",
+            CloseButtonText = L("Cancel"),
             XamlRoot = xamlRoot,
             Background = Brush(ResourceKeys.SurfaceOverlayBrush),
             RequestedTheme = ElementTheme.Dark,
             MinWidth = 500,
         };
 
-        // Enable Deploy only when at least one preset is ticked
+        // Enable Deploy only when at least one file is ticked
         foreach (var (_, box) in checkBoxes)
         {
+            if (single)
+                box.Checked += (s, e) => { foreach (var other in checkBoxes) if (other.Box != box) other.Box.IsChecked = false; };
             box.Checked += (s, e) => dlg.IsPrimaryButtonEnabled = checkBoxes.Any(cb => cb.Box.IsChecked == true);
             box.Unchecked += (s, e) => dlg.IsPrimaryButtonEnabled = checkBoxes.Any(cb => cb.Box.IsChecked == true);
         }

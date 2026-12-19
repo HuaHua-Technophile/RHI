@@ -15,6 +15,12 @@ public interface IAddonPackService
     Task EnsureLatestAsync();
 
     /// <summary>
+    /// Adds, changes or disables addons as the manifest says. Call after every <see cref="EnsureLatestAsync"/>,
+    /// which rebuilds the list from Addons.ini.
+    /// </summary>
+    void ApplyManifestOverrides(RemoteManifest? manifest);
+
+    /// <summary>
     /// Downloads an addon to the staging area. Handles .addon/.zip formats.
     /// When <paramref name="versionOverride"/> is provided, it is used as the stored
     /// version token instead of re-resolving via HEAD request (avoids ETag drift
@@ -42,8 +48,9 @@ public interface IAddonPackService
     /// <summary>
     /// Deploys addons for a specific game based on its selection (global or per-game).
     /// Copies correct bitness variant. Removes stale addon files.
+    /// Returns how many files were copied (0 when everything was already current).
     /// </summary>
-    void DeployAddonsForGame(string gameName, string installPath, bool is32Bit,
+    int DeployAddonsForGame(string gameName, string installPath, bool is32Bit,
         bool useGlobalSet, List<string>? perGameSelection);
 
     /// <summary>
@@ -51,10 +58,4 @@ public interface IAddonPackService
     /// These are local-only addons that don't have download URLs or staging — deployed directly from the folder.
     /// </summary>
     IReadOnlyList<AddonEntry> GetCustomAddons();
-
-    /// <summary>Returns true if the given package name is a custom (local) addon from the Custom\Addons folder.</summary>
-    bool IsCustomAddon(string packageName);
-
-    /// <summary>Returns the full path to a custom addon file for the given bitness, or null if not found.</summary>
-    string? GetCustomAddonPath(string packageName, bool is32Bit);
 }

@@ -18,6 +18,9 @@ public class SavedGameLibrary
     public Dictionary<string, string> EngineTypeCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Maps rootPath (lower) → resolved install path after engine detection.</summary>
     public Dictionary<string, string> ResolvedPathCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Schema version for <see cref="ResolvedPathCache"/>; bumped when path-selection rules improve so stale paths re-scan once.</summary>
+    public const int CurrentResolvedPathCacheVersion = 2;
+    public int ResolvedPathCacheVersion { get; set; }
     /// <summary>Maps resolvedPath (lower) → addon filename on disk (empty string = none found).</summary>
     public Dictionary<string, string> AddonFileCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Maps resolvedPath (lower) → detected PE MachineType. Populated during game library scan, cleared on rescan.</summary>
@@ -52,6 +55,12 @@ public class SavedGameLibrary
 
     /// <summary>Maps game name → installed RenoDX version string. Cached from PE header reads to avoid repeat scanning on startup.</summary>
     public Dictionary<string, string>? RdxInstalledVersions { get; set; }
+
+    /// <summary>
+    /// Maps rootPath (lower) → folder fingerprint, for games whose engine was detected as Unknown.
+    /// While the fingerprint matches, the Unknown result is reused instead of re-scanning the folder.
+    /// </summary>
+    public Dictionary<string, string> EngineFolderStamps { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>

@@ -27,9 +27,6 @@ public class RemoteManifest
     [JsonPropertyName("noUeExtendedGames")]
     public List<string>? NoUeExtendedGames { get; set; }
 
-    [JsonPropertyName("lumaRenodxCompat")]
-    public List<string>? LumaRenodxCompat { get; set; }
-
     [JsonPropertyName("engineIniPathOverrides")]
     public Dictionary<string, string>? EngineIniPathOverrides { get; set; }
 
@@ -65,6 +62,15 @@ public class RemoteManifest
     [JsonPropertyName("installPathOverrides")]
     public Dictionary<string, string>? InstallPathOverrides { get; set; }
 
+    /// <summary>
+    /// Same format as <see cref="InstallPathOverrides"/> (game → subpath, pipe-separated candidates),
+    /// for games whose install folder RHI moves: an entry here wins over installPathOverrides, and RHI
+    /// moves the game's existing installs from the old folder to the new one. Older app versions
+    /// ignore this field, so they keep using the old folder instead of switching without moving.
+    /// </summary>
+    [JsonPropertyName("installPathMigrations")]
+    public Dictionary<string, string>? InstallPathMigrations { get; set; }
+
     [JsonPropertyName("wikiStatusOverrides")]
     public Dictionary<string, string>? WikiStatusOverrides { get; set; }
 
@@ -76,12 +82,20 @@ public class RemoteManifest
     [JsonPropertyName("snapshotOverrides")]
     public Dictionary<string, string>? SnapshotOverrides { get; set; }
 
+
     /// <summary>
-    /// Games that should default to Luma mode when first detected.
-    /// If the user has never toggled Luma for the game, it will be auto-enabled.
+    /// Games that require dgVoodoo2 for Luma installation (DX9 games needing a DX11 translation layer).
+    /// When a game is in this list, RHI deploys D3D9.dll + dgVoodoo.conf alongside Luma.
     /// </summary>
-    [JsonPropertyName("lumaDefaultGames")]
-    public List<string>? LumaDefaultGames { get; set; }
+    [JsonPropertyName("lumaRequiresDgVoodoo")]
+    public List<string>? LumaRequiresDgVoodoo { get; set; }
+
+    /// <summary>
+    /// dgVoodoo2 version → download URL mapping. First entry = default version to use.
+    /// Keyed by version string (e.g. "2.87.3").
+    /// </summary>
+    [JsonPropertyName("dgVoodooVersions")]
+    public Dictionary<string, string>? DgVoodooVersions { get; set; }
 
     /// <summary>
     /// Custom notes for games in Luma mode (shown in the info dialog when Luma is active).
@@ -97,6 +111,13 @@ public class RemoteManifest
     /// </summary>
     [JsonPropertyName("wikiUnlinks")]
     public List<string>? WikiUnlinks { get; set; }
+
+    /// <summary>
+    /// Games whose launcher checks file hashes (Wuthering Waves): RTX Encore installs keep the game's own
+    /// Intel XeSS / XeLL DLLs instead of replacing them with XeSS SDK 3.0.2. The user's ⚙ choice wins.
+    /// </summary>
+    [JsonPropertyName("encoreKeepGameIntelFiles")]
+    public List<string>? EncoreKeepGameIntelFiles { get; set; }
 
     /// <summary>
     /// Per-game engine overrides. Allows the manifest to force a specific engine label
@@ -125,13 +146,12 @@ public class RemoteManifest
     public Dictionary<string, ManifestDllNames>? DllNameOverrides { get; set; }
 
     /// <summary>
-    /// Per-game OptiScaler DLL filename overrides. When a game requires a specific
-    /// proxy DLL name for OptiScaler (e.g. games where dxgi.dll conflicts with
-    /// another tool), this provides a direct mapping.
-    /// Key = game name, Value = DLL filename string (e.g. "winmm.dll").
+    /// Per-game RTX Encore DLL name to recommend in its name picker (e.g. "Euro Truck Simulator 2": "winmm.dll").
+    /// Only a recommendation: nothing is renamed. Kept out of <see cref="DllNameOverrides"/>, which also turns on
+    /// the game's DLL override and locks ReShade's name. Values not in RtxEncoreService.KnownProxyNames are ignored.
     /// </summary>
-    [JsonPropertyName("optiScalerDllOverrides")]
-    public Dictionary<string, string>? OptiScalerDllOverrides { get; set; }
+    [JsonPropertyName("rtxEncoreDllNames")]
+    public Dictionary<string, string>? RtxEncoreDllNames { get; set; }
 
     /// <summary>
     /// Per-game graphics API overrides. Allows the manifest to force a specific
@@ -146,12 +166,45 @@ public class RemoteManifest
     public Dictionary<string, string>? GraphicsApiOverrides { get; set; }
 
     /// <summary>
+    /// Maps game name → relative path (from game root) containing DLSS/Streamline DLLs.
+    /// Used when DLLs are buried in a non-standard location that the recursive scan
+    /// would either miss or be too slow to reach.
+    /// Example: "The Sinking City 2": "Engine\\Plugins\\FrogwaresPlugins\\...\\Win64"
+    /// The path is combined with game.InstallPath to get the absolute search folder.
+    /// </summary>
+    [JsonPropertyName("dlssPathOverrides")]
+    public Dictionary<string, string>? DlssPathOverrides { get; set; }
+
+    /// <summary>
+    /// Maps game name → relative path (from game root) containing Streamline DLLs (sl.common.dll etc.).
+    /// Companion to <see cref="DlssPathOverrides"/> for games where Streamline lives in a separate deep path.
+    /// </summary>
+    [JsonPropertyName("streamlinePathOverrides")]
+    public Dictionary<string, string>? StreamlinePathOverrides { get; set; }
+
+    /// <summary>
     /// Author donation URLs keyed by display name.
     /// Merged into the hardcoded dictionary at startup — manifest entries
     /// take priority so links can be added/updated without a new build.
     /// </summary>
     [JsonPropertyName("donationUrls")]
     public Dictionary<string, string>? DonationUrls { get; set; }
+
+    /// <summary>
+    /// Author Patreon URLs keyed by display name, shown beside the Ko-fi link from
+    /// <see cref="DonationUrls"/> (a separate field so older versions still read donationUrls).
+    /// </summary>
+    [JsonPropertyName("patreonUrls")]
+    public Dictionary<string, string>? PatreonUrls { get; set; }
+
+    /// <summary>
+    /// What each author is known for, keyed by display name.
+    /// Shown in the Donate dialog alongside the author name and Ko-fi link.
+    /// Can be updated from the manifest without a new build.
+    /// Example: { "ShortFuse": "RenoDX, RenoDX mods" }
+    /// </summary>
+    [JsonPropertyName("authorRoles")]
+    public Dictionary<string, string>? AuthorRoles { get; set; }
 
     /// <summary>
     /// Games that require ReShade to be symlinked into a GAC (Global Assembly Cache)
@@ -348,6 +401,23 @@ public class RemoteManifest
     public Dictionary<string, Dictionary<string, string>>? RenodxIniOverrides { get; set; }
 
     /// <summary>
+    /// Per-game reshade.ini keys in any section: game name → section → key → value
+    /// (e.g. "Arknights: Endfield": { "INSTALL": { "PreventUnloading": "1" } }).
+    /// Written after every reshade.ini template write (install, update, Update All, Deploy reshade.ini),
+    /// replacing the key's value. Games whose reshade.ini is locked are left alone. Game names match exactly.
+    /// </summary>
+    [JsonPropertyName("reshadeIniOverrides")]
+    public Dictionary<string, Dictionary<string, Dictionary<string, string>>>? ReshadeIniOverrides { get; set; }
+
+    /// <summary>
+    /// Maps game name → filename of a custom Engine.ini file hosted in the rhi-repo engine-files/ folder.
+    /// When present, the file is fetched and merged into the game's Engine.ini instead of the standard HDR keys.
+    /// Multiple games can point to the same filename. Any valid Engine.ini key/section content is supported.
+    /// </summary>
+    [JsonPropertyName("engineIniFiles")]
+    public Dictionary<string, string>? EngineIniFiles { get; set; }
+
+    /// <summary>
     /// Extra [renodx] INI toggles to show in the RenoDX cog Compatibility Settings UI.
     /// Each entry defines a key name, display label, and default value.
     /// Added dynamically without client updates.
@@ -365,6 +435,14 @@ public class RemoteManifest
     public ManifestFeatureFlags? FeatureFlags { get; set; }
 
     /// <summary>
+    /// Language codes ("de", "zh-CN") whose RenoDXCommander/Languages/&lt;code&gt;.json RHI downloads from GitHub main
+    /// (<see cref="Services.LanguageUpdateService"/>): fixes to bundled languages and new languages without a new
+    /// build. Absent = none. A code taken off the list has its downloaded copy deleted (the bundled copy stays).
+    /// </summary>
+    [JsonPropertyName("languages")]
+    public List<string>? Languages { get; set; }
+
+    /// <summary>
     /// List of legacy ReShade versions available in the per-game version picker.
     /// Managed server-side — when a new stable releases, the old version is added here.
     /// </summary>
@@ -378,6 +456,13 @@ public class RemoteManifest
     /// </summary>
     [JsonPropertyName("legacyReShadeVersions")]
     public Dictionary<string, string>? LegacyReShadeVersions { get; set; }
+
+    /// <summary>
+    /// Games that get ReShade without add-on support (the No Addons channel) by default, e.g. anti-cheat that blocks
+    /// add-on ReShade. Applied once per game (MainViewModel.ApplyManifestNoAddonReShade); the user's later choice sticks.
+    /// </summary>
+    [JsonPropertyName("noAddonReShadeGames")]
+    public List<string>? NoAddonReShadeGames { get; set; }
 
     /// <summary>
     /// Per-game launch executable overrides. When auto-detection picks the wrong exe
@@ -409,6 +494,13 @@ public class RemoteManifest
     /// </summary>
     [JsonPropertyName("addonPacks")]
     public Dictionary<string, ManifestAddonPack>? AddonPacks { get; set; }
+
+    /// <summary>
+    /// Recommended OptiScaler forks, keyed by id (lower-case letters, digits, dashes). Each appears as an
+    /// OptiScaler version ("Fork:&lt;id&gt;") with update checks from its GitHub releases (OsForkService).
+    /// </summary>
+    [JsonPropertyName("osForks")]
+    public Dictionary<string, ManifestOsFork>? OsForks { get; set; }
 
     /// <summary>
     /// Component URL overrides — allows changing base download URLs for components
@@ -530,6 +622,26 @@ public class ManifestShaderPack
     public bool? Disabled { get; set; }
 }
 
+/// <summary>A recommended OptiScaler fork (manifest <c>osForks</c>). See OsForkService.</summary>
+public class ManifestOsFork
+{
+    /// <summary>Name shown in the version lists, e.g. "Venom".</summary>
+    [JsonPropertyName("label")] public string? Label { get; set; }
+    /// <summary>GitHub "owner/name".</summary>
+    [JsonPropertyName("repo")] public string? Repo { get; set; }
+    /// <summary>Optional regex for the release asset to use. Default: the best .7z / .zip with "optiscaler" in its name.</summary>
+    [JsonPropertyName("assetPattern")] public string? AssetPattern { get; set; }
+    /// <summary>Use prereleases too (most forks only publish prereleases). Default true.</summary>
+    [JsonPropertyName("includePrereleases")] public bool? IncludePrereleases { get; set; }
+    /// <summary>Install NVIDIA's nvngx_dlssnr.dll with it (Neural Rendering forks). Default false.</summary>
+    [JsonPropertyName("needsNrDll")] public bool? NeedsNrDll { get; set; }
+    /// <summary>One line for the version tooltip.</summary>
+    [JsonPropertyName("description")] public string? Description { get; set; }
+    /// <summary>Hide it from the lists (installed games keep working). Default false.</summary>
+    [JsonPropertyName("disabled")] public bool? Disabled { get; set; }
+}
+
+
 /// <summary>
 /// Manifest-driven addon pack override entry. Allows adding, modifying, or disabling
 /// addon entries without an app update. Keyed by SectionId in the manifest dict.
@@ -559,6 +671,15 @@ public class ManifestAddonPack
 
     [JsonPropertyName("deployFileName")]
     public string? DeployFileName { get; set; }
+
+    /// <summary>
+    /// GitHub releases API URL (e.g. https://api.github.com/repos/owner/repo/releases/latest).
+    /// When set, RHI resolves the actual asset download URL at runtime so the addon
+    /// auto-updates even when the release zip filename changes between versions.
+    /// Overrides downloadUrl/downloadUrl64/downloadUrl32 for download purposes.
+    /// </summary>
+    [JsonPropertyName("releaseApiUrl")]
+    public string? ReleaseApiUrl { get; set; }
 
     /// <summary>When true, the addon is removed from the active list.</summary>
     [JsonPropertyName("disabled")]
@@ -666,4 +787,30 @@ public class ManifestFeatureFlags
     /// <summary>Resolution auto-toggle feature (Settings card + per-game toggle).</summary>
     [JsonPropertyName("resolutionControl")]
     public bool? ResolutionControl { get; set; }
+
+    /// <summary>HSF row in Extras › MFG Unlocks (off until HSF's repo is public).</summary>
+    [JsonPropertyName("hsf")]
+    public bool? Hsf { get; set; }
+
+    /// <summary>ANR FG preset in the OptiScaler ⚙.</summary>
+    [JsonPropertyName("anrFg")]
+    public bool? AnrFg { get; set; }
+
+    /// <summary>
+    /// Offers "DLSS5 Tool + DX11 Bridge" in the Neural Rendering section again (retired 1 Dec 2026 in favour of GITC
+    /// Uplift). Absent / false = hidden for new installs, still shown where it's installed so it can be removed.
+    /// </summary>
+    [JsonPropertyName("dx11Bridge")]
+    public bool? Dx11Bridge { get; set; }
+
+    /// <summary>Settings › Components › Luma card (standalone Luma builds). Shown anyway once a game has standalone Luma.</summary>
+    [JsonPropertyName("lumaStandalone")]
+    public bool? LumaStandalone { get; set; }
+
+    /// <summary>
+    /// Items to take out of the Experimental section by id (e.g. "urti"), when one misbehaves. Hidden for new installs;
+    /// still shown in games that have it, so it can be removed.
+    /// </summary>
+    [JsonPropertyName("experimentalHidden")]
+    public List<string>? ExperimentalHidden { get; set; }
 }

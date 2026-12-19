@@ -1,3 +1,5 @@
+using static RenoDXCommander.Services.Localization;
+
 namespace RenoDXCommander;
 
 /// <summary>
@@ -10,10 +12,10 @@ public static class HotkeyManager
 
     private static readonly Dictionary<int, string> VkNames = new()
     {
-        [8] = "Backspace", [9] = "Tab", [13] = "Enter", [19] = "Pause", [20] = "Caps Lock",
-        [27] = "Escape", [32] = "Space", [33] = "Page Up", [34] = "Page Down",
-        [35] = "End", [36] = "Home", [37] = "Left", [38] = "Up", [39] = "Right", [40] = "Down",
-        [44] = "Print Screen", [45] = "Insert", [46] = "Delete",
+        [8] = N("Backspace"), [9] = N("Tab"), [13] = N("Enter"), [19] = N("Pause"), [20] = N("Caps Lock"),
+        [27] = N("Escape"), [32] = N("Space"), [33] = N("Page Up"), [34] = N("Page Down"),
+        [35] = N("End"), [36] = N("Home"), [37] = N("Left"), [38] = N("Up"), [39] = N("Right"), [40] = N("Down"),
+        [44] = N("Print Screen"), [45] = N("Insert"), [46] = N("Delete"),
         [48] = "0", [49] = "1", [50] = "2", [51] = "3", [52] = "4",
         [53] = "5", [54] = "6", [55] = "7", [56] = "8", [57] = "9",
         [65] = "A", [66] = "B", [67] = "C", [68] = "D", [69] = "E", [70] = "F",
@@ -28,7 +30,7 @@ public static class HotkeyManager
         [118] = "F7", [119] = "F8", [120] = "F9", [121] = "F10", [122] = "F11", [123] = "F12",
         [124] = "F13", [125] = "F14", [126] = "F15", [127] = "F16", [128] = "F17", [129] = "F18",
         [130] = "F19", [131] = "F20", [132] = "F21", [133] = "F22", [134] = "F23", [135] = "F24",
-        [144] = "Num Lock", [145] = "Scroll Lock",
+        [144] = N("Num Lock"), [145] = N("Scroll Lock"),
         [186] = ";", [187] = "=", [188] = ",", [189] = "-", [190] = ".", [191] = "/",
         [192] = "`", [219] = "[", [220] = "\\", [221] = "]", [222] = "'",
     };
@@ -60,18 +62,48 @@ public static class HotkeyManager
         return $"{vk},{(ctrl ? 1 : 0)},{(shift ? 1 : 0)},{(alt ? 1 : 0)}";
     }
 
+    /// <summary>Builds a ReShade screenshot shortcut, using Backspace to clear it.</summary>
+    public static string BuildScreenshotHotkeyString(int vk, bool shift, bool ctrl, bool alt)
+    {
+        return vk == 8 ? "0,0,0,0" : BuildHotkeyString(vk, shift, ctrl, alt);
+    }
+
     /// <summary>
     /// Formats a hotkey into a human-readable display string.
     /// Modifier order: Ctrl, Shift, Alt, then the main key name.
     /// </summary>
     public static string FormatHotkeyDisplay(int vk, bool shift, bool ctrl, bool alt)
     {
+        if (vk == 0) return L("None");
+
         var parts = new List<string>();
         if (ctrl) parts.Add("Ctrl");
         if (shift) parts.Add("Shift");
         if (alt) parts.Add("Alt");
-        parts.Add(VkNames.TryGetValue(vk, out var name) ? name : $"Key {vk}");
+        parts.Add(LayoutKeyName(vk) ?? (VkNames.TryGetValue(vk, out var name) ? L(name) : L("Key {0}", vk)));
         return string.Join(" + ", parts);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint code, uint mapType);
+
+    /// <summary>
+    /// The character a punctuation key (VK_OEM_*, 186-226) types on the user's keyboard layout. These keys move
+    /// between layouts (the ` key is 192 on US keyboards, 223 on UK ones, which showed as "Key 223"). Null for
+    /// other keys or when Windows has no character for it.
+    /// </summary>
+    private static string? LayoutKeyName(int vk)
+    {
+        if (vk < 186 || vk > 226) return null;
+        try
+        {
+            uint ch = MapVirtualKeyW((uint)vk, 2) & 0x7FFFFFFF; // MAPVK_VK_TO_CHAR; top bit = dead key
+            return ch > 32 ? ((char)ch).ToString() : null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -101,9 +133,30 @@ public static class HotkeyManager
         if (ctrl) parts.Add("Ctrl");
         if (alt) parts.Add("Alt");
         if (shift) parts.Add("Shift");
-        // ReLimiter expects key names without spaces (e.g. "PageUp" not "Page Up")
-        var keyName = VkNames.TryGetValue(vk, out var name) ? name.Replace(" ", "") : $"0x{vk:X2}";
-        parts.Add(keyName);
+        parts.Add(UlKeyName(vk));
         return string.Join("+", parts);
+    }
+
+    /// <summary>
+    /// The key name ReLimiter reads (its KeyNameToVK in osd.cpp: ImGui names such as "PageUp", "Keypad2",
+    /// "Semicolon", "UpArrow"). Keys it has no name for use the hex form ("0x6A"), which it also reads.
+    /// </summary>
+    public static string UlKeyName(int vk)
+    {
+        if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();   // 0-9
+        if (vk >= 0x41 && vk <= 0x5A) return ((char)vk).ToString();   // A-Z
+        if (vk >= 0x60 && vk <= 0x69) return $"Keypad{vk - 0x60}";     // numpad 0-9
+        if (vk >= 0x70 && vk <= 0x87) return $"F{vk - 0x70 + 1}";     // F1-F24
+        return vk switch
+        {
+            0x08 => "Backspace", 0x09 => "Tab", 0x0D => "Enter", 0x13 => "Pause", 0x14 => "CapsLock",
+            0x1B => "Escape", 0x20 => "Space", 0x21 => "PageUp", 0x22 => "PageDown", 0x23 => "End",
+            0x24 => "Home", 0x25 => "LeftArrow", 0x26 => "UpArrow", 0x27 => "RightArrow", 0x28 => "DownArrow",
+            0x2C => "PrintScreen", 0x2D => "Insert", 0x2E => "Delete", 0x90 => "NumLock", 0x91 => "ScrollLock",
+            0xBA => "Semicolon", 0xBB => "Equal", 0xBC => "Comma", 0xBD => "Minus", 0xBE => "Period",
+            0xBF => "Slash", 0xC0 => "GraveAccent", 0xDB => "LeftBracket", 0xDC => "Backslash",
+            0xDD => "RightBracket", 0xDE => "Apostrophe",
+            _ => $"0x{vk:X2}",
+        };
     }
 }

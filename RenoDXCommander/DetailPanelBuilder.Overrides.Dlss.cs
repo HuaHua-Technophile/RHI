@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
@@ -18,28 +19,35 @@ public partial class DetailPanelBuilder
         (string Name, uint Value)[]? presets, uint currentPreset,
         Func<string, Task> onVersionSelected, Action<uint>? onPresetSelected,
         uint currentRenderScale = 0, Action<uint>? onRenderScaleSelected = null,
-        string? originalVersion = null, bool driverOverrideActive = false)
+        string? originalVersion = null, bool driverOverrideActive = false,
+        Action<bool>? onDriverOverrideToggled = null)
     {
         var col = new StackPanel { Spacing = 4, Opacity = isPresent ? 1.0 : 0.4 };
 
-        col.Children.Add(new TextBlock
+        var columnLabel = new TextBlock
         {
-            Text = label,
+            Text = L(label), // the caller passes N("...") English; label stays English for the tooltip switch below
             FontSize = 11,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
-        });
+        };
+        // The column is dimmed (and its version combo usually disabled) when the DLL is
+        // missing or is 1.x. Disabled controls show no tooltip, so the reason goes on the label.
+        if (!isPresent)
+            ToolTipService.SetToolTip(columnLabel,
+                installedVersion?.StartsWith("1.") == true
+                    ? L("DLSS / Streamline 1.x can't be swapped to 2.x or newer.")
+                    : L("This game doesn't include this DLL."));
+        col.Children.Add(columnLabel);
 
         // Version ComboBox
-        var versionLabel = new TextBlock { Text = "Version", FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) };
-        if (driverOverrideActive)
-            ToolTipService.SetToolTip(versionLabel, "Driver override is active — the NVIDIA driver is injecting its own DLL. Disable 'Latest DLL' in NVIDIA App or Profile Inspector to manage versions manually.");
+        var versionLabel = new TextBlock { Text = L("Version"), FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) };
         col.Children.Add(versionLabel);
 
         // Build items list with (Default) marker on the game's original/default version
         var items = new List<string>();
 
-        if (!isPresent && installedVersion == null)
+        if (!isPresent && installedVersion == null && onDriverOverrideToggled == null)
         {
             // Game truly doesn't have this component — show "None"
             items.Add("None");
@@ -49,44 +57,52 @@ public partial class DetailPanelBuilder
             string? formattedOriginal = originalVersion != null
                 ? DlssStreamlineService.FormatVersion(originalVersion)
                 : (installedVersion != null ? installedVersion : null);
-            bool defaultInList = false;
 
             foreach (var ver in availableVersions)
-            {
-                if (formattedOriginal != null && (ver.Equals(formattedOriginal, StringComparison.OrdinalIgnoreCase)
-                    || ver.StartsWith(formattedOriginal, StringComparison.OrdinalIgnoreCase)
-                    || formattedOriginal.StartsWith(ver, StringComparison.OrdinalIgnoreCase)))
-                {
-                    items.Add($"{ver} (Default)");
-                    defaultInList = true;
-                }
-                else
-                    items.Add(ver);
-            }
+                items.Add(ver);
             items.Add("Custom");
 
-            // If original version isn't in the managed list, insert it at top with (Default)
-            if (!defaultInList && formattedOriginal != null)
-                items.Insert(0, $"{formattedOriginal} (Default)");
+            // Add a "Default (x.x.x)" entry at the top so the user can restore the original
+            if (formattedOriginal != null)
+            {
+                var defaultLabel = $"Default ({formattedOriginal})";
+                items.Insert(0, defaultLabel);
+            }
+            else
+            {
+                items.Insert(0, "Default");
+            }
+
+            // "NVIDIA Override" as a selectable option when the caller supports it
+            if (onDriverOverrideToggled != null)
+                items.Add("NVIDIA Override");
         }
 
-        // Find selected index based on installed version
+        // Find selected index based on installed version (or NVIDIA Override if active)
         int selectedIndex = 0;
-        if (installedVersion != null && isPresent)
+        if (driverOverrideActive && onDriverOverrideToggled != null)
+        {
+            // Select the "NVIDIA Override" entry at the end of the list
+            selectedIndex = items.Count - 1;
+        }
+        else if (installedVersion != null && (isPresent || onDriverOverrideToggled != null))
         {
             if (installedVersion.Equals("Custom", StringComparison.OrdinalIgnoreCase))
             {
-                selectedIndex = items.Count - 1;
+                // "Custom" is second-to-last (before "NVIDIA Override" if present)
+                selectedIndex = onDriverOverrideToggled != null ? items.Count - 2 : items.Count - 1;
             }
             else
             {
                 bool matched = false;
                 for (int i = 0; i < items.Count; i++)
                 {
-                    var itemBase = items[i].Replace(" (Default)", "");
-                    if (installedVersion.Equals(itemBase, StringComparison.OrdinalIgnoreCase)
-                        || itemBase.StartsWith(installedVersion, StringComparison.OrdinalIgnoreCase)
-                        || installedVersion.StartsWith(itemBase, StringComparison.OrdinalIgnoreCase))
+                    // Strip the "(Default)" suffix if present for comparison
+                    var itemBase = items[i];
+                    if (itemBase.StartsWith("Default (", StringComparison.OrdinalIgnoreCase))
+                        itemBase = itemBase.Substring("Default (".Length).TrimEnd(')');
+
+                    if (installedVersion.Equals(itemBase, StringComparison.OrdinalIgnoreCase))
                     {
                         selectedIndex = i;
                         matched = true;
@@ -98,49 +114,94 @@ public partial class DetailPanelBuilder
                 // Insert it before "Custom" so it shows correctly rather than falling back to (Default)
                 if (!matched)
                 {
-                    var insertIdx = items.Count - 1; // before "Custom"
+                    var insertIdx = onDriverOverrideToggled != null ? items.Count - 2 : items.Count - 1; // before Custom / NVIDIA Override
                     items.Insert(insertIdx, installedVersion);
                     selectedIndex = insertIdx;
                 }
             }
         }
 
+        // items are values ("Default", "Custom", "NVIDIA Override", versions): shown translated, picked by index
+        static string Shown(string v) =>
+            v.StartsWith("Default (", StringComparison.Ordinal) ? L("Default ({0})", v.Substring("Default (".Length).TrimEnd(')'))
+            : v is "None" or "Custom" or "NVIDIA Override" or "Default" ? L(v)
+            : v;
         var versionCombo = new ComboBox
         {
-            ItemsSource = driverOverrideActive ? new List<string> { "Driver Override Active" } : items,
-            SelectedIndex = driverOverrideActive ? 0 : selectedIndex,
+            ItemsSource = items.Select(Shown).ToList(),
+            SelectedIndex = selectedIndex,
             FontSize = 11,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            IsEnabled = isPresent && !driverOverrideActive,
-            Opacity = driverOverrideActive ? 0.4 : 1.0,
+            IsEnabled = isPresent || (onDriverOverrideToggled != null),
+            Opacity = 1.0,
+            MaxDropDownHeight = 300,
         };
-        if (driverOverrideActive)
-            ToolTipService.SetToolTip(versionCombo, "Driver override is active — disable it in NVIDIA App or Profile Inspector to manage this DLL in RHI.");
 
-        // When driver override is active, tooltip is already on the combo — no extra text needed
+        if (driverOverrideActive)
+            ToolTipService.SetToolTip(versionCombo, L("NVIDIA Override is active — the driver is injecting its own latest DLL for this game. Select any other version to disable the override and deploy that version instead."));
+        else if (onDriverOverrideToggled != null)
+            ToolTipService.SetToolTip(versionCombo, L("Selects which DLL version is copied into the game folder. Default restores the original game DLL. Custom uses your own file from %LocalAppData%\\RHI\\Custom\\DLSS\\. NVIDIA Override lets the driver inject its own latest version instead of a file on disk — equivalent to enabling DLSS Override in NVIDIA App or Profile Inspector."));
+        else
+            ToolTipService.SetToolTip(versionCombo, L("Selects which DLL version is copied into the game folder. Default restores the original game DLL. Custom uses your own file from %LocalAppData%\\RHI\\Custom\\DLSS\\."));
+
         col.Children.Add(versionCombo);
 
         bool versionInit = true;
-        versionCombo.SelectionChanged += async (s, ev) =>
-        {
+        int lastVersionIdx = selectedIndex;
+        versionCombo.SelectionChanged += (s, ev) => UIFactory.Safe(async () => {
             if (versionInit) return;
-            var selected = versionCombo.SelectedItem as string;
+            int idx = versionCombo.SelectedIndex;
+            if (idx < 0 || idx >= items.Count) return;
+            var selected = items[idx];
+            var previous = lastVersionIdx >= 0 && lastVersionIdx < items.Count ? items[lastVersionIdx] : null;
+            lastVersionIdx = idx;
             if (string.IsNullOrEmpty(selected)) return;
 
-            // If it's the (Default) item, treat as "Default" (restore original)
-            if (selected.EndsWith(" (Default)"))
-                await onVersionSelected("Default");
-            else
-                await onVersionSelected(selected);
-        };
+            if (selected == "NVIDIA Override")
+            {
+                // Enable driver DLL override — no DLL swap needed
+                onDriverOverrideToggled?.Invoke(true);
+                return;
+            }
+
+            // If we were on NVIDIA Override and switched away, disable it first
+            if (driverOverrideActive || previous == "NVIDIA Override")
+                onDriverOverrideToggled?.Invoke(false);
+
+            versionCombo.IsEnabled = false;
+            try
+            {
+                // If it's the (Default) item, treat as "Default" (restore original)
+                if (selected.StartsWith("Default", StringComparison.OrdinalIgnoreCase))
+                    await onVersionSelected("Default");
+                else
+                    await onVersionSelected(selected);
+            }
+            catch (DlssSwapException ex)
+            {
+                CrashReporter.Log($"[DetailPanelBuilder.BuildDlssColumn] {label} swap to '{selected}' failed — {ex.Message}");
+                // Put the dropdown back to what is actually on disk
+                if (previous != null)
+                {
+                    versionInit = true;
+                    versionCombo.SelectedIndex = lastVersionIdx = items.IndexOf(previous);
+                    versionInit = false;
+                }
+                await ShowDlssSwapErrorAsync(ex.Message);
+            }
+            finally
+            {
+                versionCombo.IsEnabled = isPresent || (onDriverOverrideToggled != null);
+            }
+        });
         versionInit = false;
 
         // Preset ComboBox (only for SR, RR, FG)
         if (presets != null && isPresent)
         {
-            col.Children.Add(new TextBlock { Text = "Preset", FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) });
+            col.Children.Add(new TextBlock { Text = L("Preset"), FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) });
 
-            var presetItems = presets.Select(p => p.Name).ToList();
+            var presetItems = presets.Select(p => L(p.Name)).ToList(); // names are N() values; picked by index
             int presetIdx = 0;
             for (int i = 0; i < presets.Length; i++)
             {
@@ -154,14 +215,15 @@ public partial class DetailPanelBuilder
                 FontSize = 11,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 IsEnabled = isPresent,
+                MaxDropDownHeight = 300,
             };
 
             // Add tooltip explaining presets
             string presetTooltip = label switch
             {
-                "DLSS Super Resolution" => "Override the DLSS upscaling model. J/K use the 1st-gen transformer (DLSS 4.0). L/M use the 2nd-gen transformer (DLSS 4.5) with better temporal stability. NVIDIA Recommended uses NVIDIA's per-resolution preset selection.",
-                "Ray Reconstruction" => "Override the Ray Reconstruction denoising model. Higher presets are newer model iterations. NVIDIA Recommended uses NVIDIA's per-resolution preset selection.",
-                "Frame Generation" => "Override the Frame Generation interpolation model. Higher presets are newer model iterations. NVIDIA Recommended uses NVIDIA's per-resolution preset selection.",
+                "DLSS Super Resolution" => L("Override the DLSS upscaling model. J/K use the 1st-gen transformer (DLSS 4.0). L/M use the 2nd-gen transformer (DLSS 4.5) with better temporal stability. NVIDIA Recommended uses NVIDIA's per-resolution preset selection."),
+                "Ray Reconstruction" => L("Override the Ray Reconstruction denoising model. Higher presets are newer model iterations. NVIDIA Recommended uses NVIDIA's per-resolution preset selection."),
+                "Frame Generation" => L("Override the Frame Generation interpolation model. Higher presets are newer model iterations. NVIDIA Recommended uses NVIDIA's per-resolution preset selection."),
                 _ => ""
             };
             if (!string.IsNullOrEmpty(presetTooltip))
@@ -182,9 +244,9 @@ public partial class DetailPanelBuilder
         // Render Scale ComboBox (only for SR and RR)
         if (onRenderScaleSelected != null && isPresent)
         {
-            col.Children.Add(new TextBlock { Text = "Render Scale", FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) });
+            col.Children.Add(new TextBlock { Text = L("Render Scale"), FontSize = 10, Foreground = UIFactory.Brush(ResourceKeys.TextTertiaryBrush), Margin = new Thickness(0, 2, 0, 0) });
             var rsOptions = DlssPresetService.RenderScaleOptions;
-            var rsItems = rsOptions.Select(o => o.Name).ToList();
+            var rsItems = rsOptions.Select(o => L(o.Name)).ToList(); // names are N() values; picked by index
 
             // Determine current selection
             int rsIdx = 0; // Off
@@ -209,9 +271,10 @@ public partial class DetailPanelBuilder
                 FontSize = 11,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 IsEnabled = isPresent,
+                MaxDropDownHeight = 300,
             };
             ToolTipService.SetToolTip(rsCombo,
-                "Override the DLSS render resolution scale. Off = game controls the scale.\nNamed presets set a fixed percentage. Custom lets you enter any value from 33-100%.");
+                L("Override the DLSS render resolution scale. Off = game controls the scale.\nNamed presets set a fixed percentage. Custom lets you enter any value from 33-100%."));
 
             bool rsInit = true;
             rsCombo.SelectionChanged += (s, ev) =>
@@ -233,10 +296,18 @@ public partial class DetailPanelBuilder
                         HorizontalAlignment = HorizontalAlignment.Stretch,
                         MaxLength = 3,
                     };
+                    ToolTipService.SetToolTip(inputBox,
+                        L("Render scale as a percentage of output resolution (33 to 100). Enter to apply, Esc to cancel."));
                     inputBox.KeyDown += (ks, ke) =>
                     {
                         if (ke.Key == Windows.System.VirtualKey.Enter)
                         {
+                            ke.Handled = true;
+                            // Defocus the TextBox by briefly disabling it — WinUI 3 has no
+                            // direct "clear focus" API, and FocusManager.TryMoveFocus is
+                            // unreliable in imperative panel contexts.
+                            inputBox.IsEnabled = false;
+                            inputBox.IsEnabled = true;
                             if (uint.TryParse(inputBox.Text, out var val) && val >= 33 && val <= 100)
                             {
                                 onRenderScaleSelected(val);
@@ -249,6 +320,9 @@ public partial class DetailPanelBuilder
                         }
                         else if (ke.Key == Windows.System.VirtualKey.Escape)
                         {
+                            ke.Handled = true;
+                            inputBox.IsEnabled = false;
+                            inputBox.IsEnabled = true;
                             // Cancel — revert
                             onRenderScaleSelected(currentRenderScale);
                         }
@@ -286,5 +360,29 @@ public partial class DetailPanelBuilder
         };
         Grid.SetColumn(divider, column);
         return divider;
+    }
+
+    /// <summary>Tells the user "Default" left a DLL alone because another RHI component placed or uses it.</summary>
+    private Task ShowDlssRestoreRefusedAsync(string dllPath, string? installPath)
+    {
+        var reason = DlssStreamlineService.RestoreBlockedReason(dllPath, installPath);
+        CrashReporter.Log($"[DetailPanelBuilder.ShowDlssRestoreRefusedAsync] Default refused for '{dllPath}' — {reason ?? "no reason found"}");
+        return ShowDlssSwapErrorAsync(
+            L("{0} was left as it is because another RHI component placed or uses it ({1}). "
+            + "Uninstall that component to put the game's own file back.", Path.GetFileName(dllPath), reason ?? L("unknown")));
+    }
+
+    /// <summary>Tells the user why a DLSS / Streamline swap couldn't be applied.</summary>
+    private async Task ShowDlssSwapErrorAsync(string message)
+    {
+        var xamlRoot = _window.Content?.XamlRoot;
+        if (xamlRoot == null) return;
+        await DialogService.ShowSafeAsync(new ContentDialog
+        {
+            Title = L("Couldn't change DLSS files"),
+            Content = new TextBlock { Text = L(message), TextWrapping = TextWrapping.Wrap },
+            CloseButtonText = L("OK"),
+            XamlRoot = xamlRoot,
+        });
     }
 }

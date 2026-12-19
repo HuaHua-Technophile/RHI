@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -9,8 +10,22 @@ public partial class GameCardViewModel
 {
     // ── Luma computed properties ───────────────────────────────────────────────────
 
+    public bool ExcludeFromUpdateAllLuma { get; set; }
+
     /// <summary>True when a matching Luma mod exists in the wiki.</summary>
     public bool IsLumaAvailable => LumaMod != null;
+
+    /// <summary>Nexus Mods URL for this Luma mod, if available.</summary>
+    public string? LumaNexusUrl => LumaMod?.NexusUrl;
+
+    /// <summary>Discord URL for this Luma mod, if available.</summary>
+    public string? LumaDiscordUrl => LumaMod?.DiscordUrl;
+
+    /// <summary>True when this Luma mod is only available via Discord (no direct GitHub or Nexus download URL).</summary>
+    public bool LumaIsDiscordOnly => LumaMod?.DiscordUrl != null && LumaMod?.DownloadUrl == null && LumaMod?.NexusUrl == null;
+
+    /// <summary>True when this Luma mod is only available via an external page (Nexus or Discord, no direct GitHub download URL).</summary>
+    public bool LumaIsExternalOnly => LumaMod?.DownloadUrl == null && (LumaMod?.NexusUrl != null || LumaMod?.DiscordUrl != null);
 
     /// <summary>True when the scraped Luma UE wiki entry shows HDR support for this game.</summary>
     public bool LumaHdrSupported { get; set; }
@@ -26,7 +41,7 @@ public partial class GameCardViewModel
 
     // EffectiveLumaMode: true when Luma feature is enabled and a Luma mod is available
     private bool EffectiveLumaMode => LumaFeatureEnabled && LumaMod != null;
-    public Visibility LumaInstallVisibility => (EffectiveLumaMode && LumaMod?.DownloadUrl != null
+    public Visibility LumaInstallVisibility => (EffectiveLumaMode && (LumaMod?.DownloadUrl != null || LumaMod?.NexusUrl != null || LumaMod?.DiscordUrl != null)
         && LumaStatus == GameStatus.NotInstalled) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility LumaReinstallVisibility => (EffectiveLumaMode
         && (LumaStatus == GameStatus.Installed || LumaStatus == GameStatus.UpdateAvailable))
@@ -34,26 +49,32 @@ public partial class GameCardViewModel
     public bool IsLumaNotInstalling => !IsLumaInstalling;
     public Visibility LumaProgressVisibility => IsLumaInstalling ? Visibility.Visible : Visibility.Collapsed;
     public Visibility LumaMessageVisibility => string.IsNullOrEmpty(LumaActionMessage) ? Visibility.Collapsed : Visibility.Visible;
-    public string LumaActionLabel => IsLumaInstalling ? "Installing..."
-        : (!IsRsInstalled && !ExcludeFromUpdateAllReShade && LumaStatus == GameStatus.NotInstalled) ? "⚠  ReShade required"
-        : LumaStatus == GameStatus.UpdateAvailable ? "⬆  Update Luma"
-        : LumaStatus == GameStatus.Installed ? "↺  Reinstall Luma"
-        : "⬇  Install Luma";
+    public string LumaActionLabel => IsLumaInstalling ? L("Installing...")
+        : LumaStatus == GameStatus.UpdateAvailable ? L("⬆  Update Luma")
+        : LumaStatus == GameStatus.Installed ? L("↺  Reinstall Luma")
+        : LumaIsDiscordOnly ? L("Get on Discord")
+        : LumaIsExternalOnly ? L("Get on Nexus Mods")
+        : L("⬇  Install Luma");
 
     // Component table: Luma short status/action (consistent with RS/DC/RDX)
-    public string LumaStatusText => IsLumaInstalling ? "Installing…"
-        : LumaStatus == GameStatus.UpdateAvailable ? "Update"
+    public string LumaStatusText => IsLumaInstalling ? N("Installing…")
+        : LumaStatus == GameStatus.UpdateAvailable ? N("Update")
         : LumaStatus == GameStatus.Installed
-            ? (LumaRecord?.InstalledBuildNumber > 0 ? $"Build {LumaRecord.InstalledBuildNumber}" : "Installed")
-        : "Ready";
+            ? (LumaRecord?.InstalledBuildNumber > 0 ? $"Build {LumaRecord.InstalledBuildNumber}" : N("Installed"))
+        : N("Ready");
+    /// <summary><see cref="LumaStatusText"/> as shown (it stays English for Copy Report and comparisons).</summary>
+    public string LumaStatusDisplay =>
+        !IsLumaInstalling && LumaStatus == GameStatus.Installed && LumaRecord?.InstalledBuildNumber > 0
+            ? L("Build {0}", LumaRecord.InstalledBuildNumber)
+            : L(LumaStatusText);
     public string LumaStatusColor => IsLumaInstalling ? "#D4A856"
         : LumaStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : LumaStatus == GameStatus.Installed       ? "#5ECB7D"
         : "#A0AABB";
     public string LumaShortAction => IsLumaInstalling ? "…"
-        : LumaStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-        : LumaStatus == GameStatus.Installed       ? "↺ Reinstall"
-        : "⬇ Install";
+        : LumaStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : LumaStatus == GameStatus.Installed       ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     public string LumaBtnBackground  => LumaStatus == GameStatus.UpdateAvailable ? "#201838" : "#182840";
     public string LumaBtnForeground  => LumaStatus == GameStatus.UpdateAvailable ? "#B898E8" : "#7AACDD";
@@ -86,6 +107,9 @@ public partial class GameCardViewModel
         OnPropertyChanged(nameof(SidebarItemForeground));
         // Card grid
         OnPropertyChanged(nameof(CardPrimaryActionLabel));
+        // Author badge — may switch from RenoDX author to Luma author on install
+        OnPropertyChanged(nameof(AuthorList));
+        OnPropertyChanged(nameof(HasAuthors));
     }
 
     // ── Targeted notification: IsLumaInstalling changed ───────────────────────────

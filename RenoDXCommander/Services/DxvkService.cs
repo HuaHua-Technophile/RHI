@@ -1,6 +1,7 @@
 using System.Text;
 using RenoDXCommander.Models;
 using RenoDXCommander.ViewModels;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -15,36 +16,14 @@ public partial class DxvkService : IDxvkService
 {
     // ── Constants ──────────────────────────────────────────────────────
 
-    // Legacy staging folder (used for migration detection)
-    private static readonly string LegacyStagingDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "dxvk");
-
     // Separate staging directories for each variant (coexist simultaneously)
-    private static readonly string StagingDirDevelopment = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "dxvk-development");
+    private static readonly string StagingDirDevelopment = RhiPaths.Combine("dxvk-development");
 
-    private static readonly string StagingDirStable = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "dxvk-stable");
+    private static readonly string StagingDirStable = RhiPaths.Combine("dxvk-stable");
 
-    private static readonly string StagingDirLilium = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "dxvk-lilium");
+    private static readonly string StagingDirLilium = RhiPaths.Combine("dxvk-lilium");
 
-    /// <summary>
-    /// The active staging directory — resolves based on the currently selected variant.
-    /// All staging operations use this property.
-    /// </summary>
-    private string StagingDir => GetStagingDirForVariant(_selectedVariant);
-
-    private static readonly string VersionFilePath =
-        Path.Combine(LegacyStagingDir, "version.txt");
-
-    private static readonly string DbPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "dxvk_installed.json");
+    private static readonly string DbPath = RhiPaths.Combine("dxvk_installed.json");
 
     private static readonly string ConfTemplatePath = Path.Combine(
         AuxInstallService.InisDir, "dxvk.conf");
@@ -71,31 +50,31 @@ public partial class DxvkService : IDxvkService
     private readonly HttpClient _http;
     private readonly IAuxInstallService _auxInstaller;
     private readonly IOptiScalerService _optiScalerService;
-    private readonly GitHubETagCache _etagCache;
+    private readonly IGitHubReleaseClient _releases;
 
     // ── Backing fields ────────────────────────────────────────────────
-    private bool _hasUpdate;
+    // Which variants have a newer release than the staged one. The service holds no "current" variant or
+    // preset: every call says which one it's for, so installs of different games can't mix them up.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<DxvkVariant, bool> _hasUpdate = new();
+
+    // One download at a time: every variant extracts through the same temp folder
+    private readonly SemaphoreSlim _stagingGate = new(1, 1);
+
     private bool _firstTimeWarningAcknowledged;
-    private DxvkVariant _selectedVariant = DxvkVariant.Development;
-    private int _liliumPresetIndex = 0;
 
     public DxvkService(
         HttpClient http,
         IAuxInstallService auxInstaller,
         IOptiScalerService optiScalerService,
-        GitHubETagCache etagCache)
+        IGitHubReleaseClient releases)
     {
         _http = http;
         _auxInstaller = auxInstaller;
         _optiScalerService = optiScalerService;
-        _etagCache = etagCache;
+        _releases = releases;
     }
 
     // ── Properties ────────────────────────────────────────────────────
-
-    /// <inheritdoc />
-    public bool IsStagingReady =>
-        IsStagingReadyForVariant(_selectedVariant);
 
     /// <summary>
     /// Pure logic for staging readiness: returns true only when
@@ -108,37 +87,13 @@ public partial class DxvkService : IDxvkService
         && File.Exists(dllCheckPath);
 
     /// <inheritdoc />
-    public bool HasUpdate
-    {
-        get => _hasUpdate;
-        private set => _hasUpdate = value;
-    }
-
-    /// <inheritdoc />
-    public string? StagedVersion
-    {
-        get => GetStagedVersionForVariant(_selectedVariant);
-    }
+    public bool HasUpdate(DxvkVariant variant) => _hasUpdate.GetValueOrDefault(variant);
 
     /// <inheritdoc />
     public bool FirstTimeWarningAcknowledged
     {
         get => _firstTimeWarningAcknowledged;
         set => _firstTimeWarningAcknowledged = value;
-    }
-
-    /// <inheritdoc />
-    public DxvkVariant SelectedVariant
-    {
-        get => _selectedVariant;
-        set => _selectedVariant = value;
-    }
-
-    /// <summary>Lilium HDR DX9 conf preset index (0=Safest, 5=Experimental). Set before InstallAsync.</summary>
-    public int LiliumPresetIndex
-    {
-        get => _liliumPresetIndex;
-        set => _liliumPresetIndex = value;
     }
 
     // ── Pure helpers ─────────────────────────────────────────────────
@@ -200,8 +155,26 @@ public partial class DxvkService : IDxvkService
         var dir = GetStagingDirForVariant(variant);
         var vf = GetVersionFileForVariant(variant);
         var dllCheck = Path.Combine(dir, "x64", "d3d9.dll");
-        return CheckStagingReady(dir, vf, dllCheck);
+        // Every DLL in both architectures: antivirus often deletes only the 32-bit ones,
+        // which used to leave staging "ready" and installs failing later.
+        return CheckStagingReady(dir, vf, dllCheck)
+            && GetExpectedStagedFiles(variant).All(File.Exists);
     }
+
+    /// <summary>DLLs every DXVK variant ships for both x64 and x32.</summary>
+    internal static readonly string[] StagedDllNames = { "d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll" };
+
+    /// <summary>Full paths of the DLLs a complete staging folder for <paramref name="variant"/> holds.</summary>
+    internal static IEnumerable<string> GetExpectedStagedFiles(DxvkVariant variant)
+    {
+        var dir = GetStagingDirForVariant(variant);
+        foreach (var arch in new[] { "x64", "x32" })
+            foreach (var dll in StagedDllNames)
+                yield return Path.Combine(dir, arch, dll);
+    }
+
+    /// <summary>Name used for DXVK in <see cref="AntivirusGuard"/>.</summary>
+    internal const string AntivirusComponentName = "DXVK";
 
     /// <summary>
     /// Lilium HDR DX9 dxvk.conf presets — 6 tiers from safest to experimental.
@@ -211,7 +184,7 @@ public partial class DxvkService : IDxvkService
     /// </summary>
     public static readonly (string Name, string Content)[] LiliumD3d9Presets =
     [
-        ("Safest", """
+        (N("Safest"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableSwapChainUpgrade               = true
@@ -219,7 +192,7 @@ public partial class DxvkService : IDxvkService
         d3d9.upgradeSwapChainColorSpaceTo         = scRGB
         d3d9.enforceWindowModeInternally          = disabled
         """),
-        ("2nd Safest", """
+        (N("2nd Safest"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableBackBufferUpgrade              = true
@@ -229,7 +202,7 @@ public partial class DxvkService : IDxvkService
         d3d9.upgradeSwapChainColorSpaceTo         = scRGB
         d3d9.enforceWindowModeInternally          = disabled
         """),
-        ("Slightly Unsafe", """
+        (N("Slightly Unsafe"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableSwapChainUpgrade               = true
@@ -239,7 +212,7 @@ public partial class DxvkService : IDxvkService
         d3d9.upgradeBackBufferTo                  = rgba16_sfloat
         d3d9.enforceWindowModeInternally          = disabled
         """),
-        ("Unsafer", """
+        (N("Unsafer"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableRenderTargetUpgrades           = true
@@ -262,7 +235,7 @@ public partial class DxvkService : IDxvkService
         d3d9.upgradeSwapChainColorSpaceTo         = scRGB
         d3d9.enforceWindowModeInternally          = disabled
         """),
-        ("Even Unsafer", """
+        (N("Even Unsafer"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableRenderTargetUpgrades           = true
@@ -285,7 +258,7 @@ public partial class DxvkService : IDxvkService
         d3d9.upgradeSwapChainColorSpaceTo         = scRGB
         d3d9.enforceWindowModeInternally          = disabled
         """),
-        ("Experimental", """
+        (N("Experimental"), """
         dxvk.enableAsync                          = true
         dxvk.gplAsyncCache                        = true
         d3d9.enableRenderTargetUpgrades           = true
@@ -321,17 +294,6 @@ public partial class DxvkService : IDxvkService
         return LiliumD3d9Presets[presetIndex].Content;
     }
 
-    private const string LiliumHdrConfContent_D3d11 =
-        """
-
-        # Lilium HDR
-        dxvk.enableAsync                              = true
-        dxvk.gplAsyncCache                            = true
-        d3d11.enableSwapChainUpgrade                  = true
-        d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
-        d3d11.upgradeSwapChainColorSpaceTo            = scRGB
-        """;
-
     /// <summary>
     /// Lilium HDR DX10/DX11 dxvk.conf presets — 7 tiers from safest to fully experimental.
     /// Uses d3d11.* prefix (DXVK translates DX10 through the DX11 layer).
@@ -339,14 +301,14 @@ public partial class DxvkService : IDxvkService
     /// </summary>
     public static readonly (string Name, string Content)[] LiliumD3d11Presets =
     [
-        ("Safest", """
+        (N("Safest"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableSwapChainUpgrade                  = true
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("2nd Safest", """
+        (N("2nd Safest"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableBackBufferUpgrade                 = true
@@ -355,7 +317,7 @@ public partial class DxvkService : IDxvkService
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("Slightly Unsafe", """
+        (N("Slightly Unsafe"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableBackBufferUpgrade                 = true
@@ -364,7 +326,7 @@ public partial class DxvkService : IDxvkService
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("Unsafer", """
+        (N("Unsafer"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableRenderTargetUpgrades              = true
@@ -385,7 +347,7 @@ public partial class DxvkService : IDxvkService
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("Even Unsafer", """
+        (N("Even Unsafer"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableRenderTargetUpgrades              = true
@@ -406,7 +368,7 @@ public partial class DxvkService : IDxvkService
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("Slightly Experimental", """
+        (N("Slightly Experimental"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableRenderTargetUpgrades              = true
@@ -427,7 +389,7 @@ public partial class DxvkService : IDxvkService
         d3d11.upgradeSwapChainFormatTo                = rgba16_sfloat
         d3d11.upgradeSwapChainColorSpaceTo            = scRGB
         """),
-        ("Fully Experimental", """
+        (N("Fully Experimental"), """
         dxvk.enableAsync                              = true
         dxvk.gplAsyncCache                            = true
         d3d11.enableRenderTargetUpgrades              = true
@@ -467,11 +429,11 @@ public partial class DxvkService : IDxvkService
     /// Formats the staged version tag for display. For Lilium HDR, extracts just the
     /// mod version (e.g. "v2.7.1-HDR-mod-v0.3.3" → "0.3.3"). For others, returns as-is.
     /// </summary>
-    public string FormatVersionForDisplay(string? stagedVersion)
+    public static string FormatVersionForDisplay(string? stagedVersion, DxvkVariant variant)
     {
         if (string.IsNullOrEmpty(stagedVersion)) return "unknown";
 
-        if (_selectedVariant == DxvkVariant.LiliumHdr)
+        if (variant == DxvkVariant.LiliumHdr)
         {
             // Extract the mod version from "v2.7.1-HDR-mod-v0.3.3"
             var modIdx = stagedVersion.LastIndexOf("-v", StringComparison.Ordinal);
@@ -553,7 +515,8 @@ public partial class DxvkService : IDxvkService
     /// <param name="installPath">The game's resolved install directory.</param>
     /// <returns>
     /// A tuple of (rootDlls, pluginDlls) where rootDlls go to the game
-    /// directory and pluginDlls go to OptiScaler/plugins/.
+    /// directory and pluginDlls go to OptiScaler's plugins folder
+    /// (<see cref="OptiScalerService.GetPluginsDir"/>).
     /// </returns>
     internal (List<string> rootDlls, List<string> pluginDlls) ResolveDeploymentPaths(
         List<string> requiredDlls, string installPath)
@@ -581,6 +544,67 @@ public partial class DxvkService : IDxvkService
         return (rootDlls, pluginDlls);
     }
 
+    /// <summary>
+    /// Where DXVK's copy of <paramref name="dll"/> that was moved aside for OptiScaler now is: the plugins
+    /// folder of the installed OptiScaler build first (<see cref="OptiScalerService.GetPluginsDir"/>:
+    /// OptiScaler\plugins on 10 builds, &lt;game&gt;\plugins on 0.9), then the other one (an older RHI put
+    /// it in OptiScaler\plugins on 0.9 too, or the OptiScaler version changed). A copy in the root plugins
+    /// folder only counts when it's a DXVK file: that folder can belong to the game. Null when there's none.
+    /// </summary>
+    internal static string? FindPluginCopy(string gameDir, string dll)
+    {
+        foreach (var dir in PluginCopyDirs(gameDir))
+        {
+            var path = FileHelper.SafeCombine(dir, dll);
+            if (path == null || !File.Exists(path)) continue;
+            if (IsRootPluginsDir(gameDir, dir) && !IsDxvkFileStatic(path)) continue;
+            return path;
+        }
+        return null;
+    }
+
+    /// <summary>Both folders a DXVK coexistence copy can be in, the installed OptiScaler build's first.</summary>
+    internal static string[] PluginCopyDirs(string gameDir)
+    {
+        var osPlugins   = Path.Combine(gameDir, "OptiScaler", "plugins");
+        var rootPlugins = Path.Combine(gameDir, "plugins");
+        return IsRootPluginsDir(gameDir, OptiScalerService.GetPluginsDir(gameDir))
+            ? new[] { rootPlugins, osPlugins }
+            : new[] { osPlugins, rootPlugins };
+    }
+
+    /// <summary>
+    /// After DXVK's copy at <paramref name="removedPath"/> left the root plugins folder, removes that folder
+    /// when it's now empty (as OptiScaler's uninstall does). OptiScaler\plugins is left to OptiScaler.
+    /// </summary>
+    internal static void RemoveEmptyRootPlugins(string gameDir, string removedPath)
+    {
+        var dir = Path.GetDirectoryName(removedPath);
+        if (dir == null || !IsRootPluginsDir(gameDir, dir)) return;
+        try
+        {
+            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+            {
+                Directory.Delete(dir);
+                CrashReporter.Log($"[DxvkService.RemoveEmptyRootPlugins] Removed empty plugins folder in '{gameDir}'");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[DxvkService.RemoveEmptyRootPlugins] Couldn't remove empty plugins folder in '{gameDir}' — {ex.Message}");
+        }
+    }
+
+    internal static bool IsRootPluginsDir(string gameDir, string dir) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(dir), Path.Combine(gameDir, "plugins"), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// False when <paramref name="pluginPath"/> holds a file that isn't DXVK (the game's or another mod's):
+    /// DXVK must not overwrite it. A missing file or an earlier DXVK copy is fine.
+    /// </summary>
+    internal static bool CanWritePluginCopy(string pluginPath) =>
+        !File.Exists(pluginPath) || IsDxvkFileStatic(pluginPath);
+
     // ── Stub methods (implemented in partial files) ───────────────────
     // Real implementations live in:
     //   DxvkService.Staging.cs   — EnsureStagingAsync, CheckForUpdateAsync, ClearStaging
@@ -603,50 +627,11 @@ public partial class DxvkService : IDxvkService
         try
         {
             if (!File.Exists(filePath)) return false;
-
-            using var stream = File.OpenRead(filePath);
-            var bufferSize = (int)Math.Min(stream.Length, 2 * 1024 * 1024);
-            var buffer = new byte[bufferSize];
-            int totalRead = 0;
-            while (totalRead < bufferSize)
-            {
-                int read = stream.Read(buffer, totalRead, bufferSize - totalRead);
-                if (read == 0) break;
-                totalRead += read;
-            }
-
-            foreach (var signature in DxvkSignatures)
-            {
-                if (ContainsSequence(buffer, totalRead, signature))
-                    return true;
-            }
+            return FileHelper.FileContainsAnySequence(filePath, DxvkSignatures, maxBytes: 2 * 1024 * 1024);
         }
         catch (Exception ex)
         {
             CrashReporter.Log($"[DxvkService.IsDxvkFile] Error scanning '{filePath}' — {ex.Message}");
-        }
-        return false;
-    }
-
-    /// <summary>
-    /// Searches for a byte sequence within a buffer using a simple sliding-window scan.
-    /// </summary>
-    private static bool ContainsSequence(byte[] buffer, int bufferLength, byte[] sequence)
-    {
-        if (sequence.Length == 0 || bufferLength < sequence.Length) return false;
-        var limit = bufferLength - sequence.Length;
-        for (int i = 0; i <= limit; i++)
-        {
-            bool match = true;
-            for (int j = 0; j < sequence.Length; j++)
-            {
-                if (buffer[i + j] != sequence[j])
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
         }
         return false;
     }

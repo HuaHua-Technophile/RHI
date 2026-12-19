@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -13,10 +14,10 @@ public partial class GameCardViewModel
 
     // ── REF computed properties ───────────────────────────────────────────────────
 
-    public string RefActionLabel => RefIsInstalling ? "Installing..."
-        : RefStatus == GameStatus.UpdateAvailable ? "⬆  Update RE Framework"
-        : RefStatus == GameStatus.Installed ? "↺  Reinstall RE Framework"
-        : "⬇  Install RE Framework";
+    public string RefActionLabel => RefIsInstalling ? L("Installing...")
+        : RefStatus == GameStatus.UpdateAvailable ? L("⬆  Update RE Framework")
+        : RefStatus == GameStatus.Installed ? L("↺  Reinstall RE Framework")
+        : L("⬇  Install RE Framework");
 
     public string RefBtnBackground  => RefStatus == GameStatus.UpdateAvailable ? "#201838" : "#182840";
     public string RefBtnForeground  => RefStatus == GameStatus.UpdateAvailable ? "#B898E8" : "#7AACDD";
@@ -26,18 +27,18 @@ public partial class GameCardViewModel
     public Visibility RefMessageVisibility  => string.IsNullOrEmpty(RefActionMessage) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility RefDeleteVisibility   => RefStatus == GameStatus.Installed || RefStatus == GameStatus.UpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
 
-    public string RefStatusText => RefIsInstalling ? "Installing…"
-        : RefStatus == GameStatus.UpdateAvailable ? "Update"
-        : RefStatus == GameStatus.Installed ? (RefInstalledVersion ?? "Installed")
-        : "Ready";
+    public string RefStatusText => RefIsInstalling ? N("Installing…")
+        : RefStatus == GameStatus.UpdateAvailable ? N("Update")
+        : RefStatus == GameStatus.Installed ? (RefInstalledVersion ?? N("Installed"))
+        : N("Ready");
     public string RefStatusColor => RefIsInstalling ? "#D4A856"
         : RefStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : RefStatus == GameStatus.Installed ? "#5ECB7D"
         : "#A0AABB";
     public string RefShortAction => RefIsInstalling ? "…"
-        : RefStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-        : RefStatus == GameStatus.Installed ? "↺ Reinstall"
-        : "⬇ Install";
+        : RefStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : RefStatus == GameStatus.Installed ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     public bool IsRefNotInstalling => !RefIsInstalling;
     public bool IsRefInstalled => RefStatus == GameStatus.Installed || RefStatus == GameStatus.UpdateAvailable;
@@ -49,9 +50,9 @@ public partial class GameCardViewModel
     public bool CardRefInstallEnabled => !RefIsInstalling;
 
     /// <summary>
-    /// RE Framework row is visible when the game is an RE Engine game and NOT in Luma mode.
+    /// RE Framework row is visible for every RE Engine game (both RenoDX and Luma rows coexist).
     /// </summary>
-    public Visibility RefRowVisibility => (IsREEngineGame && !EffectiveLumaMode) ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility RefRowVisibility => IsREEngineGame ? Visibility.Visible : Visibility.Collapsed;
 
     // ── Targeted notification: RefStatus changed ──────────────────────────────────
     private void NotifyRefStatusDependents()

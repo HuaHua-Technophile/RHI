@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using RenoDXCommander.ViewModels;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -15,9 +16,11 @@ public class NexusDownloadService
     private readonly HttpClient _http;
     private readonly SettingsViewModel _settings;
 
-    private const string BaseUrl = "https://api.nexusmods.com/v1";
-    private const string AppName = "RHI";
-    private const string AppVersion = "2.4.3";
+    private const string BaseUrl    = "https://api.nexusmods.com/v1";
+    private const string AppName    = "RHI";
+    // Read from assembly so it stays current across releases
+    private static readonly string AppVersion =
+        typeof(NexusDownloadService).Assembly.GetName().Version?.ToString(3) ?? "2.7.1";
 
     public NexusDownloadService(HttpClient http, SettingsViewModel settings)
     {
@@ -43,7 +46,7 @@ public class NexusDownloadService
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/users/validate.json");
             AddHeaders(request, apiKey);
 
-            var response = await _http.SendAsync(request).ConfigureAwait(false);
+            var response = await SendWithRateLimitAsync(request).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 CrashReporter.Log($"[NexusDownloadService.ValidateApiKeyAsync] HTTP {(int)response.StatusCode}");
@@ -77,7 +80,7 @@ public class NexusDownloadService
                 $"{BaseUrl}/games/{domain}/mods/{modId}/files.json");
             AddHeaders(request);
 
-            var response = await _http.SendAsync(request).ConfigureAwait(false);
+            var response = await SendWithRateLimitAsync(request).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 CrashReporter.Log($"[NexusDownloadService.GetModFilesAsync] HTTP {(int)response.StatusCode} for {domain}/mods/{modId}");
@@ -111,6 +114,39 @@ public class NexusDownloadService
     // ── Download link resolution ──────────────────────────────────────────────
 
     /// <summary>
+    /// Builds the direct Nexus file download page URL for free users.
+    /// Omits <c>&amp;nmm=1</c> unless RHI is registered as the <c>nxm://</c> handler so
+    /// Nexus lands straight on the single-click "Slow Download" button instead of triggering
+    /// Vortex/MO2.
+    /// </summary>
+    public static string BuildDirectFilePageUrl(string domain, int modId, int fileId, bool useNxm)
+        => useNxm
+            ? $"https://www.nexusmods.com/{domain}/mods/{modId}?tab=files&file_id={fileId}&nmm=1"
+            : $"https://www.nexusmods.com/{domain}/mods/{modId}?tab=files&file_id={fileId}";
+
+    /// <summary>
+    /// Silently re-validates the saved personal API key and updates <c>NexusIsPremium</c> /
+    /// <c>NexusUsername</c> if the user's account tier changed (e.g. activated or cancelled Premium).
+    /// Returns true if settings changed and should be persisted.
+    /// </summary>
+    public async Task<bool> RefreshAccountStatusAsync()
+    {
+        if (!IsApiKeyConfigured) return false;
+        var info = await ValidateApiKeyAsync(_settings.NexusApiKey).ConfigureAwait(false);
+        if (info == null) return false;
+
+        bool changed = _settings.NexusIsPremium != info.IsPremium
+            || !string.Equals(_settings.NexusUsername, info.Name, StringComparison.Ordinal);
+        if (changed)
+        {
+            _settings.NexusIsPremium = info.IsPremium;
+            _settings.NexusUsername  = info.Name;
+            CrashReporter.Log($"[NexusDownloadService.RefreshAccountStatusAsync] Updated account status: {info.Name} (Premium={info.IsPremium})");
+        }
+        return changed;
+    }
+
+    /// <summary>
     /// Gets a direct CDN download URI for premium users.
     /// Returns null for free users (HTTP 403) or on error.
     /// CDN links expire ~30 minutes — always generate fresh, never cache.
@@ -120,14 +156,14 @@ public class NexusDownloadService
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get,
-                $"{BaseUrl}/games/{domain}/mods/{modId}/files/{fileId}/download_link");
+                $"{BaseUrl}/games/{domain}/mods/{modId}/files/{fileId}/download_link.json");
             AddHeaders(request);
 
-            var response = await _http.SendAsync(request).ConfigureAwait(false);
+            var response = await SendWithRateLimitAsync(request).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 var body = "";
-                try { body = await response.Content.ReadAsStringAsync().ConfigureAwait(false); } catch { }
+                try { body = await response.Content.ReadAsStringAsync().ConfigureAwait(false); } catch (Exception) { /* error body is diagnostic only; the status code is logged below */ }
                 CrashReporter.Log($"[NexusDownloadService.GetDownloadUriAsync] HTTP {(int)response.StatusCode} — {(body.Length > 200 ? body[..200] : body)}");
                 return null;
             }
@@ -161,16 +197,17 @@ public class NexusDownloadService
             var url = $"{BaseUrl}/games/{domain}/mods/{modId}/files/{fileId}/download_link" +
                       $"?key={Uri.EscapeDataString(key)}&expires={Uri.EscapeDataString(expires)}";
 
-            CrashReporter.Log($"[NexusDownloadService.GetDownloadUriWithNxmKeyAsync] GET {url}");
+            // The nxm key and expiry are a download credential: keep them out of the log
+            CrashReporter.Log($"[NexusDownloadService.GetDownloadUriWithNxmKeyAsync] GET {BaseUrl}/games/{domain}/mods/{modId}/files/{fileId}/download_link?key=***");
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             AddHeaders(request);
 
-            var response = await _http.SendAsync(request).ConfigureAwait(false);
+            var response = await SendWithRateLimitAsync(request).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 var body = "";
-                try { body = await response.Content.ReadAsStringAsync().ConfigureAwait(false); } catch { }
+                try { body = await response.Content.ReadAsStringAsync().ConfigureAwait(false); } catch (Exception) { /* error body is diagnostic only; the status code is logged below */ }
                 CrashReporter.Log($"[NexusDownloadService.GetDownloadUriWithNxmKeyAsync] HTTP {(int)response.StatusCode} — {(body.Length > 200 ? body[..200] : body)}");
                 return null;
             }
@@ -201,22 +238,21 @@ public class NexusDownloadService
     {
         try
         {
-            progress?.Report(("Starting download...", 0));
+            progress?.Report((L("Starting download..."), 0));
 
             using var response = await _http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 CrashReporter.Log($"[NexusDownloadService.DownloadToTempAsync] HTTP {(int)response.StatusCode}");
-                progress?.Report(($"Download failed: HTTP {(int)response.StatusCode}", 0));
+                progress?.Report((L("Download failed: HTTP {0}", (int)response.StatusCode), 0));
                 return null;
             }
 
             var totalBytes = response.Content.Headers.ContentLength;
-            var fileName = GetFileNameFromResponse(response) ?? $"nexus_download_{DateTime.Now:yyyyMMddHHmmss}.zip";
-            var tempPath = Path.Combine(Path.GetTempPath(), fileName);
-
-            // Remove stale temp file if present
-            if (File.Exists(tempPath)) File.Delete(tempPath);
+            // The name comes from the server: keep only the file name part (no folders, no "..") and give
+            // each download its own new folder, so it can't land outside it or replace another file
+            var fileName = SafeFileName(GetFileNameFromResponse(response)) ?? $"nexus_download_{DateTime.Now:yyyyMMddHHmmss}.zip";
+            var tempPath = Path.Combine(NewDownloadFolder(), fileName);
 
             using var contentStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
             using var fileStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None,
@@ -235,28 +271,69 @@ public class NexusDownloadService
                 {
                     var pct = (double)downloaded / totalBytes.Value * 100;
                     var mb = downloaded / 1_048_576.0;
-                    progress?.Report(($"Downloading... {mb:F1} MB", pct));
+                    progress?.Report((L("Downloading... {0:F1} MB", mb), pct));
                 }
                 else
                 {
                     var mb = downloaded / 1_048_576.0;
-                    progress?.Report(($"Downloading... {mb:F1} MB", 50));
+                    progress?.Report((L("Downloading... {0:F1} MB", mb), 50));
                 }
             }
 
+            if (totalBytes is long expected && expected > 0 && downloaded != expected)
+            {
+                CrashReporter.Log($"[NexusDownloadService.DownloadToTempAsync] Cut short: {downloaded:N0} of {expected:N0} bytes");
+                fileStream.Close();
+                try { File.Delete(tempPath); }
+                catch (Exception delEx) when (delEx is IOException or UnauthorizedAccessException) { CrashReporter.Log($"[NexusDownloadService.DownloadToTempAsync] Couldn't delete the partial file — {delEx.Message}"); }
+                progress?.Report((L("The download was cut short."), 0));
+                return null;
+            }
+
             CrashReporter.Log($"[NexusDownloadService.DownloadToTempAsync] Downloaded {downloaded:N0} bytes to {tempPath}");
-            progress?.Report(("Download complete", 100));
+            progress?.Report((L("Download complete"), 100));
             return tempPath;
         }
         catch (Exception ex)
         {
             CrashReporter.Log($"[NexusDownloadService.DownloadToTempAsync] Failed — {ex.Message}");
-            progress?.Report(($"Download failed: {ex.Message}", 0));
+            progress?.Report((L("Download failed: {0}", ex.Message), 0));
             return null;
         }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// <summary>The file name part of a server-supplied name, or null when nothing usable is left.</summary>
+    internal static string? SafeFileName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var file = Path.GetFileName(name.Replace('/', '\\').Trim().Trim('"'));
+        foreach (var c in Path.GetInvalidFileNameChars()) file = file.Replace(c, '_');
+        file = file.Trim().TrimEnd('.');
+        return file.Length == 0 || file == ".." ? null : file;
+    }
+
+    /// <summary>
+    /// A new, empty folder for one download under %TEMP%\RHI_nexus. Folders from earlier downloads older
+    /// than a day are removed first (the installs delete their file, not the folder).
+    /// </summary>
+    private static string NewDownloadFolder()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "RHI_nexus");
+        try
+        {
+            if (Directory.Exists(root))
+                foreach (var old in Directory.GetDirectories(root))
+                    if (DateTime.UtcNow - Directory.GetCreationTimeUtc(old) > TimeSpan.FromDays(1))
+                        try { Directory.Delete(old, recursive: true); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { CrashReporter.Log($"[NexusDownloadService.NewDownloadFolder] Couldn't remove '{old}' — {ex.Message}"); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { CrashReporter.Log($"[NexusDownloadService.NewDownloadFolder] Clean-up failed — {ex.Message}"); }
+        var dir = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
 
     private void AddHeaders(HttpRequestMessage request, string? apiKeyOverride = null)
     {
@@ -265,6 +342,41 @@ public class NexusDownloadService
             request.Headers.Add("apikey", key);
         request.Headers.Add("Application-Name", AppName);
         request.Headers.Add("Application-Version", AppVersion);
+    }
+
+    /// <summary>
+    /// Sends a request with automatic 429 retry. Inspects Retry-After header and waits
+    /// the indicated number of seconds (capped at 60s) before retrying once.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendWithRateLimitAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+
+        if ((int)response.StatusCode == 429)
+        {
+            // Inspect Retry-After (seconds)
+            int waitSeconds = 30; // default
+            if (response.Headers.TryGetValues("Retry-After", out var retryValues)
+                && int.TryParse(retryValues.FirstOrDefault(), out var parsedWait))
+                waitSeconds = Math.Clamp(parsedWait, 1, 60);
+
+            CrashReporter.Log($"[NexusDownloadService] Rate limited (429) — waiting {waitSeconds}s before retry");
+            await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken).ConfigureAwait(false);
+
+            // Rebuild request (HttpRequestMessage can't be sent twice)
+            using var retry = new HttpRequestMessage(request.Method, request.RequestUri);
+            foreach (var header in request.Headers)
+                retry.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            if (request.Content != null)
+                retry.Content = request.Content;
+
+            response.Dispose();
+            response = await _http.SendAsync(retry, cancellationToken).ConfigureAwait(false);
+        }
+
+        return response;
     }
 
     private static string? GetFileNameFromResponse(HttpResponseMessage response)
@@ -284,7 +396,7 @@ public class NexusDownloadService
                     return Uri.UnescapeDataString(seg);
             }
         }
-        catch { }
+        catch (Exception) { /* malformed header/URI; null makes the caller fall back to its own file name */ }
         return null;
     }
 }

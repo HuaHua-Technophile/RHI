@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
@@ -17,23 +18,25 @@ public partial class DialogService
     {
         var fileSize = new System.IO.FileInfo(dxgiPath).Length;
         var sizeKB   = fileSize / 1024.0;
+        var dllName  = System.IO.Path.GetFileName(dxgiPath);
 
         var dlg = new ContentDialog
         {
-            Title               = "⚠ Unknown dxgi.dll Detected",
+            Title               = L("⚠ Unknown {0} Detected", dllName),
             Content             = new TextBlock
             {
                 TextWrapping = TextWrapping.Wrap,
                 Foreground   = Brush(ResourceKeys.AccentAmberBrush),
                 FontSize     = 13,
-                Text         = $"A dxgi.dll file was found in:\n{card.InstallPath}\n\n" +
-                               $"File size: {sizeKB:N0} KB\n\n" +
+                Text         = L("A {0} file was found in:\n{1}\n\n" +
+                               "File size: {2:N0} KB\n\n" +
                                "RHI cannot identify this file as ReShade or Display Commander. " +
                                "It may belong to another mod (e.g. DXVK, Special K, ENB).\n\n" +
-                               "Overwriting it may break the existing mod. Do you want to proceed?",
+                               "Overwriting it may break the existing mod. RHI keeps it as " +
+                               "{0}.original and puts it back when ReShade is uninstalled. Do you want to proceed?", dllName, card.InstallPath, sizeKB),
             },
-            PrimaryButtonText   = "Overwrite",
-            CloseButtonText     = "Cancel",
+            PrimaryButtonText   = L("Overwrite"),
+            CloseButtonText     = L("Cancel"),
             XamlRoot            = _window.Content.XamlRoot,
             Background          = Brush(ResourceKeys.SurfaceOverlayBrush),
             RequestedTheme      = ElementTheme.Dark,
@@ -43,34 +46,66 @@ public partial class DialogService
         return result == ContentDialogResult.Primary;
     }
 
-    public async Task<bool> ShowForeignWinmmConfirmDialogAsync(GameCardViewModel card, string winmmPath)
+    // ── Source engine mod install dialog ────────────────────────────────────────
+
+    /// <summary>
+    /// Shown before the RenoDX Source engine mod's first install: what RHI sets up, the VAC warning for
+    /// -insecure (only used when the game starts from RHI), and the in-game HDR setting. True = install.
+    /// </summary>
+    public async Task<bool> ShowSourceEngineInstallDialogAsync(GameCardViewModel card)
     {
-        var fileSize = new System.IO.FileInfo(winmmPath).Length;
-        var sizeKB   = fileSize / 1024.0;
+        var settings = _window.ViewModel.Settings;
+        if (settings.SourceEngineNoticeDismissed) return true;
+
+        var panel = new StackPanel { Spacing = 10, MaxWidth = 520 };
+        panel.Children.Add(new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontSize     = 13,
+            Text         = L("RHI will set up RenoDX's Source engine mod for {0}:\n" +
+                           "• ReShade as d3d9.dll, loading DXVK (stable) through ReShade's proxy\n" +
+                           "• dxvk.conf in the game's main folder\n" +
+                           "• -insecure in the game's launch options in RHI", card.GameName),
+        });
+        panel.Children.Add(new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontSize     = 13,
+            Foreground   = Brush(ResourceKeys.AccentAmberBrush),
+            Text         = L("-insecure turns VAC off, which the mod needs (VAC can be on even in single-player). " +
+                           "Don't join VAC-secured servers while the mod is installed, or you risk a VAC ban.\n\n" +
+                           "RHI only adds -insecure when you start the game from RHI. If you start it from Steam, " +
+                           "add -insecure to the game's launch options in Steam as well."),
+        });
+        panel.Children.Add(new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontSize     = 13,
+            Text         = L("In the game, set High Dynamic Range to Full in the advanced video settings."),
+        });
+        var dontShow = new CheckBox { Content = L("Don't show this again"), FontSize = 12 };
+        panel.Children.Add(dontShow);
 
         var dlg = new ContentDialog
         {
-            Title               = "⚠ Unknown winmm.dll Detected",
-            Content             = new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap,
-                Foreground   = Brush(ResourceKeys.AccentAmberBrush),
-                FontSize     = 13,
-                Text         = $"A winmm.dll file was found in:\n{card.InstallPath}\n\n" +
-                               $"File size: {sizeKB:N0} KB\n\n" +
-                               "RHI cannot identify this file as Display Commander. " +
-                               "It may belong to another mod or DLL injector.\n\n" +
-                               "Overwriting it may break the existing mod. Do you want to proceed?",
-            },
-            PrimaryButtonText   = "Overwrite",
-            CloseButtonText     = "Cancel",
+            Title               = L("Source engine HDR mod"),
+            Content             = panel,
+            PrimaryButtonText   = L("Install"),
+            CloseButtonText     = L("Cancel"),
+            DefaultButton       = ContentDialogButton.Primary,
             XamlRoot            = _window.Content.XamlRoot,
             Background          = Brush(ResourceKeys.SurfaceOverlayBrush),
             RequestedTheme      = ElementTheme.Dark,
         };
-
         var result = await DialogService.ShowSafeAsync(dlg);
-        return result == ContentDialogResult.Primary;
+        bool install = result == ContentDialogResult.Primary;
+        // Only remembered when installing: cancelling with it ticked shouldn't skip the dialog next time
+        if (install && dontShow.IsChecked == true)
+        {
+            settings.SourceEngineNoticeDismissed = true;
+            _window.ViewModel.SaveSettingsPublic();
+        }
+        return install;
     }
 
     // ── UE Extended Warning Dialog ──────────────────────────────────────────────
@@ -192,7 +227,7 @@ public partial class DialogService
             {
                 Title           = $"{addonName} — {card.GameName}",
                 Content         = scrollContent,
-                CloseButtonText = "Close",
+                CloseButtonText = L("Close"),
                 XamlRoot        = _window.Content.XamlRoot,
                 Background      = Brush(ResourceKeys.SurfaceToolbarBrush),
                 RequestedTheme  = ElementTheme.Dark,
@@ -215,7 +250,7 @@ public partial class DialogService
         AddonType.DisplayCommander => "Display Commander",
         AddonType.OptiScaler      => "OptiScaler",
         AddonType.Luma            => "Luma",
-        _                         => "Info"
+        _                         => L("Info")
     };
 
     // ── RenoDX-specific dialog content (8.2) ─────────────────────────────────────
@@ -248,7 +283,7 @@ public partial class DialogService
                 BorderThickness     = new Thickness(1),
                 Child = new TextBlock
                 {
-                    Text       = "RTX HDR Enabled",
+                    Text       = L("RTX HDR Enabled"),
                     FontSize   = 12,
                     Foreground = Brush(ResourceKeys.AccentGreenBrush),
                 }
@@ -257,49 +292,24 @@ public partial class DialogService
 
             panel.Children.Add(new TextBlock
             {
-                Text = "RTX HDR uses NVIDIA's driver-level HDR injection to upgrade SDR games to HDR. " +
+                Text = L("RTX HDR uses NVIDIA's driver-level HDR injection to upgrade SDR games to HDR. " +
                        "It works at the GPU level without injecting DLLs into the game, making it compatible with anti-cheat systems.\n\n" +
-                       "Requires: NVIDIA App installed, Game Filter/Freestyle enabled, RTX GPU, driver 550+.",
+                       "Requires: NVIDIA App installed, Game Filter/Freestyle enabled, RTX GPU, driver 550+."),
                 TextWrapping = TextWrapping.Wrap,
                 Foreground   = textColour,
                 FontSize     = 13,
                 LineHeight   = 22,
             });
 
-            AddHyperlinkBlock(panel, "RTX HDR Calibration Guide", manifest?.RtxHdrInfoUrl ?? "https://www.reddit.com/r/nvidia/comments/1b03yfg/rtx_hdr_paper_white_gamma_reference_settings/", linkColour);
+            AddHyperlinkBlock(panel, L("RTX HDR Calibration Guide"), manifest?.RtxHdrInfoUrl ?? "https://www.reddit.com/r/nvidia/comments/1b03yfg/rtx_hdr_paper_white_gamma_reference_settings/", linkColour);
 
             // Still show HDR Gaming Database link if available
             if (!string.IsNullOrEmpty(result.HdrAnalysisUrl))
             {
-                AddHyperlinkBlock(panel, "HDR Analysis — HDR Gaming Database", result.HdrAnalysisUrl, linkColour);
+                AddHyperlinkBlock(panel, L("HDR Analysis — HDR Gaming Database"), result.HdrAnalysisUrl, linkColour);
             }
 
             return; // Skip regular RenoDX content
-        }
-
-        // ── Wiki status badge (reuse existing badge rendering) ────────────────
-        if (result.Source == InfoSourceType.Wiki && !string.IsNullOrEmpty(result.WikiStatusLabel))
-        {
-            var statusBg     = result.WikiStatusBadgeBg ?? card.WikiStatusBadgeBackground;
-            var statusBorder = result.WikiStatusBadgeBorder ?? card.WikiStatusBadgeBorderBrush;
-            var statusFg     = result.WikiStatusBadgeFg ?? card.WikiStatusBadgeForeground;
-
-            var statusBadge = new Border
-            {
-                CornerRadius        = new CornerRadius(6),
-                Padding             = new Thickness(10, 4, 10, 4),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Background          = new SolidColorBrush(ParseColor(statusBg)),
-                BorderBrush         = new SolidColorBrush(ParseColor(statusBorder)),
-                BorderThickness     = new Thickness(1),
-                Child = new TextBlock
-                {
-                    Text       = result.WikiStatusLabel,
-                    FontSize   = 12,
-                    Foreground = new SolidColorBrush(ParseColor(statusFg)),
-                }
-            };
-            panel.Children.Add(statusBadge);
         }
 
         // ── Wiki notes text ──────────────────────────────────────────────────
@@ -325,22 +335,38 @@ public partial class DialogService
                 gameNote.NotesUrlLabel, textColour, linkColour);
         }
 
+        // ── DB Comments supplement for Unity games ───────────────────────────
+        // card.Notes carries the DB comment ("📋 Game-specific settings:\n{comment}")
+        // set by BuildNotes() but never read by the Tier-2 wiki path in AddonInfoResolver.
+        if (!string.IsNullOrWhiteSpace(card.Notes) && card.Mod?.IsGenericUnity == true)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text         = card.Notes,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground   = textColour,
+                FontSize     = 13,
+                LineHeight   = 22,
+                Margin       = new Thickness(0, 8, 0, 0),
+            });
+        }
+
         // ── Wiki page link (NameUrl) as clickable hyperlink ──────────────────
         if (!string.IsNullOrEmpty(result.Url))
         {
-            AddHyperlinkBlock(panel, result.UrlLabel ?? "View wiki page", result.Url, linkColour);
+            AddHyperlinkBlock(panel, result.UrlLabel ?? L("View wiki page"), result.Url, linkColour);
         }
 
         // ── "Also available on Nexus" link (Snapshot+Nexus games only) ───────
         if (!card.IsExternalOnly && card.Mod?.SnapshotUrl != null && !string.IsNullOrEmpty(card.NexusUrl))
         {
-            AddHyperlinkBlock(panel, "Also available on Nexus Mods", card.NexusUrl, linkColour);
+            AddHyperlinkBlock(panel, L("Also available on Nexus Mods"), card.NexusUrl, linkColour);
         }
 
         // ── HDR Gaming Database link (supplementary) ─────────────────────────
         if (!string.IsNullOrEmpty(result.HdrAnalysisUrl))
         {
-            AddHyperlinkBlock(panel, "HDR Analysis — HDR Gaming Database", result.HdrAnalysisUrl, linkColour);
+            AddHyperlinkBlock(panel, L("HDR Analysis — HDR Gaming Database"), result.HdrAnalysisUrl, linkColour);
         }
 
         // ── Fallback if no content at all ────────────────────────────────────
@@ -348,7 +374,7 @@ public partial class DialogService
         {
             panel.Children.Add(new TextBlock
             {
-                Text       = "No additional RenoDX notes for this game.",
+                Text       = L("No additional RenoDX notes for this game."),
                 Foreground = dimColour,
                 FontSize   = 13,
             });
@@ -481,7 +507,7 @@ public partial class DialogService
         // ── HDR Gaming Database link (supplementary) ─────────────────────────
         if (!string.IsNullOrEmpty(result.HdrAnalysisUrl))
         {
-            AddHyperlinkBlock(panel, "HDR Analysis — HDR Gaming Database", result.HdrAnalysisUrl, linkColour);
+            AddHyperlinkBlock(panel, L("HDR Analysis — HDR Gaming Database"), result.HdrAnalysisUrl, linkColour);
         }
 
         // ── Fallback if no content at all ────────────────────────────────────
@@ -502,7 +528,7 @@ public partial class DialogService
             {
                 panel.Children.Add(new TextBlock
                 {
-                    Text       = "No additional Luma notes for this game.",
+                    Text       = L("No additional Luma notes for this game."),
                     Foreground = dimColour,
                     FontSize   = 13,
                 });
@@ -529,7 +555,7 @@ public partial class DialogService
             // ── Standard OptiScaler Compatibility section ─────────────────────
             if (result.OptiScalerCompat != null)
             {
-                BuildOptiScalerSection(panel, "OptiScaler Compatibility",
+                BuildOptiScalerSection(panel, L("OptiScaler Compatibility"),
                     result.OptiScalerCompat, textColour, linkColour);
             }
 
@@ -540,7 +566,7 @@ public partial class DialogService
                 if (result.OptiScalerCompat != null)
                     panel.Children.Add(new Border { Height = 4 });
 
-                BuildOptiScalerSection(panel, "FSR4 Compatibility",
+                BuildOptiScalerSection(panel, L("FSR4 Compatibility"),
                     result.OptiScalerFsr4Compat, textColour, linkColour);
             }
 
@@ -560,7 +586,7 @@ public partial class DialogService
                 });
                 // Show URL only for the unstructured fallback path (no per-section links)
                 if (!string.IsNullOrEmpty(result.Url))
-                    AddHyperlinkBlock(panel, result.UrlLabel ?? "View wiki page", result.Url, linkColour);
+                    AddHyperlinkBlock(panel, result.UrlLabel ?? L("View wiki page"), result.Url, linkColour);
             }
         }
         else
@@ -573,7 +599,7 @@ public partial class DialogService
         {
             panel.Children.Add(new TextBlock
             {
-                Text       = "No OptiScaler compatibility data available for this game.",
+                Text       = L("No OptiScaler compatibility data available for this game."),
                 Foreground = dimColour,
                 FontSize   = 13,
             });
@@ -593,7 +619,7 @@ public partial class DialogService
     {
         var upscalers = entry.Upscalers.Count > 0
             ? string.Join(", ", entry.Upscalers)
-            : "None listed";
+            : L("None listed");
 
         // Section header with status
         panel.Children.Add(new TextBlock
@@ -609,7 +635,7 @@ public partial class DialogService
         // Upscaler list
         panel.Children.Add(new TextBlock
         {
-            Text         = $"Upscalers: {upscalers}",
+            Text         = L("Upscalers: {0}", upscalers),
             TextWrapping = TextWrapping.Wrap,
             Foreground   = textColour,
             FontSize     = 13,
@@ -634,12 +660,12 @@ public partial class DialogService
         {
             var link = new Microsoft.UI.Xaml.Documents.Hyperlink
             {
-                NavigateUri = new Uri(entry.DetailPageUrl),
+                NavigateUri = DiscordLinkHelper.LinkTarget(entry.DetailPageUrl),
                 Foreground  = linkColour,
             };
             link.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
             {
-                Text     = "View details",
+                Text     = L("View details"),
                 FontSize = 13,
             });
             var para = new Microsoft.UI.Xaml.Documents.Paragraph();
@@ -679,7 +705,7 @@ public partial class DialogService
 
         // ── HDR Gaming Database link (supplementary) ─────────────────────────
         if (!string.IsNullOrEmpty(result.HdrAnalysisUrl))
-            AddHyperlinkBlock(panel, "HDR Analysis — HDR Gaming Database", result.HdrAnalysisUrl, linkColour);
+            AddHyperlinkBlock(panel, L("HDR Analysis — HDR Gaming Database"), result.HdrAnalysisUrl, linkColour);
     }
 
     // ── Release notes content rendering (ReLimiter, Display Commander) ───────────
@@ -703,7 +729,7 @@ public partial class DialogService
         {
             panel.Children.Add(new TextBlock
             {
-                Text       = $"Installed: {installedVersion}",
+                Text       = L("Installed: {0}", installedVersion),
                 Foreground = dimColour,
                 FontSize   = 12,
                 Margin     = new Thickness(0, 0, 0, 4),
@@ -726,7 +752,7 @@ public partial class DialogService
             panel.Children.Add(new Border
             {
                 Height      = 1,
-                Background  = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255)),
+                Background  = UIFactory.ThemedBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255)),
                 Margin      = new Thickness(0, 0, 0, 12),
             });
         }
@@ -745,6 +771,7 @@ public partial class DialogService
                 UseTaskLists      = true,
             };
 
+            TabsTheme.StyleMarkdown(markdown);
             var markdownContainer = new Grid { RequestedTheme = ElementTheme.Dark };
             markdownContainer.Children.Add(markdown);
             panel.Children.Add(markdownContainer);
@@ -766,7 +793,7 @@ public partial class DialogService
         }
 
         // Always show link to the releases page
-        AddHyperlinkBlock(panel, "View all releases on GitHub", releasesPageUrl, linkColour);
+        AddHyperlinkBlock(panel, L("View all releases on GitHub"), releasesPageUrl, linkColour);
     }
 
     // ── Shared helpers for dialog content ────────────────────────────────────────
@@ -795,7 +822,7 @@ public partial class DialogService
             para.Inlines.Add(new Microsoft.UI.Xaml.Documents.LineBreak());
             var link = new Microsoft.UI.Xaml.Documents.Hyperlink
             {
-                NavigateUri = new Uri(url),
+                NavigateUri = DiscordLinkHelper.LinkTarget(url),
                 Foreground  = linkColour,
             };
             link.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
@@ -832,7 +859,7 @@ public partial class DialogService
     {
         var link = new Microsoft.UI.Xaml.Documents.Hyperlink
         {
-            NavigateUri = new Uri(url),
+            NavigateUri = DiscordLinkHelper.LinkTarget(url),
             Foreground  = linkColour,
         };
         link.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
@@ -845,52 +872,6 @@ public partial class DialogService
         var rtb = new RichTextBlock { IsTextSelectionEnabled = true };
         rtb.Blocks.Add(para);
         panel.Children.Add(rtb);
-    }
-
-    public async Task ShowUeExtendedWarningAsync(GameCardViewModel card)
-    {
-        try
-        {
-            // Check if user has dismissed this warning permanently
-            if (_window.ViewModel.Settings.UeExtendedWarningDismissed) return;
-
-            while (_window.Content.XamlRoot == null)
-                await Task.Delay(100);
-
-            var hasNotes = !string.IsNullOrWhiteSpace(card.Notes);
-            var notesHint = hasNotes
-                ? "\n\nCheck the Info button for any additional compatibility information for this game."
-                : "\n\nNo specific notes are available for this game — check the RenoDX Discord for community reports.";
-
-            var dlg = new ContentDialog
-            {
-                Title               = "⚠ UE-Extended Compatibility Warning",
-                Content             = new TextBlock
-                {
-                    TextWrapping = TextWrapping.Wrap,
-                    FontSize     = 13,
-                    Text         = "Not all Unreal Engine games are compatible with UE-Extended.\n\n" +
-                                   "UE-Extended uses a generic injection method that works with most " +
-                                   "Unreal Engine games but may cause crashes or visual issues with others. " +
-                                   "If the game has a named RenoDX mod, that mod is specifically tailored " +
-                                   "for the game and may provide better results." +
-                                   notesHint,
-                },
-                PrimaryButtonText   = "OK, I understand",
-                SecondaryButtonText = "Don't show again",
-                XamlRoot            = _window.Content.XamlRoot,
-                Background          = Brush(ResourceKeys.SurfaceOverlayBrush),
-                RequestedTheme      = ElementTheme.Dark,
-            };
-
-            var result = await DialogService.ShowSafeAsync(dlg);
-            if (result == ContentDialogResult.Secondary)
-            {
-                _window.ViewModel.Settings.UeExtendedWarningDismissed = true;
-                _window.ViewModel.SaveSettingsPublic();
-            }
-        }
-        catch (Exception ex) { CrashReporter.Log($"[DialogService.ShowUeExtendedWarningAsync] Failed to show UE warning for '{card.GameName}' — {ex.Message}"); }
     }
 
     // ── Vulkan Admin Required Dialog ────────────────────────────────────────────
@@ -908,19 +889,19 @@ public partial class DialogService
 
             var dlg = new ContentDialog
             {
-                Title = "Administrator Privileges Required",
+                Title = L("Administrator Privileges Required"),
                 Content = new TextBlock
                 {
                     TextWrapping = TextWrapping.Wrap,
                     FontSize = 13,
-                    Text = "Installing the Vulkan ReShade layer requires writing to C:\\ProgramData\\ReShade\\ " +
+                    Text = L("Installing the Vulkan ReShade layer requires writing to C:\\ProgramData\\ReShade\\ " +
                            "and modifying system registry keys, which needs administrator privileges.\n\n" +
                            "Enable Admin Mode — RHI will always launch elevated (no UAC prompt after setup).\n\n" +
-                           "Restart as Admin — one-time elevated restart to complete this install.",
+                           "Restart as Admin — one-time elevated restart to complete this install."),
                 },
-                PrimaryButtonText = "Enable Admin Mode",
-                SecondaryButtonText = "Restart as Admin",
-                CloseButtonText = "Cancel",
+                PrimaryButtonText = L("Enable Admin Mode"),
+                SecondaryButtonText = L("Restart as Admin"),
+                CloseButtonText = L("Cancel"),
                 XamlRoot = _window.Content.XamlRoot,
                 Background = Brush(ResourceKeys.SurfaceOverlayBrush),
                 RequestedTheme = ElementTheme.Dark,
@@ -961,7 +942,7 @@ public partial class DialogService
         var taskName = "RHI Admin Mode";
 
         // Create the task (triggers UAC)
-        var createArgs = $"/Create /TN \"{taskName}\" /TR \"\\\"{exePath}\\\"\" /SC ONCE /ST 00:00 /SD 01/01/2000 /RL HIGHEST /F";
+        var createArgs = Services.AdminTaskXml.WriteAndGetCreateArgs(taskName, exePath);
         var psi = new System.Diagnostics.ProcessStartInfo("schtasks.exe", createArgs)
         {
             UseShellExecute = true,

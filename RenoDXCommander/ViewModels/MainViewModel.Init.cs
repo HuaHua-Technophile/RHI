@@ -6,75 +6,113 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
 public partial class MainViewModel
 {
+    private readonly SemaphoreSlim _libraryOperationGate = new(1, 1);
+
+    private async Task RunLibraryOperationAsync(Func<Task> operation)
+    {
+        try { await _libraryOperationGate.WaitAsync(_backgroundLifetime.Token); }
+        catch (OperationCanceledException) when (_backgroundStopped) { return; }
+        try
+        {
+            if (!_backgroundStopped && !ScanWaitsForSafeMode()) await operation();
+        }
+        finally { _libraryOperationGate.Release(); }
+    }
+
+    private static readonly Regex s_parensRegex     = new(@"\([^)]*\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex s_bracketsRegex   = new(@"\[[^\]]*\]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex s_nonAlnumRegex   = new(@"[^0-9A-Za-z ]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex s_whitespaceRegex = new(@"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex s_editionWordRegex = new(@"\b(enhanced edition|remastered|edition|ultimate|definitive)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     // Normalize titles for tolerant lookup: remove punctuation, trademarks, parenthetical text, diacritics
     private static string NormalizeForLookup(string s)
     {
         if (string.IsNullOrEmpty(s)) return "";
         // Remove common trademark symbols
-        s = s.Replace("™", "").Replace("®", "").Replace("©", "");
+        if (s.Contains('™') || s.Contains('®') || s.Contains('©'))
+            s = s.Replace("™", "").Replace("®", "").Replace("©", "");
         // Remove parenthetical content
-        s = Regex.Replace(s, "\\([^)]*\\)", "");
-        s = Regex.Replace(s, "\\[[^]]*\\]", "");
-        // Normalize unicode and remove diacritics
-        var normalized = s.Normalize(NormalizationForm.FormD);
-        var sb = new StringBuilder();
-        foreach (var ch in normalized)
+        if (s.Contains('(')) s = s_parensRegex.Replace(s, "");
+        if (s.Contains('[')) s = s_bracketsRegex.Replace(s, "");
+        // Normalize unicode and remove diacritics (skip FormD allocation for pure ASCII strings)
+        string noDiacritics = s;
+        for (int i = 0; i < s.Length; i++)
         {
-            var uc = CharUnicodeInfo.GetUnicodeCategory(ch);
-            if (uc != UnicodeCategory.NonSpacingMark) sb.Append(ch);
+            if (s[i] >= 128)
+            {
+                var normalized = s.Normalize(NormalizationForm.FormD);
+                var sb = new StringBuilder(normalized.Length);
+                foreach (var ch in normalized)
+                {
+                    if (CharUnicodeInfo.GetUnicodeCategory(ch) != UnicodeCategory.NonSpacingMark) sb.Append(ch);
+                }
+                noDiacritics = sb.ToString().Normalize(NormalizationForm.FormC);
+                break;
+            }
         }
-        var noDiacritics = sb.ToString().Normalize(NormalizationForm.FormC);
         // Remove punctuation, keep letters/numbers and spaces
-        var cleaned = Regex.Replace(noDiacritics, "[^0-9A-Za-z ]+", " ");
+        var cleaned = s_nonAlnumRegex.Replace(noDiacritics, " ");
         // Collapse whitespace and trim
-        cleaned = Regex.Replace(cleaned, "\\s+", " ").Trim();
+        cleaned = s_whitespaceRegex.Replace(cleaned, " ").Trim();
         // Remove common edition suffixes
-        cleaned = Regex.Replace(cleaned, "\\b(enhanced edition|remastered|edition|ultimate|definitive)\\b", "", RegexOptions.IgnoreCase);
-        cleaned = Regex.Replace(cleaned, "\\s+", " ").Trim();
+        cleaned = s_editionWordRegex.Replace(cleaned, "");
+        cleaned = s_whitespaceRegex.Replace(cleaned, " ").Trim();
         return cleaned.ToLowerInvariant();
     }
 
-    private string? GetGenericNote(string gameName, Dictionary<string, string> genericNotes)
+    /// <summary>
+    /// Pre-computes a normalized-key lookup map for <paramref name="genericNotes"/> once before parallel card builds
+    /// so <see cref="GetGenericNote"/> avoids O(N) normalized scans per game.
+    /// </summary>
+    private static Dictionary<string, string>? BuildNormalizedGenericNotes(Dictionary<string, string>? genericNotes)
+    {
+        if (genericNotes == null || genericNotes.Count == 0) return null;
+        var map = new Dictionary<string, string>(genericNotes.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in genericNotes)
+            map.TryAdd(NormalizeForLookup(kv.Key), kv.Value);
+        return map;
+    }
+
+    private string? GetGenericNote(string gameName, Dictionary<string, string> genericNotes, Dictionary<string, string>? normalizedGenericNotes = null)
     {
         if (string.IsNullOrEmpty(gameName) || genericNotes == null || genericNotes.Count == 0) return null;
-        // Check user name mappings from JSON settings file
-        try
+        // Check user name mappings from in-memory _nameMappings (avoid reading/parsing settings.json per card)
+        string? normalizedGameName = null;
+        var map = _nameMappings;
+        if (map.Count > 0)
         {
-            var s = SettingsViewModel.LoadSettingsFile();
-            if (s.TryGetValue("NameMappings", out var json) && !string.IsNullOrEmpty(json))
+            if (map.TryGetValue(gameName, out var mapped) && !string.IsNullOrEmpty(mapped))
             {
-                var map = JsonSerializer.Deserialize<Dictionary<string,string>>(json);
-                if (map != null)
+                if (genericNotes.TryGetValue(mapped, out var mv) && !string.IsNullOrEmpty(mv)) return mv;
+            }
+            normalizedGameName = NormalizeForLookup(gameName);
+            foreach (var kv in map)
+            {
+                if (NormalizeForLookup(kv.Key).Equals(normalizedGameName, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (map.TryGetValue(gameName, out var mapped) && !string.IsNullOrEmpty(mapped))
-                    {
-                        if (genericNotes.TryGetValue(mapped, out var mv) && !string.IsNullOrEmpty(mv)) return mv;
-                    }
-                    var n = NormalizeForLookup(gameName);
-                    foreach (var kv in map)
-                    {
-                        if (NormalizeForLookup(kv.Key).Equals(n, StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (genericNotes.TryGetValue(kv.Value, out var mv2) && !string.IsNullOrEmpty(mv2)) return mv2;
-                        }
-                    }
+                    if (genericNotes.TryGetValue(kv.Value, out var mv2) && !string.IsNullOrEmpty(mv2)) return mv2;
                 }
             }
         }
-        catch (Exception ex) { _crashReporter.Log($"[MainViewModel.LookupGenericNotes] Name mapping lookup failed for '{gameName}' — {ex.Message}"); }
         // direct
         if (genericNotes.TryGetValue(gameName, out var v) && !string.IsNullOrEmpty(v)) return v;
         // detection-normalized
         try { var k = _gameDetectionService.NormalizeName(gameName); if (!string.IsNullOrEmpty(k) && genericNotes.TryGetValue(k, out var v2) && !string.IsNullOrEmpty(v2)) return v2; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.LookupGenericNotes] NormalizeName failed for '{gameName}' — {ex.Message}"); }
-        // normalized-equality scan
-        var tgt = NormalizeForLookup(gameName);
+        // normalized-equality lookup (O(1) when pre-indexed, fallback scan otherwise)
+        var tgt = normalizedGameName ?? NormalizeForLookup(gameName);
+        if (normalizedGenericNotes != null)
+            return normalizedGenericNotes.TryGetValue(tgt, out var normHit) ? normHit : null;
         foreach (var kv in genericNotes)
         {
             if (NormalizeForLookup(kv.Key).Equals(tgt, StringComparison.OrdinalIgnoreCase)) return kv.Value;
@@ -87,9 +125,47 @@ public partial class MainViewModel
 
     // ── Commands ──────────────────────────────────────────────────────────────────
 
-    public async Task RefreshAsync()
+    public Task RefreshAsync() => RunLibraryOperationAsync(() => RefreshCoreAsync(null));
+
+    /// <summary>
+    /// Refresh, plus a full rescan of <paramref name="rescanGame"/> (the selected game): its DLSS, engine, folder,
+    /// bitness and addon caches are forgotten first, as Full Refresh does for every game, so DLSS that was added or
+    /// removed shows straight away without a Full Refresh.
+    /// </summary>
+    public Task RefreshAsync(GameCardViewModel? rescanGame) => RunLibraryOperationAsync(() => RefreshCoreAsync(rescanGame));
+
+    /// <summary>True while a scan (startup, Refresh, Full Refresh) holds the library gate; a Refresh started now waits for it.</summary>
+    public bool IsLibraryOperationRunning => _libraryOperationGate.CurrentCount == 0;
+
+    /// <summary>Refresh; <paramref name="onStarted"/> runs once the gate is acquired (after any scan already running).</summary>
+    public Task RefreshAsync(Action onStarted) => RunLibraryOperationAsync(() => { onStarted(); return RefreshCoreAsync(null); });
+
+    private async Task RefreshCoreAsync(GameCardViewModel? rescanGame)
     {
-        await InitializeAsync(forceRescan: true);
+        if (rescanGame != null) ForgetGameScans(rescanGame);
+
+        // Re-check games in the DLSS skip cache before rebuilding cards.
+        // Games confirmed as "no DLSS" after 3+ scans are skipped in BuildCards — this
+        // gives them a fresh look so newly installed DLSS (e.g. game update) is detected
+        // without requiring a Full Refresh. Only fires on explicit Refresh, not at startup.
+        await Task.Run(() =>
+        {
+            try
+            {
+                // Build a minimal DetectedGame list from the saved library for skip cache recheck
+                var savedLib = _gameLibraryService.Load();
+                if (savedLib?.Games != null)
+                {
+                    var games = savedLib.Games
+                        .Select(g => new Models.DetectedGame { Name = g.Name, InstallPath = g.InstallPath, Source = g.Source })
+                        .ToList();
+                    _dlssStreamlineService.RecheckSkipList(games);
+                }
+            }
+            catch (Exception ex) { _crashReporter.Log($"[MainViewModel.RefreshAsync] RecheckSkipList failed — {ex.Message}"); }
+        });
+
+        await InitializeCoreAsync(forceRescan: true);
 
         // Check for custom ReShade DLL changes and redeploy
         try
@@ -101,19 +177,49 @@ public partial class MainViewModel
         catch (Exception ex) { _crashReporter.Log($"[MainViewModel.RefreshAsync] Custom ReShade hash check failed — {ex.Message}"); }
     }
 
-    [RelayCommand]
-    public async Task FullRefreshAsync(IProgress<string>? progress = null)
+    /// <summary>
+    /// Drops the game's entries from the scan caches (engine / folder / stamps by the library
+    /// folder, bitness / addon by the resolved folder, DLSS by name). Runs inside the library gate, so no card
+    /// build is reading them.
+    /// </summary>
+    private void ForgetGameScans(GameCardViewModel card)
+    {
+        try
+        {
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in new[] { card.DetectedGame?.InstallPath, card.InstallPath })
+                if (!string.IsNullOrEmpty(p)) keys.Add(p.TrimEnd('\\', '/').ToLowerInvariant());
+            int removed = 0;
+            foreach (var k in keys)
+            {
+                if (_engineTypeCache.Remove(k)) removed++;
+                if (_resolvedPathCache.Remove(k)) removed++;
+                if (_engineFolderStamps.Remove(k)) removed++;
+                if (_bitnessCache.Remove(k)) removed++;
+                if (_addonFileCache.Remove(k)) removed++;
+            }
+            _dlssStreamlineService.ForgetGame(card.GameName);
+            _crashReporter.Log($"[MainViewModel.ForgetGameScans] '{card.GameName}' — {removed} cached scan entr{(removed == 1 ? "y" : "ies")} cleared; rescanning it");
+        }
+        catch (Exception ex) { _crashReporter.Log($"[MainViewModel.ForgetGameScans] '{card.GameName}' — {ex.Message}"); }
+    }
+
+    public Task FullRefreshAsync(IProgress<string>? progress = null)
+        => RunLibraryOperationAsync(() => FullRefreshCoreAsync(progress));
+
+    private async Task FullRefreshCoreAsync(IProgress<string>? progress)
     {
         // Clear all caches so every game is re-scanned from disk.
-        progress?.Report("Clearing caches...");
+        progress?.Report(L("Clearing caches..."));
         _engineTypeCache.Clear();
         _resolvedPathCache.Clear();
         _addonFileCache.Clear();
         _bitnessCache.Clear();
+        _engineFolderStamps.Clear();
         _dlssStreamlineService.ClearScanCaches();
 
         // Validate installed.json — remove records where the addon file no longer exists on disk
-        progress?.Report("Validating install records...");
+        progress?.Report(L("Validating install records..."));
         try
         {
             var records = _installer.LoadAll();
@@ -135,7 +241,7 @@ public partial class MainViewModel
         }
         catch (Exception ex) { _crashReporter.Log($"[FullRefreshAsync] Install record validation failed — {ex.Message}"); }
 
-        await InitializeAsync(forceRescan: true, progress: progress);
+        await InitializeCoreAsync(forceRescan: true, progress: progress);
     }
 
     /// <summary>Forces the next update check to bypass the 4-hour cooldown.</summary>
@@ -143,7 +249,10 @@ public partial class MainViewModel
 
     // ── Init ──
 
-    public async Task InitializeAsync(bool forceRescan = false, IProgress<string>? progress = null)
+    public Task InitializeAsync(bool forceRescan = false, IProgress<string>? progress = null)
+        => RunLibraryOperationAsync(() => InitializeCoreAsync(forceRescan, progress));
+
+    private async Task InitializeCoreAsync(bool forceRescan = false, IProgress<string>? progress = null)
     {
         IsLoading = true;
         if (!_hasInitialized) DisplayedGames.Clear();
@@ -153,15 +262,29 @@ public partial class MainViewModel
         foreach (var c in _allCards)
             prevUpdateStatus[c.GameName] = (c.Status, c.RsStatus, c.DcStatus, c.UlStatus, c.RefStatus, c.OsStatus, c.DxvkStatus);
 
-        _allCards.Clear();
+        // Keep the last complete snapshot until the replacement is built. Clearing
+        // it here made shutdown and background saves persist an empty library.
         _originalDetectedNames.Clear();
 
         _crashReporter.Log($"[MainViewModel.InitializeAsync] Started (forceRescan={forceRescan})");
+
+        // Check for unclean-restart marker — written by auto-restart before Environment.Exit(2).
+        // Presence means the previous session ended with a UI freeze, not a clean user close.
+        var uncleanMarkerPath = RhiPaths.Combine("rhi_unclean_restart");
+        if (System.IO.File.Exists(uncleanMarkerPath))
+        {
+            string markerContent = "";
+            try { markerContent = System.IO.File.ReadAllText(uncleanMarkerPath).Trim(); } catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InitializeCoreAsync] Failed to read unclean-restart marker — {ex.Message}"); }
+            _crashReporter.Log($"[MainViewModel.InitializeAsync] UNCLEAN RESTART detected — previous session was killed by auto-restart at {markerContent}. Check restart_log.txt for pattern.");
+            WasAutoRestarted = true;
+            try { System.IO.File.Delete(uncleanMarkerPath); } catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InitializeCoreAsync] Failed to delete unclean-restart marker — {ex.Message}"); }
+        }
 
         // Sync global peak nits setting for INI deploys
         AuxInstallService.GlobalPeakNits = _settingsViewModel.PeakNits;
         AuxInstallService.GlobalPeakNitsEnabled = _settingsViewModel.PeakNitsEnabled;
         AuxInstallService.GlobalPeakNitsPresets = _settingsViewModel.PeakNitsPresets;
+        WireDisplayModes();
 
         // Wire up per-game custom ReShade DLL selection resolver
         AuxInstallService.CustomReShadeSelectionResolver = (gameName, store) =>
@@ -171,6 +294,29 @@ public partial class MainViewModel
             if (_gameNameService.CustomReShadeSelection.TryGetValue(compositeKey, out var sel)) return sel;
             return _gameNameService.CustomReShadeSelection.TryGetValue(gameName, out sel) ? sel : null;
         };
+
+        // Wire up per-game "Load ReShade as ASI"
+        AuxInstallService.RsAsiModeResolver = (gameName, store) => GetRsAsiMode(gameName, store);
+        AuxInstallService.LumaHostsReShadeResolver = LumaHostsReShade; // standalone Luma loads ReShade64.dll / ReShade32.dll
+        // Component Updates › Roll back (a release its author pulled): run the update pass now. -= first: Init runs again on Refresh
+        PulledReleases.RollBackRequested -= OnPulledReleaseRollBack;
+        PulledReleases.RollBackRequested += OnPulledReleaseRollBack;
+        // ReShade never takes a DLL name another RHI component holds (ASI Loader, RE Framework, extras)
+        AuxInstallService.OtherDllOwnerResolver = OtherReShadeDllOwner;
+        // ReShade uninstall keeps reshade.ini when the game's ini is locked
+        AuxInstallService.RsIniLockedResolver = (gameName, store) => !GetKeepRsIniUpdated(gameName, store);
+        // Settings > ReShade: keep Generic Depth / Effect Runtime Sync enabled (templates disable them)
+        AuxInstallService.ShippedAddonsEnabledResolver = () => _settingsViewModel.RsShippedAddonsEnabled;
+        // Settings > ReShade: which side ReShade's menu is docked on in every game (Default = left alone)
+        AuxInstallService.OverlaySideResolver = () => _settingsViewModel.RsOverlaySide;
+        // Settings > ReShade: hide the banner ReShade shows when a game starts (ReShade 6.9+)
+        AuxInstallService.StartupBannerHiddenResolver = () => _settingsViewModel.RsHideStartupBanner;
+        // Manifest reshadeIniOverrides: per-game reshade.ini keys written after every template write
+        AuxInstallService.ReShadeIniOverridesResolver = ReShadeIniOverridesFor;
+        UpdateOrchestrationService.AfterSourceAddonUpdate = ApplySourceSetupAsync;
+
+        // Universal MFG Unlocker moves in and out of OptiScaler\plugins with OptiScaler 10 builds
+        WireMfgPluginHooks();
 
         // Clear API caches on full refresh so all detection runs fresh
         if (forceRescan)
@@ -194,24 +340,6 @@ public partial class MainViewModel
             Task osTask = Task.CompletedTask; // hoisted so we can defer the await until after cards display
             Task dlssTask = Task.CompletedTask; // hoisted so we can defer the await until after cards display
 
-            // Start Nexus Mods + PCGW initialization early (network I/O, runs in parallel with other fetches)
-            var nexusInitTask = Task.Run(async () => {
-                try { await _nexusModsService.InitAsync(); }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] NexusModsService init failed — {ex.Message}"); }
-            });
-            var pcgwCacheTask = Task.Run(async () => {
-                try { await _pcgwService.LoadCacheAsync(); }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] PcgwService cache load failed — {ex.Message}"); }
-            });
-            var uwFixInitTask = Task.Run(async () => {
-                try { await _uwFixService.InitAsync(); }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] UltrawideFixService init failed — {ex.Message}"); }
-            });
-            var ultraPlusInitTask = Task.Run(async () => {
-                try { await _ultraPlusService.InitAsync(); }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] UltraPlusService init failed — {ex.Message}"); }
-            });
-
             // Merge hidden/favourite from library file with any already loaded from settings.json
             if (savedLib?.HiddenGames != null)
                 foreach (var g in savedLib.HiddenGames) _hiddenGames.Add(g);
@@ -225,8 +353,10 @@ public partial class MainViewModel
             {
                 _engineTypeCache   = savedLib.EngineTypeCache   ?? new(StringComparer.OrdinalIgnoreCase);
                 _resolvedPathCache = savedLib.ResolvedPathCache ?? new(StringComparer.OrdinalIgnoreCase);
+                _needsResolvedPathRefresh = savedLib.ResolvedPathCacheVersion < SavedGameLibrary.CurrentResolvedPathCacheVersion;
                 _addonFileCache    = savedLib.AddonFileCache    ?? new(StringComparer.OrdinalIgnoreCase);
                 _bitnessCache      = savedLib.BitnessCache      ?? new(StringComparer.OrdinalIgnoreCase);
+                _engineFolderStamps = savedLib.EngineFolderStamps ?? new(StringComparer.OrdinalIgnoreCase);
                 LastSelectedGameName = savedLib.LastSelectedGame;
 
                 // Restore DXVK per-game overrides from saved library
@@ -238,14 +368,14 @@ public partial class MainViewModel
             bool hasCachedLibrary = savedLib != null && !forceRescan;
             if (hasCachedLibrary)
             {
-                StatusText    = $"Library loaded ({savedLib!.Games.Count} games, scanned {FormatAge(savedLib.LastScanned)})";
-                SubStatusText = "Checking for new games and fetching latest mod info...";
+                StatusText    = L("Library loaded ({0} games, scanned {1})", savedLib!.Games.Count, FormatAge(savedLib.LastScanned));
+                SubStatusText = L("Checking for new games and fetching latest mod info...");
                 addonCache    = savedLib.AddonScanCache;
             }
             else
             {
-                StatusText    = "Scanning game library...";
-                SubStatusText = "Running store scans + wiki fetch simultaneously...";
+                StatusText    = L("Scanning game library...");
+                SubStatusText = L("Running store scans + wiki fetch simultaneously...");
                 addonCache    = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             }
 
@@ -258,15 +388,52 @@ public partial class MainViewModel
                 // Restore saved Digital Vibrance levels on startup
                 _ = Task.Run(() => { try { DigitalVibranceService.RestoreSavedLevels(Settings.DigitalVibranceSettings); } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DVC restore failed — {ex.Message}"); } });
                 await LoadCacheAndBuildCardsAsync(savedLib!);
-                _ = RunBackgroundScanAndMergeAsync(savedLib!, isStartup: true);
+                // Cache cards are already visible; retain operation ownership until
+                // the merge finishes so Refresh cannot race this second phase.
+                await RunBackgroundScanAndMergeAsync(savedLib!, isStartup: true);
                 return;
             }
+
+            // Ensure startup GitHub OAuth token validation has finished before firing full-scan GitHub fetches
+            await App.GitHubTokenReadyTask;
+
+            // Start Nexus Mods + PCGW + Ultrawide + Ultra+ initialization only in the full-scan branch
+            // (the cached branch starts them once inside RunBackgroundScanAndMergeAsync).
+            var nexusInitTask = Task.Run(async () => {
+                try { await _nexusModsService.InitAsync(); }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] NexusModsService init failed — {ex.Message}"); }
+            });
+            var pcgwCacheTask = Task.Run(async () => {
+                try { await _pcgwService.LoadCacheAsync(); await _pcgwService.LoadApiCacheAsync(); }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] PcgwService cache load failed — {ex.Message}"); }
+            });
+            var pcgwCentralTask = Task.Run(async () => {
+                try { await _pcgwService.LoadCentralDataAsync(); }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] PcgwService central data load failed — {ex.Message}"); }
+            });
+            var uwFixInitTask = Task.Run(async () => {
+                try { await _uwFixService.InitAsync(forceRefresh: forceRescan); }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] UltrawideFixService init failed — {ex.Message}"); }
+            });
+            var ultraPlusInitTask = Task.Run(async () => {
+                try { await _ultraPlusService.InitAsync(forceRefresh: forceRescan); }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] UltraPlusService init failed — {ex.Message}"); }
+            });
 
             // 2. Launch all background tasks (identical for both paths)
             var wikiTask        = _wikiService.FetchAllAsync();
             var lumaTask        = _lumaService.FetchCompletedModsAsync();
+            var lumaRelTask     = _lumaService.FetchReleasesModsAsync();
             var lumaUeTask      = _lumaService.FetchGenericUeTableAsync();
             var manifestTask    = _manifestService.FetchAsync();
+            // DB fetch — only when dev-unlocked and source is not WikiOnly.
+            // On Refresh (forceRescan=true) invalidate the ETag cache first so remote
+            // changes are picked up immediately, matching manifest/wiki behaviour.
+            if (forceRescan)
+                _renoDxDbService.InvalidateCache();
+            var dbTask = !string.Equals(_settingsViewModel.RenoDxDbSource, "WikiOnly", StringComparison.OrdinalIgnoreCase)
+                ? _renoDxDbService.FetchAllAsync()
+                : Task.FromResult(new DbFetchResult(new(), new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase)));
             var detectTask   = DetectAllGamesDedupedAsync();
             var osWikiTask   = Task.Run(async () => {
                 try { await _optiScalerWikiService.FetchAsync(); }
@@ -277,8 +444,7 @@ public partial class MainViewModel
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] HDR database fetch failed — {ex.Message}"); }
             });
 
-            // One-time migration: move nightly DLLs from old shared folder to new nightly folder
-            MigrateNightlyStagingFolder();
+            await Task.Run(() => MigrateFeederShadersAsync("MainViewModel.InitializeAsync"));
 
             rsTask           = Task.Run(async () => {
                 try
@@ -298,15 +464,6 @@ public partial class MainViewModel
                 try { await _optiScalerService.EnsureStagingAsync(); }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] OptiScaler staging task failed — {ex.Message}"); }
             });
-            var osNightlyTask = Task.Run(async () => {
-                try
-                {
-                    // Only download nightly staging if at least one game uses nightly variant
-                    if (_allCards.Any(c => GetOsVariant(c.GameName, c.Source ?? "") == "Nightly"))
-                        await _optiScalerService.EnsureNightlyStagingAsync();
-                }
-                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] OptiScaler nightly staging task failed — {ex.Message}"); }
-            });
             dlssTask         = Task.Run(async () => {
                 try { await _optiScalerService.EnsureDlssStagingAsync(); }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DLSS staging task failed — {ex.Message}"); }
@@ -314,6 +471,8 @@ public partial class MainViewModel
             var dlssManifestTask = Task.Run(async () => {
                 try { await _dlssStreamlineService.FetchManifestAsync(); }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DLSS manifest fetch failed — {ex.Message}"); }
+                await OsPresetService.FetchManifestAsync(_http);
+                await Services.UltraPlus.UltraPlusData.FetchAsync(_http); // unlock_extra.txt only
             });
             // Initialize DLSS preset service (loads NVAPI + caches driver profiles)
             _ = Task.Run(() => { try { _dlssPresetService.Initialize(); } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DLSS preset init failed — {ex.Message}"); } });
@@ -322,20 +481,10 @@ public partial class MainViewModel
             var dxvkTask     = Task.Run(async () => {
                 try
                 {
-                    // Sync the saved DXVK variant to the service before staging
-                    _dxvkService.SelectedVariant = _settingsViewModel.DxvkVariant switch
-                    {
-                        "Stable" => DxvkVariant.Stable,
-                        "LiliumHdr" => DxvkVariant.LiliumHdr,
-                        _ => DxvkVariant.Development,
-                    };
-
-                    // Migrate legacy shared staging folder to variant-specific folders
-                    MigrateDxvkStagingFolder();
-
-                    // Only download the globally selected variant at startup.
-                    // Other variants are downloaded on-demand when a per-game override needs them.
-                    await _dxvkService.EnsureStagingAsync();
+                    // Only download the globally selected variant at startup, and only when a
+                    // game uses DXVK. Other variants, and first installs, download on demand.
+                    if (ShouldAutoStageDxvk("InitializeAsync"))
+                        await _dxvkService.EnsureStagingAsync(GlobalDxvkVariant());
                 }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DXVK staging task failed — {ex.Message}"); }
             });
@@ -343,14 +492,18 @@ public partial class MainViewModel
                 try { await _dofFixService.EnsureStagingAsync(); }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DOF Fix staging task failed — {ex.Message}"); }
             });
+            // Fire-and-forget: DLSS 5 Tool versions for the picker, staging, and games on the Foveated build.
+            // Not on a first scan: RunStartupUpdatePassAsync does it there, unless a game is running.
+            if (forceRescan) _ = Task.Run(() => RefreshDlss5ToolAsync("MainViewModel.InitializeAsync", forceRefresh: true));
 
             // 3. Await detection first — this never needs network
-            progress?.Report("Detecting games...");
+            progress?.Report(L("Detecting games..."));
             var freshGames = await detectTask;
 
             // 4. Await network tasks individually so failures don't block game display
             try { await wikiTask; } catch (Exception ex) { wikiFetchFailed = true; _crashReporter.Log($"[MainViewModel.InitializeAsync] Wiki fetch failed (offline?) — {ex.Message}"); }
             try { await lumaTask; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma fetch failed (offline?) — {ex.Message}"); }
+            try { await lumaRelTask; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma releases fetch failed (offline?) — {ex.Message}"); }
             try { await lumaUeTask; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma UE table fetch failed (offline?) — {ex.Message}"); }
             try { _manifest = await manifestTask; AuxInstallService.GlobalManifest = _manifest; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Manifest fetch failed — {ex.Message}"); }
             try { await osWikiTask; } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] OptiScaler wiki task failed — {ex.Message}"); }
@@ -361,29 +514,78 @@ public partial class MainViewModel
 
             // Apply manifest-driven shader pack and addon pack overrides
             (_shaderPackService as ShaderPackService)?.ApplyManifestOverrides(_manifest);
-            (_addonPackService as AddonPackService)?.ApplyManifestOverrides(_manifest);
+            if (!forceRescan) QueueManifestShaderPackCheck(); // once per launch, not on every Refresh
+            _addonPackService.ApplyManifestOverrides(_manifest);
+
+            // First launch without a saved library takes this full-scan path instead of the
+            // background scan, so run the addon update check here (after the manifest is applied,
+            // like RunBackgroundScanAndMergeAsync does). Not on Refresh: that would add GitHub API
+            // calls on every Refresh, and the startup check already covered this session.
+            if (!forceRescan)
+            {
+                var manifestForAddons = _manifest;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await _addonPackService.EnsureLatestAsync();
+                        _addonPackService.ApplyManifestOverrides(manifestForAddons);
+                        await _addonPackService.CheckAndUpdateAllAsync();
+                        await EnsureSelectedAddonsDownloadedAsync(); // selected but never downloaded (after a restore / purge)
+                    }
+                    catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Addon update check failed — {ex.Message}"); }
+                });
+            }
+
             DlssPresetService.ApplyManifestPresets(_manifest);
             _dlssPresetService.ApplyManifestProfileConfig(_manifest);
             FeatureFlags.ApplyManifest(_manifest?.FeatureFlags);
+            OsForkService.SetDefinitions(_manifest?.OsForks); // recommended OptiScaler forks
+            _ = Task.Run(() => LanguageUpdateService.SyncAsync(_http, _manifest?.Languages)); // manifest "languages": used from the next start
             _dofFixService.SetSkipGames(_manifest?.DofFixSkipGames);
             _dofFixService.SetForceGames(_manifest?.DofFixForceGames);
             if (_manifest?.ComponentUrls?.TryGetValue("ueDofFix", out var dofFixUrl) == true)
                 _dofFixService.ManifestUrlOverride = dofFixUrl;
             if (_manifest?.ComponentUrls?.TryGetValue("dc", out var dcApiUrl) == true && !string.IsNullOrEmpty(dcApiUrl))
                 DcReleasesApiUrlOverride = dcApiUrl;
+            WikiService.ApplyManifestUnityUrls(_manifest?.ComponentUrls); // generic Unity addon links
+            FrameWarpService.ApplyManifestUrls(_manifest?.ComponentUrls); // NVIDIA Latewarp link / hash
 
             // 5. Extract wiki/luma results
             var wikiResult = !wikiFetchFailed ? await wikiTask : default;
             _allMods      = wikiResult.Mods ?? new();
             _genericNotes = wikiResult.GenericNotes ?? new();
-            try { _lumaMods = lumaTask.IsCompletedSuccessfully ? await lumaTask : new(); } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma mods deserialization failed — {ex.Message}"); _lumaMods = new(); }
+            // Extract DB results and merge with wiki according to source setting
+            try
+            {
+                var dbResult = await dbTask;
+                _dbMods = dbResult.Mods;
+                _dbUnrealEntries = dbResult.UnrealEntries;
+                _dbUnityEntries  = dbResult.UnityEntries;
+                _dbSourceEntries = dbResult.SourceEntries;
+                _crashReporter.Log($"[MainViewModel.InitializeAsync] DB fetch: {_dbMods.Count} mods, {_dbUnrealEntries.Count} UE entries, {_dbUnityEntries.Count} Unity entries, {_dbSourceEntries.Count} Source entries");
+            }
+            catch (Exception ex)
+            {
+                _crashReporter.Log($"[MainViewModel.InitializeAsync] DB fetch failed — {ex.Message}");
+                _dbMods = new(); _dbUnrealEntries = new(StringComparer.OrdinalIgnoreCase); _dbUnityEntries = new(StringComparer.OrdinalIgnoreCase); _dbSourceEntries = new(StringComparer.OrdinalIgnoreCase);
+            }
+            MergeDbSources();
+            try
+            {
+                var wikiLuma  = lumaTask.IsCompletedSuccessfully ? await lumaTask : new();
+                var relLuma   = lumaRelTask.IsCompletedSuccessfully ? await lumaRelTask : new();
+                _lumaMods = LumaService.MergeLumaMods(wikiLuma, relLuma);
+                _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma mods: {wikiLuma.Count} wiki + {relLuma.Count} releases = {_lumaMods.Count} merged");
+            }
+            catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma mods deserialization failed — {ex.Message}"); _lumaMods = new(); }
             try { _lumaGenericEntries = lumaUeTask.IsCompletedSuccessfully ? await lumaUeTask : new(StringComparer.OrdinalIgnoreCase); } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Luma UE entries failed — {ex.Message}"); _lumaGenericEntries = new(StringComparer.OrdinalIgnoreCase); }
 
             // ── Detect new wiki mods ────────────────────────────────────────────
             if (!wikiFetchFailed)
             {
                 var currentModNames = _allMods
-                    .Where(m => m.SnapshotUrl != null) // Only mods with downloadable addons
+                    .Where(m => m.SnapshotUrl != null || m.NexusUrl != null) // Mods with any downloadable source
                     .Select(m => m.Name)
                     .ToList();
 
@@ -473,6 +675,8 @@ public partial class MainViewModel
             ApplyGameRenames(detectedGames);
 
             // Apply persisted folder overrides so user-chosen paths survive Refresh.
+            // Only the freshly scanned games still hold the store's folder (cached ones carry saved paths)
+            ApplyFolderOverrides(freshGames, fromStoreScan: true);
             ApplyFolderOverrides(detectedGames);
 
             // Combine auto-detected + manual games.
@@ -504,7 +708,7 @@ public partial class MainViewModel
 
             // Merge manifest-provided author donation URLs and display names
             if (_manifest != null)
-                GameCardViewModel.MergeManifestAuthorData(_manifest.DonationUrls, _manifest.AuthorDisplayNames);
+                GameCardViewModel.MergeManifestAuthorData(_manifest.DonationUrls, _manifest.AuthorDisplayNames, _manifest.AuthorRoles, _manifest.PatreonUrls);
 
             // Apply manifest-driven wiki status overrides to mod list
             ApplyManifestStatusOverrides();
@@ -514,6 +718,13 @@ public partial class MainViewModel
                 allGames = allGames.Where(g => !_manifestBlacklist.Contains(g.Name)
                     && !_manifestBlacklistPrefixes.Any(p => g.Name.StartsWith(p, StringComparison.OrdinalIgnoreCase))).ToList();
 
+            // 32-bit Source engine games install into bin\ (moved there below like a manifest folder change)
+            { var sourceGames = allGames; await Task.Run(() => ApplySourceEngineFolders(sourceGames)); }
+            // Move installs whose folder the manifest changed, before records are read (so they match)
+            await RunManifestFolderMigrationsAsync(allGames);
+
+            var shownCards = _allCards;
+            var scanStart  = CardInstallSnapshot.Take(shownCards); // before the records are read (see KeepCardsInUse)
             var records    = _installer.LoadAll();
             var auxRecords = _auxInstaller.LoadAll();
 
@@ -522,26 +733,35 @@ public partial class MainViewModel
             // a visual gap where the update badge disappears until the network check completes.
             // (prevUpdateStatus was captured at the top of InitializeAsync before _allCards.Clear())
 
-            SubStatusText = "Matching mods and checking install status...";
+            SubStatusText = L("Matching mods and checking install status...");
 
             // Ensure Nexus Mods dictionary and PCGW AppID cache are ready before building cards
             await nexusInitTask;
             await pcgwCacheTask;
+            await pcgwCentralTask;
             await uwFixInitTask;
             await ultraPlusInitTask;
 
             _crashReporter.Log($"[MainViewModel.InitializeAsync] Building cards for {allGames.Count} games...");
-            progress?.Report($"Building cards for {allGames.Count} games...");
-            _allCards = await Task.Run(() => BuildCards(allGames, records, auxRecords, addonCache, _genericNotes));
+            progress?.Report(L("Building cards for {0} games...", allGames.Count));
+            var builtCards = await Task.Run(() => BuildCards(allGames, records, auxRecords, addonCache, _genericNotes));
+            _allCards = WithoutRemovedGames(KeepCardsInUse(builtCards, shownCards, scanStart, _crashReporter.Log));
+            PropagateDispatcherToCards();
             _crashReporter.Log($"[MainViewModel.InitializeAsync] BuildCards complete: {_allCards.Count} cards");
+            PublishFolderMigrationNotices();
             GraphicsApiDetector.SaveCache();
             SaveGameApiCache();
 
-            // Apply manifest DLL name overrides to any existing installs whose filenames don't match
-            ApplyManifestDllRenames();
+            // Auto-reinstall ReShade for WindowsApps games whose path changed during this build
+            // Manifest noAddonReShadeGames: ReShade without add-ons by default (once per game)
+            ApplyManifestNoAddonReShade("InitializeAsync");
 
-            // Reconcile default naming for games without overrides (Defect 1.7)
-            ReconcileDefaultNaming();
+            // DLL names: manifest overrides, then the default name for games without one
+            ApplyDllNaming();
+            MigrateGlobalNightlyChannel("MainViewModel.InitializeAsync"); // before the update check, which reads each game's channel
+
+            // OptiScaler builds games use. After the cards are built: on a first scan there are none before.
+            _ = StageUsedOptiScalerVariantsAsync("MainViewModel.InitializeAsync");
 
             // Carry forward UpdateAvailable status from previous cards
             foreach (var c in _allCards)
@@ -567,19 +787,38 @@ public partial class MainViewModel
 
             // Notify the Update All button after restoring update statuses
             NotifyUpdateButtonChanged();
+            RaiseLibraryScanned("full scan");
 
             // Check for updates (async, parallel, non-blocking)
             _crashReporter.Log("[MainViewModel.InitializeAsync] Starting background update checks...");
-            _ = Task.Run(async () =>
+            // No saved library (first launch, or it was lost): the startup steps the cached path runs.
+            // On Refresh they already ran this session, and the periodic check keeps them going.
+            if (!forceRescan) _ = Task.Run(async () =>
+            {
+                var costScaler = StageCostScalerAsync("MainViewModel.InitializeAsync");
+                await Task.WhenAll(costScaler, StageRtx40MfgAsync("MainViewModel.InitializeAsync"), UpdateBfiPresenterAsync("MainViewModel.InitializeAsync"),
+                    StageDlssg2030Async("MainViewModel.InitializeAsync"), UpdateAsiLoadersAsync("MainViewModel.InitializeAsync"));
+                // The DLSS auto-update reads the manifest
+                try { await dlssManifestTask; }
+                catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] DLSS manifest / preset fetch failed — {ex.Message}"); }
+                await RunStartupUpdatePassAsync("MainViewModel.InitializeAsync", records, auxRecords, await costScaler);
+            });
+            else _ = Task.Run(async () =>
             {
                 try
                 {
-                    await CheckForUpdatesAsync(_allCards, records, auxRecords);
+                    await CheckForUpdatesAsync(_allCards, records, auxRecords, userInitiated: _forceUpdateCheck);
                 }
                 catch (Exception ex)
                 {
                     _crashReporter.Log($"[MainViewModel.InitializeAsync] Background update check failed — {ex}");
                 }
+                // Custom DLLs: newer files from Custom\DLLs\ over RHI's copies, then watch the folder
+                RedeployCustomDlls("InitializeAsync");
+                StartCustomDllWatcher();
+                // No-ops when running (normally since launch)
+                StartPeriodicUpdateCheckTimer();
+                StartHeartbeatTimer();
             });
 
             _allCards = _allCards.OrderBy(c => c.GameName, StringComparer.OrdinalIgnoreCase).ToList();
@@ -590,24 +829,7 @@ public partial class MainViewModel
 
             _ = Task.Run(() => { try { SaveLibrary(); } catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Fire-and-forget SaveLibrary failed — {ex.Message}"); } }); // fire-and-forget — don't block UI
 
-            // ── One-time migration: global Nightly → per-game overrides ──────────────
-            if (_reShadeChannelOverrides.Remove("__nightly_migration_pending"))
-            {
-                int migrated = 0;
-                foreach (var card in _allCards)
-                {
-                    var key = GameKey.FromCard(card.GameName, card.Source).ToKey();
-                    if (!_reShadeChannelOverrides.ContainsKey(key))
-                    {
-                        _reShadeChannelOverrides[key] = "Nightly";
-                        migrated++;
-                    }
-                }
-                _reShadeChannelOverrides["__nightly_migration_done"] = "true";
-                SaveNameMappings();
-                _crashReporter.Log($"[MainViewModel.InitializeAsync] Nightly migration complete — {migrated} games set to Nightly");
-            }
-
+            MarkRunningGames();
             _filterViewModel.SetAllCards(_allCards);
             _filterViewModel.UpdateCounts();
             _filterViewModel.ApplyFilter();
@@ -627,6 +849,8 @@ public partial class MainViewModel
                 }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] Deferred ReShade sync failed — {ex.Message}"); }
 
+                if (!forceRescan) await RedeployStreamlineAsync("MainViewModel.InitializeAsync");
+
                 // Wait for shader packs to be downloaded/extracted
                 if (_shaderPackReadyTask != null)
                 {
@@ -638,7 +862,7 @@ public partial class MainViewModel
                 try
                 {
                     var rsCards = _allCards
-                        .Where(card => !string.IsNullOrEmpty(card.InstallPath))
+                        .Where(card => !card.IsHidden && !string.IsNullOrEmpty(card.InstallPath))
                         .Where(card => card.RequiresVulkanInstall
                             ? VulkanFootprintService.Exists(card.InstallPath)
                             : card.RsStatus == GameStatus.Installed || card.RsStatus == GameStatus.UpdateAvailable)
@@ -658,14 +882,20 @@ public partial class MainViewModel
                         .Select(card =>
                         {
                             var effectiveSelection = ResolveShaderSelection(card.GameName, card.ShaderModeOverride, card.Source ?? "");
-                            var exclusions = effectiveSelection?
-                                .ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id),
-                                    StringComparer.OrdinalIgnoreCase);
-                            return Task.Run(() => _shaderPackService.SyncGameFolder(card.InstallPath, effectiveSelection, exclusions));
+                            return Task.Run(() =>
+                            {
+                                var exclusions = effectiveSelection?
+                                    .ToDictionary(id => id, id => _shaderPackService.GetExcludedFiles(id),
+                                        StringComparer.OrdinalIgnoreCase);
+                                _shaderPackService.SyncGameFolder(card.InstallPath, effectiveSelection, exclusions);
+                            });
                         });
                     await Task.WhenAll(syncTasks);
                 }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] SyncShaders failed — {ex.Message}"); }
+
+                // BFI Presenter left the add-on list for Extras: take over its copies before the sync deletes them
+                MigrateBfiPresenterAddonPack();
 
                 // Deploy managed addons to all installed game locations
                 try
@@ -675,25 +905,10 @@ public partial class MainViewModel
                         .Where(card => card.RequiresVulkanInstall
                             ? VulkanFootprintService.Exists(card.InstallPath)
                             : card.RsStatus == GameStatus.Installed || card.RsStatus == GameStatus.UpdateAvailable)
-                        .Select(card =>
-                        {
-                            // Skip addon deployment for normal ReShade games (Req 3.1, 3.2)
-                            if (card.UseNormalReShade)
-                            {
-                                return Task.Run(() => _addonPackService.DeployAddonsForGame(
-                                    card.GameName, card.InstallPath, card.Is32Bit,
-                                    useGlobalSet: true, perGameSelection: new List<string>()));
-                            }
-
-                            string addonMode = GetPerGameAddonMode(card.GameName, card.Source ?? "");
-                            bool useGlobalSet = addonMode != "Select";
-                            List<string>? selection = useGlobalSet
-                                ? _settingsViewModel.EnabledGlobalAddons
-                                : (_gameNameService.PerGameAddonSelection.TryGetValue(GameKey.FromCard(card.GameName, card.Source).ToKey(), out var sel) ? sel : null);
-                            return Task.Run(() => _addonPackService.DeployAddonsForGame(
-                                card.GameName, card.InstallPath, card.Is32Bit, useGlobalSet, selection));
-                        });
-                    await Task.WhenAll(addonTasks);
+                        .Select(card => Task.Run(() => _addonPackService.DeployAddonsForGame(card.GameName, card.InstallPath,
+                            card.Is32Bit, useGlobalSet: true, perGameSelection: ResolveAddonSelection(card))));
+                    var copiedPerGame = await Task.WhenAll(addonTasks);
+                    _crashReporter.Log($"[MainViewModel.InitializeAsync] SyncAddons: {copiedPerGame.Length} games checked, {copiedPerGame.Sum()} file(s) copied");
                 }
                 catch (Exception ex) { _crashReporter.Log($"[MainViewModel.InitializeAsync] SyncAddons failed — {ex.Message}"); }
 
@@ -703,15 +918,16 @@ public partial class MainViewModel
                 }
             });
 
+            // Custom game folders: offer games the store scan didn't find (background, only with folders set)
+            StartCustomFolderScan("InitializeAsync");
+
             var offlineMode = wikiFetchFailed;
-            StatusText    = offlineMode
-                ? $"{detectedGames.Count} games detected · offline mode (mod info unavailable)"
-                : $"{detectedGames.Count} games detected · {InstalledCount} mods installed";
+            SetScanStatus(detectedGames.Count, offlineMode);
             SubStatusText = "";
         }
         catch (Exception ex)
         {
-            StatusText = "Error loading";
+            StatusText = L("Error loading");
             SubStatusText = ex.Message;
             _crashReporter.WriteCrashReport("InitializeAsync", ex);
         }
@@ -744,7 +960,7 @@ public partial class MainViewModel
     /// Seeded with hardcoded defaults; the remote manifest can add more via ApplyManifest.
     /// </summary>
     private readonly Dictionary<string, string> _installPathOverrides =
-        new(StringComparer.OrdinalIgnoreCase)
+        new(ManifestService.ManifestKeyComparer.Instance)
     {
         ["Cyberpunk 2077"] = @"bin\x64",
     };

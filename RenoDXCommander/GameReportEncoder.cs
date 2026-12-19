@@ -17,9 +17,7 @@ namespace RenoDXCommander;
 /// </summary>
 public static class GameReportEncoder
 {
-    private static readonly string ReportsDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reports");
+    private static readonly string ReportsDir = RhiPaths.Combine("reports");
 
     public static async Task ShowAndCopyAsync(XamlRoot xamlRoot, GameCardViewModel card, MainViewModel vm)
     {
@@ -172,6 +170,8 @@ public static class GameReportEncoder
             if (ov["dcDllOverride"] is string dcov && !string.IsNullOrEmpty(dcov)) ovLines.Add($"DC DLL: {dcov}");
             if (ov["wikiNameOverride"] is string wnov && !string.IsNullOrEmpty(wnov)) ovLines.Add($"Wiki Name: {wnov}");
             if ((bool?)ov["wikiExcluded"] == true) ovLines.Add("Wiki Excluded: Yes");
+            if (ov.TryGetValue("rsLoadAsAsi", out var rsAsi) && rsAsi is true) ovLines.Add("ReShade loaded as ASI: Yes");
+            if (ov.TryGetValue("rhiOverlayOff", out var ovOff) && ovOff is true) ovLines.Add("RHI overlay: Off");
             if (ov["shaderMode"] is string sm && !string.IsNullOrEmpty(sm)) ovLines.Add($"Shader Mode: {sm}");
             if (ov["addonMode"] is string am && !string.IsNullOrEmpty(am)) ovLines.Add($"Addon Mode: {am}");
             if (ov["launchExe"] is string le && !string.IsNullOrEmpty(le)) ovLines.Add($"Launch Exe: `{le}`");
@@ -183,6 +183,7 @@ public static class GameReportEncoder
             if ((bool?)ov["updateExcludedUL"] == true) excluded.Add("RL");
             if ((bool?)ov["updateExcludedDC"] == true) excluded.Add("DC");
             if ((bool?)ov["updateExcludedOS"] == true) excluded.Add("OS");
+            if (ov.TryGetValue("updateExcludedLuma", out var exLuma) && exLuma is true) excluded.Add("Luma");
             if (excluded.Count > 0) ovLines.Add($"Update Excluded: {string.Join(", ", excluded)}");
 
             if (ovLines.Count > 0)
@@ -255,7 +256,7 @@ public static class GameReportEncoder
         return sb.ToString().Trim();
     }
 
-    private static Dictionary<string, object?> BuildReport(GameCardViewModel card, MainViewModel vm, string userNote)
+    internal static Dictionary<string, object?> BuildReport(GameCardViewModel card, MainViewModel vm, string userNote)
     {
         var gameName = card.GameName;
         var gns = App.Services.GetRequiredService<IGameNameService>();
@@ -281,7 +282,9 @@ public static class GameReportEncoder
         // Graphics API: if user has an API override, the card already shows the overridden value.
         // Re-detect the raw API to get the original auto-detected value.
         var autoApiStr = apiStr; // fallback
-        if (gns.ApiOverrides.ContainsKey(gameName) && !string.IsNullOrEmpty(card.InstallPath))
+        // Per-store key: a name-only lookup never matched, so the detected API was always the overridden one
+        var storeKey = Models.GameKey.From(gameName, card.Source ?? "").ToKey();
+        if (gns.ApiOverrides.ContainsKey(storeKey) && !string.IsNullOrEmpty(card.InstallPath))
         {
             // Temporarily ignore the override by detecting fresh
             var rawApi = vm.DetectGraphicsApi(card.InstallPath, Models.EngineType.Unknown, null);
@@ -300,7 +303,6 @@ public static class GameReportEncoder
         };
 
         // Corrected (user override) values — use composite key for per-store overrides
-        var storeKey = Models.GameKey.From(gameName, card.Source ?? "").ToKey();
         var bitnessOv = gns.BitnessOverrides.TryGetValue(storeKey, out var bv) ? bv : "Auto";
         var apiOv = gns.ApiOverrides.TryGetValue(storeKey, out var av) ? string.Join(", ", av) : "Auto";
         var channelOv = gns.ReShadeChannelOverrides.TryGetValue(storeKey, out var chv) ? chv : "Global";
@@ -332,14 +334,17 @@ public static class GameReportEncoder
         var components = new List<Dictionary<string, string?>>
         {
             new() { ["name"] = "ReShade", ["status"] = card.RsStatusText, ["version"] = card.RsInstalledVersion ?? "", ["filename"] = card.RsInstalledFile ?? "" },
-            new() { ["name"] = "RenoDX", ["status"] = card.RdxStatusText, ["version"] = "", ["filename"] = card.InstalledAddonFileName },
-            new() { ["name"] = "ReLimiter", ["status"] = card.UlStatusText, ["version"] = "", ["filename"] = "" },
-            new() { ["name"] = "Display Commander", ["status"] = card.DcStatusText, ["version"] = "", ["filename"] = "" },
+            new() { ["name"] = "RenoDX", ["status"] = card.RdxStatusText, ["version"] = card.RdxInstalledVersion ?? "", ["filename"] = card.InstalledAddonFileName },
+            new() { ["name"] = "ReLimiter", ["status"] = card.UlStatusText, ["version"] = card.UlInstalledVersion ?? "", ["filename"] = card.UlInstalledFile ?? "" },
+            new() { ["name"] = "Display Commander", ["status"] = card.DcStatusText, ["version"] = card.DcInstalledVersion ?? "", ["filename"] = card.DcInstalledFile ?? "" },
             new() { ["name"] = "OptiScaler", ["status"] = card.OsStatusText, ["version"] = card.OsInstalledVersion ?? "", ["filename"] = card.OsInstalledFile ?? "" },
         };
 
         if (card.IsREEngineGame)
             components.Add(new() { ["name"] = "RE Framework", ["status"] = card.RefStatusText, ["version"] = "", ["filename"] = "" });
+
+        if (card.Gyro4AllRecord is { } gyro)
+            components.Add(new() { ["name"] = "Gyro4All", ["status"] = "Installed", ["version"] = gyro.InstalledVersion, ["filename"] = gyro.DllName });
 
         if (card.IsLumaMode)
             components.Add(new() { ["name"] = "Luma", ["status"] = card.LumaStatusText, ["version"] = "", ["filename"] = "" });
@@ -360,12 +365,15 @@ public static class GameReportEncoder
                 ["streamlineFolder"] = card.DlssDetection?.StreamlineFolder,
             };
 
-            // Add preset info if available
+            // Add preset & FG Mode info if available
             if (presetService.IsSupported)
             {
                 dlssInfo["srPreset"] = presetService.GetSrPreset(gameName, card.InstallPath);
                 dlssInfo["rrPreset"] = presetService.GetRrPreset(gameName, card.InstallPath);
                 dlssInfo["fgPreset"] = presetService.GetFgPreset(gameName, card.InstallPath);
+                var fgModeVal = presetService.GetMfgMode(gameName, card.InstallPath);
+                dlssInfo["fgMode"] = ControlCommands.FormatPresetName(DlssPresetService.MfgModeOptions, fgModeVal);
+                dlssInfo["dmfgOn"] = fgModeVal == 4u;
             }
         }
 
@@ -379,6 +387,7 @@ public static class GameReportEncoder
             ["bitnessOverride"] = bitnessOv,
             ["apiOverride"] = apiOv,
             ["reShadeChannelOverride"] = channelOv,
+            ["dxvkVariantOverride"] = dxvkVariantOv,
             ["folderOverride"] = folderOv,
             ["dllOverride"] = dllOv,
             ["dcDllOverride"] = dcDllOv,
@@ -387,10 +396,24 @@ public static class GameReportEncoder
             ["updateExcludedRS"] = vm.IsUpdateAllExcludedReShade(gameName, card.Source ?? ""),
             ["updateExcludedRDX"] = vm.IsUpdateAllExcludedRenoDx(gameName, card.Source ?? ""),
             ["updateExcludedUL"] = vm.IsUpdateAllExcludedUl(gameName, card.Source ?? ""),
+            ["ulPinnedVersion"] = vm.GetUlPinnedVersion(gameName, card.Source ?? ""),
+            ["customScreenshotFolder"] = vm.GetScreenshotFolder(gameName, card.Source ?? "") != null,
+            ["ulMajorChoice"] = vm.GetUlMajorChoice(gameName, card.Source ?? "") ?? "auto",
+            ["encoreKeepGameIntel"] = vm.GetRtxEncoreKeepGameIntel(gameName, card.Source ?? ""),
             ["updateExcludedDC"] = vm.IsUpdateAllExcludedDc(gameName, card.Source ?? ""),
             ["updateExcludedOS"] = vm.IsUpdateAllExcludedOs(gameName, card.Source ?? ""),
+            ["updateExcludedLuma"] = vm.IsUpdateAllExcludedLuma(gameName, card.Source ?? ""),
+            ["displayLayout"] = gns.DisplayLayoutOverrides.TryGetValue(gameName, out var layoutOv) ? DisplayLayoutService.Kind(layoutOv) : null,
             ["launchExe"] = gns.LaunchExeOverrides.TryGetValue(gameName, out var launchOv) ? launchOv : "",
             ["keepRsIniUpdated"] = vm.GetKeepRsIniUpdated(gameName, card.Source ?? ""),
+            ["rsLoadAsAsi"] = vm.GetRsAsiMode(gameName, card.Source ?? ""),
+            ["rhiOverlayOff"] = vm.IsOverlayDisabled(gameName, card.Source ?? ""),
+            ["displayMode"] = vm.DisplayModesOn ? vm.ActiveDisplayModeName(card) : null,
+            ["displayModeItems"] = vm.DisplayModesOn ? vm.DisplayModeStore.ItemsFor(ViewModels.MainViewModel.DisplayModeKey(card)).ToList() : null,
+            ["tunePreset"] = vm.TunedStateFor(card)?.PresetName,
+            ["customDlls"] = vm.CustomDlls.GetRecords(gameName, card.Source ?? "") is { Count: > 0 } customDlls
+                ? customDlls.Select(r => $"{r.Source} -> {r.InstalledAs}").ToList()
+                : null,
         };
 
         // Addons
@@ -423,6 +446,8 @@ public static class GameReportEncoder
             ["ueExtended"] = card.UseUeExtended,
             ["nativeHdr"] = card.IsNativeHdrGame,
             ["isREEngine"] = card.IsREEngineGame,
+            ["isVacProtected"] = card.IsVacProtected,
+            ["frameWarpInstalled"] = !string.IsNullOrEmpty(card.InstallPath) && FrameWarpService.IsInstalledIn(card.InstallPath),
             ["isBlacklisted"] = false,
             ["isHidden"] = card.IsHidden,
             ["isFavourite"] = card.IsFavourite,
@@ -436,7 +461,7 @@ public static class GameReportEncoder
             ["addons"] = addons,
             ["dlssStreamline"] = dlssInfo,
             ["userNote"] = userNote,
-            ["rhiVersion"] = updateService.CurrentVersion.ToString(),
+            ["rhiVersion"] = AppVersionInfo.Display,
             ["timestamp"] = DateTime.UtcNow.ToString("O"),
         };
     }

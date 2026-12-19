@@ -1,6 +1,7 @@
 // AuxInstallService.cs — Core scaffolding: constructor, constants, staging paths, INI/DB paths, and IAuxFileService implementations
 using System.Diagnostics;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -25,10 +26,48 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
     public static Models.RemoteManifest? GlobalManifest { get; set; }
 
     /// <summary>
+    /// Unity DB entries published by MergeDbSources so UpdateOrchestrationService can apply
+    /// per-game [renodx] upgrades without a direct reference to MainViewModel.
+    /// Keyed by game name (OrdinalIgnoreCase). Empty when dev-locked or not yet fetched.
+    /// </summary>
+    public static Dictionary<string, Models.RenoDXDbUnityEntry> GlobalUnityEntries { get; set; }
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Delegate to resolve per-game custom ReShade DLL selection. Set during app initialization
     /// to read from GameNameService.CustomReShadeSelection. Returns the filename (not full path) or null.
     /// </summary>
     public static Func<string, string, string?>? CustomReShadeSelectionResolver { get; set; }
+
+    /// <summary>
+    /// Delegate (gameName, store) → true when the game has "Load ReShade as ASI" on. Set during
+    /// app initialization. Every ReShade install/update then deploys as <see cref="RsAsiName"/>.
+    /// </summary>
+    public static Func<string, string, bool>? RsAsiModeResolver { get; set; }
+
+    /// <summary>
+    /// installPath → true when standalone Luma is (being) installed there (docs/luma-standalone-plan.md). Luma is
+    /// dxgi.dll and loads ReShade from beside itself, so ReShade must be ReShade64.dll / ReShade32.dll: this wins over
+    /// the ASI mode and any DLL name. Set by MainViewModel.
+    /// </summary>
+    public static Func<string, bool>? LumaHostsReShadeResolver { get; set; }
+
+    /// <summary>
+    /// (gameName, installPath, dllName) → the RHI component other than ReShade that holds that DLL
+    /// name in the game, or null. Set by MainViewModel. OptiScaler / Display Commander are handled by
+    /// <see cref="ResolveReShadeDestName"/> (ReShade64.dll) and DXVK by its own ReShade switch, so the
+    /// resolver leaves them out.
+    /// </summary>
+    public static Func<string, string, string, string?>? OtherDllOwnerResolver { get; set; }
+
+    /// <summary>
+    /// Delegate (gameName, store) → true when the game's reshade.ini is locked ("Keep reshade.ini
+    /// updated" off). Set during app initialization. ReShade uninstall then leaves reshade.ini alone.
+    /// </summary>
+    public static Func<string, string, bool>? RsIniLockedResolver { get; set; }
+
+    /// <summary>ReShade's file name when loaded by an ASI loader.</summary>
+    public static string RsAsiName(bool use32Bit) => use32Bit ? "ReShade32.asi" : "ReShade64.asi";
 
     // ── URLs & filenames ──────────────────────────────────────────────────────────
 
@@ -40,23 +79,17 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
     public const string RsStaged32    = "ReShade32.dll";
 
     // Staging folder: %LocalAppData%\RenoDXCommander\reshade\
-    public static readonly string RsStagingDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reshade");
+    public static readonly string RsStagingDir = RhiPaths.Combine("reshade");
     public static string RsStagedPath64 => Path.Combine(RsStagingDir, RsStaged64);
     public static string RsStagedPath32 => Path.Combine(RsStagingDir, RsStaged32);
 
     // Nightly (addon) ReShade staging folder: %LocalAppData%\RHI\reshade-nightly\
-    public static readonly string RsNightlyStagingDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reshade-nightly");
+    public static readonly string RsNightlyStagingDir = RhiPaths.Combine("reshade-nightly");
     public static string RsNightlyStagedPath64 => Path.Combine(RsNightlyStagingDir, RsStaged64);
     public static string RsNightlyStagedPath32 => Path.Combine(RsNightlyStagingDir, RsStaged32);
 
     // Legacy ReShade staging base folder: %LocalAppData%\RHI\LegacyReshade\
-    public static readonly string RsLegacyStagingBaseDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "LegacyReshade");
+    public static readonly string RsLegacyStagingBaseDir = RhiPaths.Combine("LegacyReshade");
 
     /// <summary>
     /// Returns the staged DLL path for a legacy ReShade version.
@@ -79,6 +112,29 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
     }
 
     /// <summary>
+    /// A legacy version without add-on support is the channel value "6.3.3 (No Addons)": the version plus this
+    /// suffix. It is a legacy version in every other respect (pinned, never updated, staged in its own folder
+    /// under LegacyReshade\), and the game's "No Addons" flag (UseNormalReShade) is on with it.
+    /// </summary>
+    public const string LegacyNoAddonSuffix = " (No Addons)";
+
+    /// <summary>The channel value for <paramref name="version"/> without add-on support.</summary>
+    public static string MakeLegacyNoAddonChannel(string version) => version + LegacyNoAddonSuffix;
+
+    /// <summary>True for a legacy version without add-on support ("6.3.3 (No Addons)").</summary>
+    public static bool IsLegacyNoAddonChannel(string? channel) =>
+        !string.IsNullOrEmpty(channel) && channel.Length > LegacyNoAddonSuffix.Length
+        && channel.EndsWith(LegacyNoAddonSuffix, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The plain version number of a legacy channel value ("6.3.3 (No Addons)" → "6.3.3").</summary>
+    public static string LegacyVersionNumber(string channel) =>
+        IsLegacyNoAddonChannel(channel) ? channel[..^LegacyNoAddonSuffix.Length] : channel;
+
+    /// <summary>reshade.me's installer for a legacy channel value: "_Addon" builds, or the plain ones for No Addons.</summary>
+    public static string LegacyDownloadUrl(string channel) =>
+        $"https://reshade.me/downloads/ReShade_Setup_{LegacyVersionNumber(channel)}{(IsLegacyNoAddonChannel(channel) ? "" : "_Addon")}.exe";
+
+    /// <summary>
     /// Returns true if the given legacy version is already cached (both DLLs present and valid).
     /// </summary>
     public static bool IsLegacyVersionCached(string version)
@@ -90,9 +146,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
     }
 
     // Normal (non-addon) ReShade staging folder: %LocalAppData%\RHI\reshade-normal\
-    public static readonly string RsNormalStagingDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reshade-normal");
+    public static readonly string RsNormalStagingDir = RhiPaths.Combine("reshade-normal");
     public static string RsNormalStagedPath64 => Path.Combine(RsNormalStagingDir, RsStaged64);
     public static string RsNormalStagedPath32 => Path.Combine(RsNormalStagingDir, RsStaged32);
 
@@ -155,39 +209,15 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         return Path.Combine(DlssStreamlineService.RsCustomDir, filename);
     }
 
-    /// <summary>
-    /// Returns true if custom ReShade DLLs are available (at least one .dll file in Custom\ReShade).
-    /// </summary>
-    public static bool IsCustomReShadeAvailable()
-    {
-        var dir = DlssStreamlineService.RsCustomDir;
-        if (!Directory.Exists(dir)) return false;
-        return Directory.GetFiles(dir, "*.dll").Length > 0;
-    }
-
-    /// <summary>
-    /// Returns the staging directory for the given channel.
-    /// </summary>
-    public static string GetStagingDirForChannel(string channel)
-    {
-        if (string.Equals(channel, ChannelNightly, StringComparison.OrdinalIgnoreCase))
-            return RsNightlyStagingDir;
-        return RsStagingDir;
-    }
-
     // ── Infrastructure ────────────────────────────────────────────────────────────
-    private static readonly string DbPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "aux_installed.json");
+    private static readonly string DbPath = RhiPaths.Combine("aux_installed.json");
 
     // ── INI preset folder ─────────────────────────────────────────────────────────
     /// <summary>
     /// User-placed preset config files live here.
     /// Place reshade.ini here to enable the 📋 INI button on the ReShade row.
     /// </summary>
-    public static readonly string InisDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "inis");
+    public static readonly string InisDir = RhiPaths.Combine("inis");
 
     public static string RsIniPath => Path.Combine(InisDir, "reshade.ini");
     public static string RsVulkanIniPath => Path.Combine(InisDir, "reshade.vulkan.ini");
@@ -209,7 +239,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled reshade.ini if the user doesn't already have one
         if (!File.Exists(RsIniPath))
         {
-            var bundled = Path.Combine(AppContext.BaseDirectory, "ReShade.ini");
+            var bundled = AppPaths.InExeDir("ReShade.ini");
             if (File.Exists(bundled))
             {
                 try
@@ -227,7 +257,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled reshade.vulkan.ini if the user doesn't already have one
         if (!File.Exists(RsVulkanIniPath))
         {
-            var bundledVulkan = Path.Combine(AppContext.BaseDirectory, "reshade.vulkan.ini");
+            var bundledVulkan = AppPaths.InExeDir("reshade.vulkan.ini");
             if (File.Exists(bundledVulkan))
             {
                 try
@@ -245,7 +275,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled reshade.rdr2.ini if the user doesn't already have one
         if (!File.Exists(RsRdr2IniPath))
         {
-            var bundledRdr2 = Path.Combine(AppContext.BaseDirectory, "reshade.rdr2.ini");
+            var bundledRdr2 = AppPaths.InExeDir("reshade.rdr2.ini");
             if (File.Exists(bundledRdr2))
             {
                 try
@@ -263,7 +293,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled relimiter.ini if the user doesn't already have one
         if (!File.Exists(UlIniPath))
         {
-            var bundledUl = Path.Combine(AppContext.BaseDirectory, "relimiter.ini");
+            var bundledUl = AppPaths.InExeDir("relimiter.ini");
             if (File.Exists(bundledUl))
             {
                 try
@@ -281,7 +311,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled DisplayCommander.ini if the user doesn't already have one
         if (!File.Exists(DcIniPath))
         {
-            var bundledDc = Path.Combine(AppContext.BaseDirectory, "DisplayCommander.ini");
+            var bundledDc = AppPaths.InExeDir("DisplayCommander.ini");
             if (File.Exists(bundledDc))
             {
                 try
@@ -299,7 +329,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         // Seed bundled dxvk.conf if the user doesn't already have one
         if (!File.Exists(DxvkConfPath))
         {
-            var bundledDxvk = Path.Combine(AppContext.BaseDirectory, "dxvk.conf");
+            var bundledDxvk = AppPaths.InExeDir("dxvk.conf");
             if (File.Exists(bundledDxvk))
             {
                 try
@@ -445,11 +475,12 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
 
         Directory.CreateDirectory(destDir);
 
-        var url = $"https://reshade.me/downloads/ReShade_Setup_{version}_Addon.exe";
-        progress?.Report(($"Downloading ReShade {version}...", 10));
+        // "6.3.3 (No Addons)" downloads the installer without add-on support into its own folder
+        var url = LegacyDownloadUrl(version);
+        progress?.Report((L("Downloading ReShade {0}...", version), 10));
         CrashReporter.Log($"[AuxInstallService.DownloadLegacyReShadeAsync] Downloading {url}");
 
-        var tempExe = Path.Combine(destDir, $"ReShade_Setup_{version}_Addon.exe");
+        var tempExe = Path.Combine(destDir, "ReShade_Setup.exe");
         try
         {
             using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
@@ -459,10 +490,10 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
             using (var fileStream = File.Create(tempExe))
                 await netStream.CopyToAsync(fileStream);
 
-            progress?.Report(($"Extracting ReShade {version}...", 60));
+            progress?.Report((L("Extracting ReShade {0}...", version), 60));
 
             // Extract using bundled 7z.exe (same as ReShadeUpdateService)
-            var sevenZipPath = Path.Combine(AppContext.BaseDirectory, "7z.exe");
+            var sevenZipPath = AppPaths.Bundled7Zip;
             var psi = new ProcessStartInfo
             {
                 FileName = sevenZipPath,
@@ -494,7 +525,7 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
                 return false;
             }
 
-            progress?.Report(($"ReShade {version} ready!", 100));
+            progress?.Report((L("ReShade {0} ready!", version), 100));
             CrashReporter.Log($"[AuxInstallService.DownloadLegacyReShadeAsync] v{version} staged successfully");
             return true;
         }
@@ -505,7 +536,141 @@ public partial class AuxInstallService : IAuxInstallService, IAuxFileService
         }
         finally
         {
-            if (File.Exists(tempExe)) try { File.Delete(tempExe); } catch { }
+            if (File.Exists(tempExe)) try { File.Delete(tempExe); } catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.DownloadLegacyReShadeAsync] Failed to delete temp file '{tempExe}' — {ex.Message}"); }
+        }
+    }
+
+    // ── Sentinel backup / restore ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// Prepares a deploy target using the sentinel pattern before the caller overwrites it.
+    /// Three cases:
+    ///   1. File exists, no .original  → File.Move to .original (real backup of game's file)
+    ///   2. File exists, .original exists → no-op (backup already captured; never replace a real .original with a sentinel)
+    ///   3. File does NOT exist → write a 0-byte .original sentinel so uninstall knows RHI placed the file from scratch
+    /// Throws <see cref="IOException"/> when the game's own file is still there and couldn't be moved to .original
+    /// (briefly locked, e.g. by antivirus): overwriting it then would lose it for good, so the caller's copy must not run.
+    /// A failed 0-byte sentinel is only logged (nothing of the game's is lost).
+    /// </summary>
+    public static void SentinelBackup(string destPath)
+    {
+        var backup = destPath + ".original";
+        try
+        {
+            if (File.Exists(destPath))
+            {
+                // Real file present — back it up unless already done
+                if (!File.Exists(backup))
+                {
+                    File.Move(destPath, backup);
+                    CrashReporter.Log($"[SentinelBackup] Backed up original: {Path.GetFileName(destPath)}");
+                }
+                // else: backup already exists — leave it untouched
+            }
+            else
+            {
+                // File absent — write 0-byte sentinel so uninstall knows to clean up
+                if (!File.Exists(backup))
+                {
+                    File.WriteAllBytes(backup, Array.Empty<byte>());
+                    CrashReporter.Log($"[SentinelBackup] Wrote sentinel for: {Path.GetFileName(destPath)}");
+                }
+                // else: some backup already exists — never overwrite it
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[SentinelBackup] Failed for '{Path.GetFileName(destPath)}' — {ex.Message}");
+            if (File.Exists(destPath) && !File.Exists(backup))
+                throw new IOException($"Couldn't back up the game's {Path.GetFileName(destPath)} before replacing it, so it was left unchanged ({ex.Message})", ex);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="SentinelBackup"/> for a target that may already hold RHI's own copy of the component
+    /// (an update or reinstall). When <paramref name="existingIsRhiCopy"/> is true and there is no
+    /// <c>.original</c> (installs from before RHI wrote sentinels, or a deleted sentinel), the file there is
+    /// the mod itself, not the game's: a 0-byte sentinel is written instead of saving it as the "original",
+    /// which uninstall would put back (leaving the mod in the game). Otherwise the same as SentinelBackup.
+    /// </summary>
+    public static void SentinelBackupReplacingOwn(string destPath, bool existingIsRhiCopy)
+    {
+        var backup = destPath + ".original";
+        if (existingIsRhiCopy && File.Exists(destPath) && !File.Exists(backup))
+        {
+            try
+            {
+                File.WriteAllBytes(backup, Array.Empty<byte>());
+                CrashReporter.Log($"[AuxInstallService.SentinelBackupReplacingOwn] '{Path.GetFileName(destPath)}' is RHI's own copy with no sentinel — wrote one instead of a backup");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                CrashReporter.Log($"[AuxInstallService.SentinelBackupReplacingOwn] Failed for '{Path.GetFileName(destPath)}' — {ex.Message}");
+            }
+            return;
+        }
+        SentinelBackup(destPath);
+    }
+
+    /// <summary>
+    /// True when both files exist and have the same non-empty version-info ProductName
+    /// (identifies a mod's DLL against its staged copy across versions).
+    /// </summary>
+    public static bool SameProductName(string path, string referencePath)
+    {
+        try
+        {
+            if (!File.Exists(path) || !File.Exists(referencePath)) return false;
+            var a = FileVersionInfo.GetVersionInfo(path).ProductName?.Trim();
+            var b = FileVersionInfo.GetVersionInfo(referencePath).ProductName?.Trim();
+            return !string.IsNullOrEmpty(a) && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[AuxInstallService.SameProductName] Could not read '{path}' — {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Restores a file using the sentinel pattern after the deploy file has been deleted.
+    /// Three cases:
+    ///   No .original           → not ours; leave dest untouched
+    ///   .original is 0-byte    → sentinel; delete both dest (if present) and sentinel
+    ///   .original is non-zero  → real backup; delete dest (if present) and restore backup
+    /// </summary>
+    public static void SentinelRestore(string filePath)
+    {
+        var backup = filePath + ".original";
+        if (!File.Exists(backup)) return; // not placed by RHI — leave untouched
+
+        try
+        {
+            if (new FileInfo(backup).Length == 0)
+            {
+                // Sentinel — RHI placed this file; game had nothing → delete both
+                try { if (File.Exists(filePath)) File.Delete(filePath); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Keep the sentinel: it is what marks the file as RHI's. Deleting it anyway (as before)
+                    // left RHI's file behind looking like the game's own, so nothing would remove it later.
+                    CrashReporter.Log($"[AuxInstallService.SentinelRestore] Failed to delete '{Path.GetFileName(filePath)}' (is the game running?) — sentinel kept — {ex.Message}");
+                    return;
+                }
+                File.Delete(backup);
+                CrashReporter.Log($"[SentinelRestore] Cleaned up sentinel-placed file: {Path.GetFileName(filePath)}");
+            }
+            else
+            {
+                // Real backup — restore game's original
+                try { if (File.Exists(filePath)) File.Delete(filePath); } catch (Exception ex) { CrashReporter.Log($"[AuxInstallService.SentinelRestore] Failed to delete '{Path.GetFileName(filePath)}' before restore — {ex.Message}"); }
+                File.Move(backup, filePath);
+                CrashReporter.Log($"[SentinelRestore] Restored original: {Path.GetFileName(filePath)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[SentinelRestore] Failed for '{Path.GetFileName(filePath)}' — {ex.Message}");
         }
     }
 

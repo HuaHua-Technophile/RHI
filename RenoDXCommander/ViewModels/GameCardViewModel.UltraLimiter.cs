@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -12,11 +13,10 @@ public partial class GameCardViewModel
     public string UlStatusDot => UlStatus == GameStatus.UpdateAvailable ? "🟢"
         : UlStatus == GameStatus.Installed ? "🟢" : "⚪";
 
-    public string UlActionLabel => UlIsInstalling ? "Installing..."
-        : (!IsRsInstalled && !ExcludeFromUpdateAllReShade) ? "⚠  ReShade required"
-        : UlStatus == GameStatus.UpdateAvailable ? "⬆  Update ReLimiter"
-        : UlStatus == GameStatus.Installed ? "↺  Reinstall ReLimiter"
-        : "⬇  Install ReLimiter";
+    public string UlActionLabel => UlIsInstalling ? L("Installing...")
+        : UlStatus == GameStatus.UpdateAvailable ? L("⬆  Update ReLimiter")
+        : UlStatus == GameStatus.Installed ? L("↺  Reinstall ReLimiter")
+        : L("⬇  Install ReLimiter");
 
     public string UlBtnBackground  => UlStatus == GameStatus.UpdateAvailable ? "#201838" : "#182840";
     public string UlBtnForeground  => UlStatus == GameStatus.UpdateAvailable ? "#B898E8" : "#7AACDD";
@@ -26,33 +26,36 @@ public partial class GameCardViewModel
     public Visibility UlMessageVisibility  => string.IsNullOrEmpty(UlActionMessage) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility UlDeleteVisibility   => UlStatus == GameStatus.Installed || UlStatus == GameStatus.UpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
 
-    public string UlStatusText => UlIsInstalling ? "Installing…"
-        : UlStatus == GameStatus.UpdateAvailable ? "Update"
-        : UlStatus == GameStatus.Installed ? (UlInstalledVersion ?? "Installed")
-        : "Ready";
+    public string UlStatusText => UlIsInstalling ? N("Installing…")
+        : UlStatus == GameStatus.UpdateAvailable ? N("Update")
+        : UlStatus == GameStatus.Installed ? (UlInstalledVersion ?? N("Installed"))
+        : N("Ready");
     public string UlStatusColor => UlIsInstalling ? "#D4A856"
         : UlStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : UlStatus == GameStatus.Installed ? "#5ECB7D"
         : "#A0AABB";
     public string UlShortAction => UlIsInstalling ? "…"
-        : UlStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-        : UlStatus == GameStatus.Installed ? "↺ Reinstall"
-        : "⬇ Install";
+        : UlStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : UlStatus == GameStatus.Installed ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     public bool IsUlNotInstalling => !UlIsInstalling;
     public bool IsUlInstalled => UlStatus == GameStatus.Installed || UlStatus == GameStatus.UpdateAvailable;
 
+    // Cached INI existence (populated by RefreshBackupState, called from background threads)
+    private bool _ulIniExists;
+
     /// <summary>True when relimiter.ini is present in the inis folder — enables the 📋 button.</summary>
-    public bool UlIniExists => File.Exists(Services.AuxInstallService.UlIniPath);
+    public bool UlIniExists => _ulIniExists;
 
     // ── Card grid properties ──────────────────────────────────────────────────────
     public string CardUlStatusDot => UlIsInstalling ? "#2196F3"
         : UlStatus == GameStatus.UpdateAvailable ? "#4CAF50"
         : UlStatus == GameStatus.Installed ? "#4CAF50" : "#5A6880";
-    public bool CardUlInstallEnabled => !UlIsInstalling && (IsRsInstalled || ExcludeFromUpdateAllReShade);
+    public bool CardUlInstallEnabled => !UlIsInstalling;
 
-    /// <summary>UL install button disabled when installing, when DC is installed (mutual exclusion), when normal ReShade is active, or when ReShade is not installed.</summary>
-    public bool UlInstallEnabled => !UlIsInstalling && !IsDcInstalled && !UseNormalReShade && (IsRsInstalled || ExcludeFromUpdateAllReShade);
+    /// <summary>UL install button disabled when installing, when DC is installed (mutual exclusion), or when normal ReShade is active.</summary>
+    public bool UlInstallEnabled => !UlIsInstalling && !IsDcInstalled && !UseNormalReShade;
 
     /// <summary>
     /// ReLimiter row is always visible (available in both standard and Luma modes).

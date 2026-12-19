@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
@@ -17,7 +18,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     private const string DlssdDllName = "nvngx_dlssd.dll";
     private const string DlssgDllName = "nvngx_dlssg.dll";
     private const string DlssnrDllName = "nvngx_dlssnr.dll";
-    private const string StreamlineIndicator = "sl.interposer.dll";
+    private const string StreamlineIndicator = "sl.common.dll";
     private const string BackupExtension = ".original";
 
     /// <summary>Known Streamline DLL filenames.</summary>
@@ -38,8 +39,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
     // ── Staging directories ───────────────────────────────────────────────────
 
-    private static readonly string BaseStagingDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RHI");
+    private static readonly string BaseStagingDir = RhiPaths.DataDir;
 
     private static readonly string DlssCacheDir = Path.Combine(BaseStagingDir, "DLSS");
     private static readonly string DlssdCacheDir = Path.Combine(BaseStagingDir, "DLSS-D");
@@ -48,7 +48,6 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     private static readonly string StreamlineCacheDir = Path.Combine(BaseStagingDir, "Streamline");
     private static readonly string DlssCustomDir = Path.Combine(BaseStagingDir, "Custom", "DLSS");
     private static readonly string StreamlineCustomDir = Path.Combine(BaseStagingDir, "Custom", "Streamline");
-    private static readonly string CustomBaseDir = Path.Combine(BaseStagingDir, "Custom");
 
     /// <summary>AppData backup root for game-original Streamline DLLs — one subfolder per game name.</summary>
     internal static readonly string StreamlineBackupsDir = Path.Combine(BaseStagingDir, "StreamlineBackups");
@@ -63,7 +62,6 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     // ── Dependencies ──────────────────────────────────────────────────────────
 
     private readonly HttpClient _http;
-    private readonly GitHubETagCache _etagCache;
 
     // ── State ─────────────────────────────────────────────────────────────────
 
@@ -86,10 +84,9 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         return entries.Select(e => FormatVersion(e.Version)).ToList().AsReadOnly();
     }
 
-    public DlssStreamlineService(HttpClient http, GitHubETagCache etagCache)
+    public DlssStreamlineService(HttpClient http)
     {
         _http = http;
-        _etagCache = etagCache;
 
         // Try load cached manifest synchronously for immediate availability
         LoadCachedManifest();
@@ -98,14 +95,13 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         MigrateCustomFolders();
 
         // Ensure custom folders exist so users can drop files in
-        try { Directory.CreateDirectory(DlssCustomDir); } catch { }
-        try { Directory.CreateDirectory(StreamlineCustomDir); } catch { }
-        try { Directory.CreateDirectory(RsCustomDir); } catch { }
+        try { Directory.CreateDirectory(DlssCustomDir); } catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.ctor] Failed to create DLSS custom folder — {ex.Message}"); }
+        try { Directory.CreateDirectory(StreamlineCustomDir); } catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.ctor] Failed to create Streamline custom folder — {ex.Message}"); }
+        try { Directory.CreateDirectory(RsCustomDir); } catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.ctor] Failed to create ReShade custom folder — {ex.Message}"); }
     }
 
     /// <summary>Custom ReShade folder path — exposed for AuxInstallService.</summary>
-    public static string RsCustomDir => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RHI", "Custom", "ReShade");
+    public static string RsCustomDir => RhiPaths.Combine("Custom", "ReShade");
 
     /// <summary>
     /// One-time migration: moves files from old DLSS-Custom/Streamline-Custom to Custom\DLSS and Custom\Streamline.
@@ -134,7 +130,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         if (files.Length == 0)
         {
             // Empty old folder — just delete it
-            try { Directory.Delete(oldPath, false); } catch { }
+            try { Directory.Delete(oldPath, false); } catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.MigrateFolder] Failed to delete empty folder '{oldPath}' — {ex.Message}"); }
             return;
         }
 
@@ -154,7 +150,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             if (Directory.GetFiles(oldPath).Length == 0 && Directory.GetDirectories(oldPath).Length == 0)
                 Directory.Delete(oldPath, false);
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.MigrateFolder] Failed to delete old folder '{oldPath}' — {ex.Message}"); }
     }
 
     // ── Manifest fetching ─────────────────────────────────────────────────────
@@ -166,10 +162,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             var json = await _http.GetStringAsync(DlssManifestUrl).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(json))
             {
-                var manifest = JsonSerializer.Deserialize<DlssManifestData>(json, new JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true
-                });
+                var manifest = JsonSerializer.Deserialize<DlssManifestData>(json, s_caseInsensitiveJson);
 
                 if (manifest != null)
                 {
@@ -207,10 +200,7 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             if (File.Exists(ManifestCachePath))
             {
                 var json = File.ReadAllText(ManifestCachePath);
-                _manifest = JsonSerializer.Deserialize<DlssManifestData>(json, new JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true
-                });
+                _manifest = JsonSerializer.Deserialize<DlssManifestData>(json, s_caseInsensitiveJson);
                 CrashReporter.Log($"[DlssStreamlineService.LoadCachedManifest] Loaded from cache");
             }
         }
@@ -224,8 +214,8 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
     /// <summary>
     /// Returns the path of the sl.*.dll with the highest file version in the given folder,
-    /// excluding sl.interposer.dll (which may be absent in some Streamline builds).
-    /// Used as the version source when sl.interposer.dll is not present.
+    /// excluding sl.common.dll (which is the primary version source).
+    /// Used as the version source when sl.common.dll is not present.
     /// </summary>
     private string? GetHighestVersionedSlDll(string folder)
     {
@@ -288,12 +278,35 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
     public bool HasBackup(string dllPath) => File.Exists(dllPath + BackupExtension);
 
-    public string? GetNewestDlssVersion() => _manifest?.Dlss?.FirstOrDefault()?.Version;
-
     // ── DLSS scan skip cache ──────────────────────────────────────────────────
+
+    private static readonly JsonSerializerOptions s_indentedJson = new() { WriteIndented = true };
+    internal static readonly JsonSerializerOptions s_caseInsensitiveJson = new() { PropertyNameCaseInsensitive = true };
+
+    private int _scanBatchDepth;
+    private volatile bool _scanSkipCacheDirty;
+    private volatile bool _trustedPathCacheDirty;
+
+    public void BeginScanBatch() => Interlocked.Increment(ref _scanBatchDepth);
+
+    public void EndScanBatch()
+    {
+        if (Interlocked.Decrement(ref _scanBatchDepth) > 0) return;
+        if (_scanSkipCacheDirty)
+        {
+            _scanSkipCacheDirty = false;
+            SaveScanCacheCore();
+        }
+        if (_trustedPathCacheDirty)
+        {
+            _trustedPathCacheDirty = false;
+            SaveTrustedCacheCore();
+        }
+    }
 
     private static readonly string ScanSkipCachePath = Path.Combine(BaseStagingDir, "dlss_scan_cache.json");
     private Dictionary<string, int>? _scanSkipCache;
+    private static readonly object _scanSkipCacheLock = new();
     private const int SkipThreshold = 3;
 
     /// <summary>
@@ -301,8 +314,11 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     /// </summary>
     public bool ShouldSkipScan(string gameName)
     {
-        EnsureScanCacheLoaded();
-        return _scanSkipCache!.TryGetValue(gameName, out var count) && count >= SkipThreshold;
+        lock (_scanSkipCacheLock)
+        {
+            EnsureScanCacheLoaded_Unlocked();
+            return _scanSkipCache!.TryGetValue(gameName, out var count) && count >= SkipThreshold;
+        }
     }
 
     /// <summary>
@@ -310,9 +326,12 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     /// </summary>
     public void RecordNoDlssFound(string gameName)
     {
-        EnsureScanCacheLoaded();
-        _scanSkipCache!.TryGetValue(gameName, out var count);
-        _scanSkipCache[gameName] = count + 1;
+        lock (_scanSkipCacheLock)
+        {
+            EnsureScanCacheLoaded_Unlocked();
+            _scanSkipCache!.TryGetValue(gameName, out var count);
+            _scanSkipCache[gameName] = count + 1;
+        }
         SaveScanCache();
     }
 
@@ -321,8 +340,13 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     /// </summary>
     public void RecordDlssFound(string gameName)
     {
-        EnsureScanCacheLoaded();
-        if (_scanSkipCache!.Remove(gameName))
+        bool removed;
+        lock (_scanSkipCacheLock)
+        {
+            EnsureScanCacheLoaded_Unlocked();
+            removed = _scanSkipCache!.Remove(gameName);
+        }
+        if (removed)
             SaveScanCache();
     }
 
@@ -335,16 +359,26 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     /// </summary>
     public void RecheckSkipList(IReadOnlyList<DetectedGame> games)
     {
-        EnsureScanCacheLoaded();
-        CrashReporter.Log($"[DlssStreamlineService.RecheckSkipList] Starting recheck, skip cache has {_scanSkipCache!.Count} entries");
-        if (_scanSkipCache!.Count == 0) return;
+        int cacheCount;
+        lock (_scanSkipCacheLock)
+        {
+            EnsureScanCacheLoaded_Unlocked();
+            cacheCount = _scanSkipCache!.Count;
+        }
+        CrashReporter.Log($"[DlssStreamlineService.RecheckSkipList] Starting recheck, skip cache has {cacheCount} entries");
+        if (cacheCount == 0) return;
 
-        var toRemove = new List<string>();
+        var candidates = new List<DetectedGame>();
         foreach (var game in games)
         {
             if (!ShouldSkipScan(game.Name)) continue;
             if (string.IsNullOrEmpty(game.InstallPath) || !Directory.Exists(game.InstallPath)) continue;
+            candidates.Add(game);
+        }
 
+        var toRemove = new ConcurrentBag<string>();
+        Parallel.ForEach(candidates, new ParallelOptions { MaxDegreeOfParallelism = 4 }, game =>
+        {
             try
             {
                 var result = Detect(game.InstallPath);
@@ -358,12 +392,15 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             {
                 CrashReporter.Log($"[DlssStreamlineService.RecheckSkipList] '{game.Name}' scan failed — {ex.Message}");
             }
-        }
+        });
 
-        if (toRemove.Count > 0)
+        if (!toRemove.IsEmpty)
         {
-            foreach (var name in toRemove)
-                _scanSkipCache!.Remove(name);
+            lock (_scanSkipCacheLock)
+            {
+                foreach (var name in toRemove)
+                    _scanSkipCache!.Remove(name);
+            }
             SaveScanCache();
             CrashReporter.Log($"[DlssStreamlineService.RecheckSkipList] Removed {toRemove.Count} game(s) from skip cache");
         }
@@ -384,35 +421,48 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     public void ClearScanCaches()
     {
         // Clear the scan skip cache entirely — reinstalled games may now have DLSS
-        EnsureScanCacheLoaded();
-        if (_scanSkipCache!.Count > 0)
+        bool hadEntries;
+        lock (_scanSkipCacheLock)
         {
-            CrashReporter.Log($"[DlssStreamlineService.ClearScanCaches] Clearing scan skip cache ({_scanSkipCache.Count} entries)");
-            _scanSkipCache.Clear();
-            SaveScanCache();
+            EnsureScanCacheLoaded_Unlocked();
+            hadEntries = _scanSkipCache!.Count > 0;
+            if (hadEntries)
+            {
+                CrashReporter.Log($"[DlssStreamlineService.ClearScanCaches] Clearing scan skip cache ({_scanSkipCache.Count} entries)");
+                _scanSkipCache.Clear();
+            }
         }
+        if (hadEntries)
+            SaveScanCache();
 
         // Invalidate trusted entries that are:
         // - Partial (any required path is null) — new DLLs may have appeared
         // - Outdated (cache version < current) — new DLL types were added since entry was created
         EnsureTrustedCacheLoaded();
-        var toRemove = _trustedPathCache!
-            .Where(kvp => kvp.Value.DlssPath == null || kvp.Value.DlssdPath == null
-                       || kvp.Value.DlssgPath == null || kvp.Value.StreamlineFolder == null
-                       || kvp.Value.CacheVersion < CurrentTrustedCacheVersion)
-            .Select(kvp => kvp.Key)
-            .ToList();
+        List<string> toRemove;
+        lock (_trustedLock)
+        {
+            toRemove = _trustedPathCache!
+                .Where(kvp => kvp.Value.DlssPath == null || kvp.Value.DlssdPath == null
+                           || kvp.Value.DlssgPath == null || kvp.Value.StreamlineFolder == null
+                           || kvp.Value.CacheVersion < CurrentTrustedCacheVersion)
+                .Select(kvp => kvp.Key)
+                .ToList();
+            foreach (var key in toRemove)
+                _trustedPathCache!.Remove(key);
+        }
 
         if (toRemove.Count > 0)
         {
-            foreach (var key in toRemove)
-                _trustedPathCache!.Remove(key);
             SaveTrustedCache();
             CrashReporter.Log($"[DlssStreamlineService.ClearScanCaches] Invalidated {toRemove.Count} partial/outdated trusted entries for re-scan");
         }
     }
 
-    private void EnsureScanCacheLoaded()
+    /// <summary>
+    /// Must be called while holding _scanSkipCacheLock.
+    /// </summary>
+    private void EnsureScanCacheLoaded_Unlocked()
     {
         if (_scanSkipCache != null) return;
         try
@@ -436,13 +486,26 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
     private void SaveScanCache()
     {
+        if (Volatile.Read(ref _scanBatchDepth) > 0)
+        {
+            _scanSkipCacheDirty = true;
+            return;
+        }
+        SaveScanCacheCore();
+    }
+
+    private void SaveScanCacheCore()
+    {
         lock (_cacheSaveLock)
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(ScanSkipCachePath)!);
-                var json = JsonSerializer.Serialize(_scanSkipCache, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(ScanSkipCachePath, json);
+                // Serialise under the cache's own lock: other threads change it during the parallel scan
+                string json;
+                lock (_scanSkipCacheLock)
+                    json = JsonSerializer.Serialize(_scanSkipCache, s_indentedJson);
+                FileHelper.WriteAllTextAtomic(ScanSkipCachePath, json, "DlssStreamlineService.SaveScanCache");
             }
             catch (Exception ex)
             {
@@ -455,22 +518,43 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
     private static readonly string TrustedPathCachePath = Path.Combine(BaseStagingDir, "dlss_trusted_paths.json");
     private Dictionary<string, TrustedPathEntry>? _trustedPathCache;
+    /// <summary>Guards every read and write of _trustedPathCache and its entries (BuildCards uses it from many
+    /// threads). Never held during file reads or writes, or the parallel scan would run one game at a time.</summary>
+    private readonly object _trustedLock = new();
 
     /// <summary>
     /// Attempts a fast detection using trusted cached paths. Returns a valid result if all
     /// cached paths still exist and are within the game's install path, or null if a full scan is needed.
     /// </summary>
-    public DlssDetectionResult? TryFastDetect(string gameName, string installPath)
+    public DlssDetectionResult? TryFastDetect(string gameName, string installPath, bool anyConfirmCount = false)
     {
         EnsureTrustedCacheLoaded();
-        if (!_trustedPathCache!.TryGetValue(gameName, out var entry) || entry.ConfirmCount < SkipThreshold)
-            return null;
+        TrustedPathEntry entry;
+        lock (_trustedLock)
+        {
+            if (!_trustedPathCache!.TryGetValue(gameName, out var live) || (!anyConfirmCount && live.ConfirmCount < SkipThreshold))
+                return null;
+            entry = live.Clone(); // a copy: the file checks below run outside the lock
+        }
 
         // Validate cached paths are inside the game's install tree (not a sibling game)
         var searchRoot = ResolveSearchRoot(installPath);
         if (!PathsAreWithin(entry, searchRoot))
         {
             CrashReporter.Log($"[DlssStreamlineService.TryFastDetect] Cached paths for '{gameName}' are outside install path — invalidating");
+            InvalidateTrustedPath(gameName);
+            return null;
+        }
+
+        // A cached path that is now one of RTX Encore's NVIDIA files (games without DLSS) isn't the game's:
+        // full scan, which skips them
+        var encoreMarkers = new Dictionary<string, List<RtxEncoreNvidiaMarker.Entry>>(StringComparer.OrdinalIgnoreCase);
+        if ((entry.DlssPath != null && RtxEncoreNvidiaMarker.IsOwnedFile(entry.DlssPath, encoreMarkers))
+            || (entry.DlssgPath != null && RtxEncoreNvidiaMarker.IsOwnedFile(entry.DlssgPath, encoreMarkers))
+            || (entry.StreamlineFolder != null
+                && RtxEncoreNvidiaMarker.IsOwnedFile(Path.Combine(entry.StreamlineFolder, StreamlineIndicator), encoreMarkers)))
+        {
+            CrashReporter.Log($"[DlssStreamlineService.TryFastDetect] Cached paths for '{gameName}' include RTX Encore's NVIDIA files — rescanning");
             InvalidateTrustedPath(gameName);
             return null;
         }
@@ -496,13 +580,13 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         }
         if (entry.DlssnrPath != null)
         {
-            if (File.Exists(entry.DlssnrPath)) { result.DlssnrPath = entry.DlssnrPath; result.DlssnrVersion = GetFileVersion(entry.DlssnrPath); anyValid = true; }
+            if (File.Exists(entry.DlssnrPath)) { result.DlssnrPath = entry.DlssnrPath; result.DlssnrVersion = GetFileVersion(DlssNrCostScalerService.ResolveRealNrDllPath(entry.DlssnrPath)); anyValid = true; } // real DLL behind an NR Cost Scaler proxy
             else { InvalidateTrustedPath(gameName); return null; }
         }
         if (entry.StreamlineFolder != null)
         {
-            var interposerPath = Path.Combine(entry.StreamlineFolder, StreamlineIndicator);
-            var versionSourcePath = File.Exists(interposerPath) ? interposerPath
+            var commonPath = Path.Combine(entry.StreamlineFolder, StreamlineIndicator);
+            var versionSourcePath = File.Exists(commonPath) ? commonPath
                 : GetHighestVersionedSlDll(entry.StreamlineFolder);
 
             if (versionSourcePath != null)
@@ -557,12 +641,28 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         }
         if (result.StreamlineInterposerPath != null && entry.OriginalStreamlineVersion == null)
         {
-            var backup = result.StreamlineInterposerPath + ".original";
-            result.OriginalStreamlineVersion = File.Exists(backup) ? GetFileVersion(backup) : result.StreamlineVersion;
+            var inGameBackup = result.StreamlineInterposerPath + ".original";
+            result.OriginalStreamlineVersion = File.Exists(inGameBackup)
+                ? GetFileVersion(inGameBackup)
+                : result.StreamlineVersion;
             entry.OriginalStreamlineVersion = result.OriginalStreamlineVersion;
             needsSave = true;
         }
-        if (needsSave) SaveTrustedCache();
+        if (needsSave)
+        {
+            lock (_trustedLock)
+            {
+                if (_trustedPathCache!.TryGetValue(gameName, out var live))
+                {
+                    live.OriginalDlssVersion ??= entry.OriginalDlssVersion;
+                    live.OriginalDlssdVersion ??= entry.OriginalDlssdVersion;
+                    live.OriginalDlssgVersion ??= entry.OriginalDlssgVersion;
+                    live.OriginalDlssnrVersion ??= entry.OriginalDlssnrVersion;
+                    live.OriginalStreamlineVersion ??= entry.OriginalStreamlineVersion;
+                }
+            }
+            SaveTrustedCache();
+        }
 
         return anyValid ? result : null;
     }
@@ -573,45 +673,48 @@ public partial class DlssStreamlineService : IDlssStreamlineService
     public void RecordTrustedPath(string gameName, DlssDetectionResult detection)
     {
         EnsureTrustedCacheLoaded();
-        if (_trustedPathCache!.TryGetValue(gameName, out var existing))
+        lock (_trustedLock)
         {
-            if (string.Equals(existing.DlssPath, detection.DlssPath, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(existing.DlssdPath, detection.DlssdPath, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(existing.DlssgPath, detection.DlssgPath, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(existing.DlssnrPath, detection.DlssnrPath, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(existing.StreamlineFolder, detection.StreamlineFolder, StringComparison.OrdinalIgnoreCase))
-                existing.ConfirmCount++;
+            if (_trustedPathCache!.TryGetValue(gameName, out var existing))
+            {
+                if (string.Equals(existing.DlssPath, detection.DlssPath, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.DlssdPath, detection.DlssdPath, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.DlssgPath, detection.DlssgPath, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.DlssnrPath, detection.DlssnrPath, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(existing.StreamlineFolder, detection.StreamlineFolder, StringComparison.OrdinalIgnoreCase))
+                    existing.ConfirmCount++;
+                else
+                {
+                    existing.DlssPath = detection.DlssPath; existing.DlssdPath = detection.DlssdPath;
+                    existing.DlssgPath = detection.DlssgPath; existing.DlssnrPath = detection.DlssnrPath;
+                    existing.StreamlineFolder = detection.StreamlineFolder;
+                    existing.ConfirmCount = 1;
+                }
+                // Always keep CacheVersion current so future version bumps don't force unnecessary rescans
+                existing.CacheVersion = CurrentTrustedCacheVersion;
+                // Update original versions (keep existing if already set, overwrite if detection has them)
+                existing.OriginalDlssVersion ??= detection.OriginalDlssVersion;
+                existing.OriginalDlssdVersion ??= detection.OriginalDlssdVersion;
+                existing.OriginalDlssgVersion ??= detection.OriginalDlssgVersion;
+                existing.OriginalDlssnrVersion ??= detection.OriginalDlssnrVersion;
+                existing.OriginalStreamlineVersion ??= detection.OriginalStreamlineVersion;
+            }
             else
             {
-                existing.DlssPath = detection.DlssPath; existing.DlssdPath = detection.DlssdPath;
-                existing.DlssgPath = detection.DlssgPath; existing.DlssnrPath = detection.DlssnrPath;
-                existing.StreamlineFolder = detection.StreamlineFolder;
-                existing.ConfirmCount = 1;
+                _trustedPathCache[gameName] = new TrustedPathEntry
+                {
+                    DlssPath = detection.DlssPath, DlssdPath = detection.DlssdPath,
+                    DlssgPath = detection.DlssgPath, DlssnrPath = detection.DlssnrPath,
+                    StreamlineFolder = detection.StreamlineFolder,
+                    ConfirmCount = 1,
+                    CacheVersion = CurrentTrustedCacheVersion,
+                    OriginalDlssVersion = detection.OriginalDlssVersion,
+                    OriginalDlssdVersion = detection.OriginalDlssdVersion,
+                    OriginalDlssgVersion = detection.OriginalDlssgVersion,
+                    OriginalDlssnrVersion = detection.OriginalDlssnrVersion,
+                    OriginalStreamlineVersion = detection.OriginalStreamlineVersion,
+                };
             }
-            // Always keep CacheVersion current so future version bumps don't force unnecessary rescans
-            existing.CacheVersion = CurrentTrustedCacheVersion;
-            // Update original versions (keep existing if already set, overwrite if detection has them)
-            existing.OriginalDlssVersion ??= detection.OriginalDlssVersion;
-            existing.OriginalDlssdVersion ??= detection.OriginalDlssdVersion;
-            existing.OriginalDlssgVersion ??= detection.OriginalDlssgVersion;
-            existing.OriginalDlssnrVersion ??= detection.OriginalDlssnrVersion;
-            existing.OriginalStreamlineVersion ??= detection.OriginalStreamlineVersion;
-        }
-        else
-        {
-            _trustedPathCache[gameName] = new TrustedPathEntry
-            {
-                DlssPath = detection.DlssPath, DlssdPath = detection.DlssdPath,
-                DlssgPath = detection.DlssgPath, DlssnrPath = detection.DlssnrPath,
-                StreamlineFolder = detection.StreamlineFolder,
-                ConfirmCount = 1,
-                CacheVersion = CurrentTrustedCacheVersion,
-                OriginalDlssVersion = detection.OriginalDlssVersion,
-                OriginalDlssdVersion = detection.OriginalDlssdVersion,
-                OriginalDlssgVersion = detection.OriginalDlssgVersion,
-                OriginalDlssnrVersion = detection.OriginalDlssnrVersion,
-                OriginalStreamlineVersion = detection.OriginalStreamlineVersion,
-            };
         }
         SaveTrustedCache();
     }
@@ -627,6 +730,12 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         var dlssgPath = entry.DlssgPath?.Replace('/', '\\');
         var dlssnrPath = entry.DlssnrPath?.Replace('/', '\\');
         var streamlineFolder = entry.StreamlineFolder?.Replace('/', '\\');
+
+        // Cached before RHI skipped mod-owned folders (HSF_streamline): scan again
+        if (DlssStreamlineService.IsInModOwnedFolder(dlssPath) || DlssStreamlineService.IsInModOwnedFolder(dlssdPath)
+            || DlssStreamlineService.IsInModOwnedFolder(dlssgPath) || DlssStreamlineService.IsInModOwnedFolder(dlssnrPath)
+            || DlssStreamlineService.IsInModOwnedFolder(streamlineFolder))
+            return false;
 
         if (dlssPath != null && !dlssPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
             return false;
@@ -645,39 +754,78 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         return true;
     }
 
+    /// <summary>
+    /// Forgets everything RHI remembers about one game's DLSS files (its "no DLSS" count and its trusted paths),
+    /// so the next card build scans it from scratch. Full Refresh for one game (Refresh on the selected game).
+    /// </summary>
+    public void ForgetGame(string gameName)
+    {
+        bool hadSkip;
+        lock (_scanSkipCacheLock)
+        {
+            EnsureScanCacheLoaded_Unlocked();
+            hadSkip = _scanSkipCache!.Remove(gameName);
+        }
+        if (hadSkip) SaveScanCache();
+        EnsureTrustedCacheLoaded();
+        bool hadTrusted;
+        lock (_trustedLock) hadTrusted = _trustedPathCache!.Remove(gameName);
+        if (hadTrusted) SaveTrustedCache();
+        CrashReporter.Log($"[DlssStreamlineService.ForgetGame] '{gameName}' — skip entry {(hadSkip ? "removed" : "none")}, trusted paths {(hadTrusted ? "removed" : "none")}");
+    }
+
     /// <summary>Removes a game from the trusted path cache.</summary>
     public void InvalidateTrustedPath(string gameName)
     {
         EnsureTrustedCacheLoaded();
-        if (_trustedPathCache!.Remove(gameName)) SaveTrustedCache();
+        bool removed;
+        lock (_trustedLock) removed = _trustedPathCache!.Remove(gameName);
+        if (removed) SaveTrustedCache();
     }
 
     private void EnsureTrustedCacheLoaded()
     {
-        if (_trustedPathCache != null) return;
-        try
+        lock (_trustedLock)
         {
-            if (File.Exists(TrustedPathCachePath))
+            if (_trustedPathCache != null) return;
+            try
             {
-                var json = File.ReadAllText(TrustedPathCachePath);
-                _trustedPathCache = JsonSerializer.Deserialize<Dictionary<string, TrustedPathEntry>>(json,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                    ?? new(StringComparer.OrdinalIgnoreCase);
+                if (File.Exists(TrustedPathCachePath))
+                {
+                    var json = File.ReadAllText(TrustedPathCachePath);
+                    _trustedPathCache = JsonSerializer.Deserialize<Dictionary<string, TrustedPathEntry>>(json,
+                        s_caseInsensitiveJson)
+                        ?? new(StringComparer.OrdinalIgnoreCase);
+                }
+                else _trustedPathCache = new(StringComparer.OrdinalIgnoreCase);
             }
-            else _trustedPathCache = new(StringComparer.OrdinalIgnoreCase);
+            catch { _trustedPathCache = new(StringComparer.OrdinalIgnoreCase); }
         }
-        catch { _trustedPathCache = new(StringComparer.OrdinalIgnoreCase); }
     }
 
     private void SaveTrustedCache()
+    {
+        if (Volatile.Read(ref _scanBatchDepth) > 0)
+        {
+            _trustedPathCacheDirty = true;
+            return;
+        }
+        SaveTrustedCacheCore();
+    }
+
+    private void SaveTrustedCacheCore()
     {
         lock (_cacheSaveLock)
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(TrustedPathCachePath)!);
-                var json = JsonSerializer.Serialize(_trustedPathCache, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(TrustedPathCachePath, json);
+                // Serialise under the cache's lock (other threads change it during the parallel scan);
+                // the file write stays outside it.
+                string json;
+                lock (_trustedLock)
+                    json = JsonSerializer.Serialize(_trustedPathCache, s_indentedJson);
+                FileHelper.WriteAllTextAtomic(TrustedPathCachePath, json, "DlssStreamlineService.SaveTrustedCache");
             }
             catch (Exception ex) { CrashReporter.Log($"[DlssStreamlineService.SaveTrustedCache] Failed — {ex.Message}"); }
         }
@@ -696,7 +844,9 @@ public partial class DlssStreamlineService : IDlssStreamlineService
 
         // Download on-demand
         await DownloadAndCacheAsync(newest.Url, cachedDir, DlssDllName).ConfigureAwait(false);
-        return File.Exists(cachedDll) ? cachedDll : null;
+        if (!File.Exists(cachedDll)) return null;
+        RecordNewestCached("DLSS (nvngx_dlss.dll)", _manifest?.Dlss, DlssCacheDir, DlssDllName, false);
+        return cachedDll;
     }
 
     /// <summary>
@@ -714,7 +864,9 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             return cachedDll;
 
         await DownloadAndCacheAsync(newest.Url, cachedDir, DlssdDllName).ConfigureAwait(false);
-        return File.Exists(cachedDll) ? cachedDll : null;
+        if (!File.Exists(cachedDll)) return null;
+        RecordNewestCached("DLSS RR (nvngx_dlssd.dll)", _manifest?.Dlssd, DlssdCacheDir, DlssdDllName, false);
+        return cachedDll;
     }
 
     /// <summary>
@@ -732,7 +884,9 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             return cachedDll;
 
         await DownloadAndCacheAsync(newest.Url, cachedDir, DlssgDllName).ConfigureAwait(false);
-        return File.Exists(cachedDll) ? cachedDll : null;
+        if (!File.Exists(cachedDll)) return null;
+        RecordNewestCached("DLSS FG (nvngx_dlssg.dll)", _manifest?.Dlssg, DlssgCacheDir, DlssgDllName, false);
+        return cachedDll;
     }
 
     /// <summary>
@@ -743,22 +897,38 @@ public partial class DlssStreamlineService : IDlssStreamlineService
         var newest = _manifest?.Dlssnr?.FirstOrDefault();
         if (newest == null) return null;
 
-        var cachedDir = Path.Combine(DlssnrCacheDir, newest.Version);
+        var cachedDir = Path.Combine(DlssnrCacheDir, SanitizeVersionForPath(newest.Version));
         var cachedDll = Path.Combine(cachedDir, DlssnrDllName);
 
         if (File.Exists(cachedDll))
             return cachedDll;
 
         await DownloadAndCacheAsync(newest.Url, cachedDir, DlssnrDllName).ConfigureAwait(false);
-        return File.Exists(cachedDll) ? cachedDll : null;
+        if (!File.Exists(cachedDll)) return null;
+        RecordNewestCached("DLSS NR (nvngx_dlssnr.dll)", _manifest?.Dlssnr, DlssnrCacheDir, DlssnrDllName, true);
+        return cachedDll;
     }
 
-    /// <inheritdoc />
-    public string? GetCachedNrDllPath()
+    /// <summary>
+    /// Returns the cached path for a specific DLSS NR DLL version (e.g. "310.8.2"), downloading if needed.
+    /// Returns null if the version is not in the manifest or download fails.
+    /// </summary>
+    public async Task<string?> EnsureSpecificDlssnrCachedAsync(string version)
     {
-        var newest = _manifest?.Dlssnr?.FirstOrDefault();
-        if (newest == null) return null;
-        var cachedDll = Path.Combine(DlssnrCacheDir, newest.Version, DlssnrDllName);
+        var entry = FindDlssnrEntry(version);
+        if (entry == null)
+        {
+            CrashReporter.Log($"[DlssStreamlineService.EnsureSpecificDlssnrCachedAsync] Version '{version}' not found in manifest");
+            return null;
+        }
+
+        var cachedDir = Path.Combine(DlssnrCacheDir, SanitizeVersionForPath(version));
+        var cachedDll = Path.Combine(cachedDir, DlssnrDllName);
+
+        if (File.Exists(cachedDll))
+            return cachedDll;
+
+        await DownloadAndCacheAsync(entry.Url, cachedDir, DlssnrDllName).ConfigureAwait(false);
         return File.Exists(cachedDll) ? cachedDll : null;
     }
 
@@ -776,7 +946,30 @@ public partial class DlssStreamlineService : IDlssStreamlineService
             return cachedDir;
 
         await DownloadAndCacheStreamlineAsync(newest.Url, cachedDir).ConfigureAwait(false);
-        return (File.Exists(indicator) || File.Exists(fallback)) ? cachedDir : null;
+        if (!File.Exists(indicator) && !File.Exists(fallback)) return null;
+        RecordNewestCached("Streamline", _manifest?.Streamline, StreamlineCacheDir, StreamlineIndicator, false);
+        return cachedDir;
+    }
+
+    /// <summary>
+    /// Update History entry when the newest manifest version has just been cached: the previous
+    /// version is the newest older manifest entry that is still cached. Nothing cached before = first download, not recorded.
+    /// </summary>
+    private static void RecordNewestCached(string componentName, List<DlssManifestEntry>? entries,
+        string cacheDir, string markerFile, bool sanitizeDir)
+    {
+        if (entries == null || entries.Count == 0) return;
+        string? previous = null;
+        try
+        {
+            previous = entries.Skip(1).FirstOrDefault(e => !string.IsNullOrEmpty(e.Version) && File.Exists(Path.Combine(cacheDir,
+                sanitizeDir ? SanitizeVersionForPath(e.Version) : e.Version, markerFile)))?.Version;
+        }
+        catch (ArgumentException ex)
+        {
+            CrashReporter.Log($"[DlssStreamlineService.RecordNewestCached] {componentName}: could not read the cache — {ex.Message}");
+        }
+        UpdateHistory.Record("DLSS", componentName, previous, entries[0].Version);
     }
 }
 
@@ -826,4 +1019,7 @@ public class TrustedPathEntry
     public string? OriginalDlssgVersion { get; set; }
     public string? OriginalDlssnrVersion { get; set; }
     public string? OriginalStreamlineVersion { get; set; }
+
+    /// <summary>A copy to read outside the cache lock.</summary>
+    internal TrustedPathEntry Clone() => (TrustedPathEntry)MemberwiseClone();
 }

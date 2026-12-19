@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using NvAPIWrapper;
 using NvAPIWrapper.DRS;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -46,37 +47,31 @@ public partial class DlssPresetService
 
     // FPS Limiter V3 (global)
     private const uint FPS_LIMITER_V3_ID = 0x10835002;        // Off=0x00, value=FPS cap as uint
+    private const uint BACKGROUND_FPS_LIMITER_ID = 0x10835005; // Background Application Max Frame Rate (Off=0x00, value=FPS cap as uint)
 
     // ── VSync option arrays ───────────────────────────────────────────────────
 
     public static readonly (string Name, uint Value)[] VSyncModeOptions =
     [
-        ("App Controlled", 0x60925292),
-        ("Force Off", 0x08416747),
-        ("Force On", 0x47814940),
-        ("Fast Sync", 0x18888888),
+        (N("App Controlled"), 0x60925292),
+        (N("Force Off"), 0x08416747),
+        (N("Force On"), 0x47814940),
+        (N("Fast Sync"), 0x18888888),
     ];
 
     public static readonly (string Name, uint Value)[] VSyncTearControlOptions =
     [
-        ("Standard", 0x96861077),
-        ("Adaptive", 0x99941284),
+        (N("Standard"), 0x96861077),
+        (N("Adaptive"), 0x99941284),
     ];
 
     // ── Power / CPU option arrays ─────────────────────────────────────────────
 
     public static readonly (string Name, uint Value)[] PowerManagementOptions =
     [
-        ("Optimal Performance", 0x00000005),
-        ("Adaptive", 0x00000000),
-        ("Maximum Performance", 0x00000001),
-    ];
-
-    public static readonly (string Name, uint Value)[] CpuExprModeOptions =
-    [
-        ("Mode 0 (Default)", 0x00000000),
-        ("Mode 1", 0x00000001),
-        ("Mode 4", 0x00000004),
+        (N("Optimal Performance"), 0x00000005),
+        (N("Adaptive"), 0x00000000),
+        (N("Maximum Performance"), 0x00000001),
     ];
 
     // ── Latency option arrays ─────────────────────────────────────────────────
@@ -84,42 +79,35 @@ public partial class DlssPresetService
     /// <summary>Combined Low Latency Mode options matching NVIDIA App behavior.</summary>
     public static readonly (string Name, uint Value)[] LowLatencyModeOptions =
     [
-        ("Off", 0x00000000),
+        (N("Off"), 0x00000000),
         ("On", 0x00000001),
-        ("Ultra", 0x00000002),
+        (N("Ultra"), 0x00000002),
     ];
 
     // ── Smooth Motion option arrays ───────────────────────────────────────────
 
     public static readonly (string Name, uint Value)[] SmoothMotionEnableOptions =
     [
-        ("Off", 0x00000000),
-        ("On [40 Series+]", 0x00000001),
+        (N("Off"), 0x00000000),
+        (N("On [40 Series+]"), 0x00000001),
     ];
 
     public static readonly (string Name, uint Value)[] SmoothMotionApisOptions =
     [
-        ("None", 0x00000000),
+        (N("None"), 0x00000000),
         ("DX12", 0x00000001),
         ("DX11", 0x00000002),
         ("DX11/12", 0x00000003),
         ("VK", 0x00000004),
         ("DX12, VK", 0x00000005),
         ("DX11, VK", 0x00000006),
-        ("All [DX11/12, VK]", 0x00000007),
+        (N("All [DX11/12, VK]"), 0x00000007),
     ];
 
     public static readonly (string Name, uint Value)[] SmoothMotionFlipPacingFsOptions =
     [
-        ("Off [Latency]", 0x00000000),
-        ("On [Pacing]", 0xFFFFFFFF),
-    ];
-
-    public static readonly (string Name, uint Value)[] SmoothMotionFlipPacingWinOptions =
-    [
-        ("Off [Latency]", 0x00000000),
-        ("On [Pacing]", 0x00000001),
-        ("Force On [Pacing]", 0xFFFFFFFF),
+        (N("Off [Latency]"), 0x00000000),
+        (N("On [Pacing]"), 0xFFFFFFFF),
     ];
 
     // ── Shader Cache option arrays ────────────────────────────────────────────
@@ -132,93 +120,136 @@ public partial class DlssPresetService
         ("5GB", 0x00001400),
         ("10GB", 0x00002800),
         ("12GB", 0x00003000),
-        ("16GB (Default)", 0x00004000),
+        (N("16GB (Default)"), 0x00004000),
         ("24GB", 0x00006000),
         ("32GB", 0x00008000),
         ("48GB", 0x0000C000),
         ("64GB", 0x00010000),
         ("100GB", 0x00019000),
-        ("Unlimited", 0xFFFFFFFF),
+        (N("Unlimited"), 0xFFFFFFFF),
     ];
 
     public static readonly (string Name, uint Value)[] ShaderPrecompileOptions =
     [
-        ("Off", 0x00000000),
-        ("Low (Default)", 0x00000001),
-        ("Medium", 0x00000002),
-        ("High", 0x00000003),
+        (N("Off"), 0x00000000),
+        (N("Low (Default)"), 0x00000001),
+        (N("Medium"), 0x00000002),
+        (N("High"), 0x00000003),
     ];
 
     // ── G-Sync / Refresh Rate option arrays ───────────────────────────────────
 
     public static readonly (string Name, uint Value)[] GSyncModeOptions =
     [
-        ("Off", 0x00000000),
-        ("Fullscreen only", 0x00000001),
-        ("Fullscreen/Windowed", 0x00000002),
+        (N("Off"), 0x00000000),
+        (N("Fullscreen only"), 0x00000001),
+        (N("Fullscreen/Windowed"), 0x00000002),
     ];
 
     public static readonly (string Name, uint Value)[] PreferredRefreshRateOptions =
     [
-        ("App Setting", 0x00000000),
-        ("Highest available", 0x00000001),
+        (N("App Setting"), 0x00000000),
+        (N("Highest available"), 0x00000001),
     ];
 
     public static readonly (string Name, uint Value)[] GSyncEnableOptions =
     [
-        ("Enabled", 0x00000001),
-        ("Disabled", 0x00000000),
+        (N("Enabled"), 0x00000001),
+        (N("Disabled"), 0x00000000),
     ];
 
     public static readonly (string Name, uint Value)[] FpsLimiterPresets =
     [
-        ("Off", 0),
-        ("59 FPS (60Hz VRR Cap)", 59),
-        ("73 FPS (75Hz VRR Cap)", 73),
-        ("97 FPS (100Hz VRR Cap)", 97),
-        ("116 FPS (120Hz VRR Cap)", 116),
-        ("138 FPS (144Hz VRR Cap)", 138),
-        ("157 FPS (165Hz VRR Cap)", 157),
-        ("171 FPS (180Hz VRR Cap)", 171),
-        ("189 FPS (200Hz VRR Cap)", 189),
-        ("224 FPS (240Hz VRR Cap)", 224),
-        ("258 FPS (280Hz VRR Cap)", 258),
-        ("275 FPS (300Hz VRR Cap)", 275),
-        ("324 FPS (360Hz VRR Cap)", 324),
-        ("416 FPS (480Hz VRR Cap)", 416),
-        ("Custom...", uint.MaxValue),
+        (N("Off"), 0),
+        (N("59 FPS (60Hz VRR Cap)"), 59),
+        (N("73 FPS (75Hz VRR Cap)"), 73),
+        (N("97 FPS (100Hz VRR Cap)"), 97),
+        (N("116 FPS (120Hz VRR Cap)"), 116),
+        (N("138 FPS (144Hz VRR Cap)"), 138),
+        (N("157 FPS (165Hz VRR Cap)"), 157),
+        (N("171 FPS (180Hz VRR Cap)"), 171),
+        (N("189 FPS (200Hz VRR Cap)"), 189),
+        (N("224 FPS (240Hz VRR Cap)"), 224),
+        (N("258 FPS (280Hz VRR Cap)"), 258),
+        (N("275 FPS (300Hz VRR Cap)"), 275),
+        (N("324 FPS (360Hz VRR Cap)"), 324),
+        (N("416 FPS (480Hz VRR Cap)"), 416),
+        (N("Custom..."), uint.MaxValue),
+    ];
+
+    public static readonly (string Name, uint Value)[] BackgroundFpsLimiterPresets =
+    [
+        (N("Off"), 0),
+        (N("5 FPS"), 5),
+        (N("10 FPS"), 10),
+        (N("15 FPS"), 15),
+        (N("20 FPS"), 20),
+        (N("30 FPS"), 30),
+        (N("40 FPS"), 40),
+        (N("60 FPS"), 60),
+        (N("Custom..."), uint.MaxValue),
     ];
 
     // ── DMFG option arrays (global defaults) ──────────────────────────────────
 
     public static readonly (string Name, uint Value)[] DmfgFrameCountOptions =
     [
-        ("Off", 0x00000000),
-        ("3x [50 Series+]", 0x00000002),
-        ("4x [50 Series+]", 0x00000003),
-        ("5x [50 Series+]", 0x00000004),
-        ("6x [50 Series+]", 0x00000005),
+        (N("Off"), 0x00000000),
+        (N("3x [50 Series+]"), 0x00000002),
+        (N("4x [50 Series+]"), 0x00000003),
+        (N("5x [50 Series+]"), 0x00000004),
+        (N("6x [50 Series+]"), 0x00000005),
     ];
 
     public static readonly (string Name, uint Value)[] DmfgTargetFpsOptions =
     [
-        ("Off", 0x00000000),
-        ("Max Refresh Rate", 0x01000000),
-        ("59 FPS (60Hz VRR Cap)", 59),
-        ("73 FPS (75Hz VRR Cap)", 73),
-        ("97 FPS (100Hz VRR Cap)", 97),
-        ("116 FPS (120Hz VRR Cap)", 116),
-        ("138 FPS (144Hz VRR Cap)", 138),
-        ("157 FPS (165Hz VRR Cap)", 157),
-        ("171 FPS (180Hz VRR Cap)", 171),
-        ("189 FPS (200Hz VRR Cap)", 189),
-        ("224 FPS (240Hz VRR Cap)", 224),
-        ("258 FPS (280Hz VRR Cap)", 258),
-        ("275 FPS (300Hz VRR Cap)", 275),
-        ("324 FPS (360Hz VRR Cap)", 324),
-        ("416 FPS (480Hz VRR Cap)", 416),
-        ("Custom...", uint.MaxValue),
+        (N("Off"), 0x00000000),
+        (N("Max Refresh Rate"), 0x01000000),
+        (N("59 FPS (60Hz VRR Cap)"), 59),
+        (N("73 FPS (75Hz VRR Cap)"), 73),
+        (N("97 FPS (100Hz VRR Cap)"), 97),
+        (N("116 FPS (120Hz VRR Cap)"), 116),
+        (N("138 FPS (144Hz VRR Cap)"), 138),
+        (N("157 FPS (165Hz VRR Cap)"), 157),
+        (N("171 FPS (180Hz VRR Cap)"), 171),
+        (N("189 FPS (200Hz VRR Cap)"), 189),
+        (N("224 FPS (240Hz VRR Cap)"), 224),
+        (N("258 FPS (280Hz VRR Cap)"), 258),
+        (N("275 FPS (300Hz VRR Cap)"), 275),
+        (N("324 FPS (360Hz VRR Cap)"), 324),
+        (N("416 FPS (480Hz VRR Cap)"), 416),
+        (N("Custom..."), uint.MaxValue),
     ];
+
+    // ── Own values (Tune undo) ────────────────────────────────────────────────
+
+    /// <summary>
+    /// The profile settings behind per-game driver settings. The first id tells whether the game has a value of its
+    /// own; clearing removes all of them so the game follows the global profile again.
+    /// </summary>
+    public static class OwnSettingIds
+    {
+        public static readonly uint[] VSync = [VSYNC_MODE_ID];
+        public static readonly uint[] TearControl = [VSYNC_TEAR_CONTROL_ID];
+        public static readonly uint[] LowLatency = [LATENCY_ULL_MODE_ID, LATENCY_ULL_ENABLE_ID, LATENCY_MAX_PRE_RENDERED_FRAMES_ID];
+        public static readonly uint[] SmoothMotion = [SMOOTH_MOTION_ENABLE_ID, SMOOTH_MOTION_APIS_ID];
+        public static readonly uint[] SmoothMotionApis = [SMOOTH_MOTION_APIS_ID];
+        public static readonly uint[] FlipPacing = [SMOOTH_MOTION_FLIP_PACING_FS_ID, SMOOTH_MOTION_FLIP_PACING_WIN_ID];
+        public static readonly uint[] PowerMode = [POWER_MANAGEMENT_MODE_ID];
+    }
+
+    /// <summary>True when the game's own profile has a value for the setting (false = it inherits the global one).</summary>
+    public bool HasOwnSetting(string gameName, string installPath, uint settingId)
+        => GetOwnPreset(gameName, installPath, settingId) != null;
+
+    /// <summary>Removes the game's own values for these settings so it follows the global profile again.</summary>
+    public bool ClearOwnSettings(string gameName, string installPath, IReadOnlyList<uint> settingIds)
+    {
+        bool ok = true;
+        foreach (var id in settingIds)
+            if (GetOwnPreset(gameName, installPath, id) != null && !DeletePreset(gameName, installPath, id)) ok = false;
+        return ok;
+    }
 
     // ── VSync get/set ─────────────────────────────────────────────────────────
 
@@ -283,7 +314,7 @@ public partial class DlssPresetService
                         return true;
                 }
             }
-            catch { }
+            catch (Exception ex2) { CrashReporter.Log($"[DlssPresetService.SetGlobalVSyncMode] Raw NvAPI fallback failed — {ex2.Message}"); }
             CrashReporter.Log($"[DlssPresetService.SetGlobalVSyncMode] Error — {ex.Message}");
             return false;
         }
@@ -331,7 +362,7 @@ public partial class DlssPresetService
                         return true;
                 }
             }
-            catch { }
+            catch (Exception ex2) { CrashReporter.Log($"[DlssPresetService.SetGlobalPowerMode] Raw NvAPI fallback failed — {ex2.Message}"); }
             CrashReporter.Log($"[DlssPresetService.SetGlobalPowerMode] Error — {ex.Message}");
             return false;
         }
@@ -381,12 +412,6 @@ public partial class DlssPresetService
         return SetPreset(gameName, installPath, POWER_MANAGEMENT_MODE_ID, value);
     }
 
-    public uint GetCpuExprMode(string gameName, string installPath)
-        => GetPreset(gameName, installPath, CPU_EXPR_MODES_ID);
-
-    public bool SetCpuExprMode(string gameName, string installPath, uint value)
-        => SetPreset(gameName, installPath, CPU_EXPR_MODES_ID, value);
-
     // ── Latency get/set ───────────────────────────────────────────────────────
 
     /// <summary>Gets the Low Latency Mode state by reading ULL Mode (0=Off, 1=On, 2=Ultra).</summary>
@@ -409,20 +434,20 @@ public partial class DlssPresetService
     {
         CrashReporter.Log($"[DlssPresetService.SetLowLatencyMode] gameName='{gameName}', mode={mode}");
 
-        // Pre-Rendered Frames always works without elevation
+        // Write Pre-Rendered Frames + ULL Mode + ULL Enable in a single session save when in-process works
         uint preRendered = mode >= 1 ? 1u : 0u;
-        SetPreset(gameName, installPath, LATENCY_MAX_PRE_RENDERED_FRAMES_ID, preRendered);
-
-        // ULL Enable and Mode — try in-process first (works when running as admin)
         uint ullEnable = mode == 2 ? 1u : 0u;
         uint ullMode = mode;
-        bool modeOk = SetPreset(gameName, installPath, LATENCY_ULL_MODE_ID, ullMode);
-        bool enableOk = SetPreset(gameName, installPath, LATENCY_ULL_ENABLE_ID, ullEnable);
-
-        if (modeOk && enableOk)
+        if (SetPresetsBatch(gameName, installPath,
+            stackalloc (uint, uint)[]
+            {
+                (LATENCY_MAX_PRE_RENDERED_FRAMES_ID, preRendered),
+                (LATENCY_ULL_MODE_ID, ullMode),
+                (LATENCY_ULL_ENABLE_ID, ullEnable),
+            }))
             return true;
 
-        // If in-process failed, try elevated helper
+        // If in-process failed (ULL requires admin when not elevated), try elevated helper
         CrashReporter.Log($"[DlssPresetService.SetLowLatencyMode] In-process failed, trying elevated helper");
         return SetLowLatencyElevated(gameName, installPath, ullEnable, ullMode);
     }
@@ -433,7 +458,6 @@ public partial class DlssPresetService
         try
         {
             var scriptPath = Path.Combine(Path.GetTempPath(), "rhi_latency_set.ps1");
-            var nvApiPath = Path.Combine(AppContext.BaseDirectory, "NvAPIWrapper.dll");
 
             // Use raw NVAPI P/Invoke from PowerShell — NvAPIWrapper can't write these settings
             var script = $@"
@@ -464,13 +488,13 @@ $initDel.Invoke() | Out-Null
 $pCreateSession = [NvApi]::QueryInterface([uint32]0x0694D52E)
 $pLoadSettings  = [NvApi]::QueryInterface([uint32]0x375DBD6B)
 $pFindProfile   = [NvApi]::QueryInterface([uint32]0x7E4A9A0B)
-$pSetSetting    = [NvApi]::QueryInterface([uint32]0x577DD202)
+# Newer SetSetting (0x8A2CF5F5) first: the legacy one (0x577DD202) returns SETTING_NOT_FOUND for the ULL settings
+$pSetSetting    = [NvApi]::QueryInterface([uint32]2318202357)
 if ($pSetSetting -eq [IntPtr]::Zero) {{
-    # Try newer function ID as fallback
-    $pSetSetting = [NvApi]::QueryInterface([uint32]2317669877)
+    $pSetSetting = [NvApi]::QueryInterface([uint32]0x577DD202)
 }}
-$pSaveSettings  = [NvApi]::QueryInterface([uint32]4240072212)
-$pDestroy       = [NvApi]::QueryInterface([uint32]3671834584)
+$pSaveSettings  = [NvApi]::QueryInterface([uint32]4240211476)   # 0xFCBC7E14
+$pDestroy       = [NvApi]::QueryInterface([uint32]3671707640)   # 0xDAD9CFF8
 
 # Create session
 $createDel = [System.Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($pCreateSession, [NvApi+DRS_CreateSession])
@@ -547,25 +571,25 @@ $destroyDel.Invoke($hSession) | Out-Null
             if (process == null) return false;
             process.WaitForExit(15000);
 
-            // Read script output from log file
+            // Read script output from log file: success only when both settings were set and saved
+            bool succeeded = false;
             if (File.Exists(logPath))
             {
                 var output = File.ReadAllText(logPath).Trim();
                 CrashReporter.Log($"[DlssPresetService.SetLowLatencyElevated] Script output: {output}");
-                try { File.Delete(logPath); } catch { }
+                succeeded = output.Contains("SaveSettings result=0", StringComparison.Ordinal)
+                    && System.Text.RegularExpressions.Regex.Matches(output, @"SetSetting 0x[0-9A-F]+=\d+ result=0\b").Count == 2;
+                try { File.Delete(logPath); } catch (Exception) { /* temp file in %TEMP%; a leftover is harmless */ }
             }
 
-            try { File.Delete(scriptPath); } catch { }
+            try { File.Delete(scriptPath); } catch (Exception) { /* temp file in %TEMP%; a leftover is harmless */ }
 
             // Reload session to reflect changes
-            _session = DriverSettingsSession.CreateAndLoad();
-            _cachedProfiles = new Dictionary<string, DriverSettingsProfile>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in _session.Profiles)
-                _cachedProfiles.TryAdd(p.Name, p);
-            InvalidateProfileLookupCache();
+            SwapSession(DriverSettingsSession.CreateAndLoad());
+            PopulateProfileCachesFromSession();
 
-            CrashReporter.Log($"[DlssPresetService.SetLowLatencyElevated] Elevated process completed for '{gameName}'");
-            return true;
+            CrashReporter.Log($"[DlssPresetService.SetLowLatencyElevated] Elevated process {(succeeded ? "saved" : "FAILED")} for '{gameName}'");
+            return succeeded;
         }
         catch (Exception ex)
         {
@@ -593,9 +617,6 @@ $destroyDel.Invoke($hSession) | Out-Null
 
     public bool SetSmoothMotionFlipPacingFs(string gameName, string installPath, uint value)
         => SetPreset(gameName, installPath, SMOOTH_MOTION_FLIP_PACING_FS_ID, value);
-
-    public uint GetSmoothMotionFlipPacingWin(string gameName, string installPath)
-        => GetPreset(gameName, installPath, SMOOTH_MOTION_FLIP_PACING_WIN_ID);
 
     public bool SetSmoothMotionFlipPacingWin(string gameName, string installPath, uint value)
         => SetPreset(gameName, installPath, SMOOTH_MOTION_FLIP_PACING_WIN_ID, value);
@@ -759,7 +780,7 @@ $destroyDel.Invoke($hSession) | Out-Null
                 if (rawVal.HasValue) return rawVal.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalGSyncEnabled] Read failed, using default — {ex.Message}"); }
         return 0x00000001;
     }
 
@@ -813,7 +834,7 @@ $destroyDel.Invoke($hSession) | Out-Null
                 if (rawVal.HasValue) return rawVal.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalFpsLimit] Read failed, using default — {ex.Message}"); }
         return 0;
     }
 
@@ -841,6 +862,50 @@ $destroyDel.Invoke($hSession) | Out-Null
         }
     }
 
+    /// <summary>Gets the global Background Application Max Frame Rate (0x10835005). Returns 0 (Off) by default.</summary>
+    public uint GetGlobalBackgroundFpsLimit()
+    {
+        if (!_isSupported || _session == null) return 0;
+        try
+        {
+            var baseProfile = _session.BaseProfile;
+            var setting = baseProfile.Settings.FirstOrDefault(s => s.SettingId == BACKGROUND_FPS_LIMITER_ID);
+            if (setting?.CurrentValue is uint val) return val;
+            var sessionHandle = GetHandlePtr(_session.Handle);
+            var profileHandle = GetHandlePtr(baseProfile.Handle);
+            if (sessionHandle != IntPtr.Zero && profileHandle != IntPtr.Zero)
+            {
+                var rawVal = GetSettingRawNvApi(sessionHandle, profileHandle, BACKGROUND_FPS_LIMITER_ID);
+                if (rawVal.HasValue) return rawVal.Value;
+            }
+        }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalBackgroundFpsLimit] Read failed, using default — {ex.Message}"); }
+        return 0;
+    }
+
+    /// <summary>Sets the global Background Application Max Frame Rate (0x10835005) on the base profile. 0 = Off.</summary>
+    public bool SetGlobalBackgroundFpsLimit(uint fps)
+    {
+        if (!_isSupported || _session == null) return false;
+        try
+        {
+            var baseProfile = _session.BaseProfile;
+            baseProfile.SetSetting(BACKGROUND_FPS_LIMITER_ID, fps);
+            _session.Save();
+            CrashReporter.Log($"[DlssPresetService.SetGlobalBackgroundFpsLimit] Set to {fps}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            var sH = GetHandlePtr(_session.Handle);
+            var pH = GetHandlePtr(_session.BaseProfile.Handle);
+            if (sH != IntPtr.Zero && pH != IntPtr.Zero && SetSettingRawNvApi(sH, pH, BACKGROUND_FPS_LIMITER_ID, fps))
+                return true;
+            CrashReporter.Log($"[DlssPresetService.SetGlobalBackgroundFpsLimit] Error — {ex.Message}");
+            return false;
+        }
+    }
+
     // ── Global DMFG Defaults (base profile) ───────────────────────────────────
 
     /// <summary>Gets the global DMFG Dynamic Max Frame Count. Returns 0 (Off) by default.</summary>
@@ -860,7 +925,7 @@ $destroyDel.Invoke($hSession) | Out-Null
                 if (rawVal.HasValue) return rawVal.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalDmfgFrameCount] Read failed, using default — {ex.Message}"); }
         return 0;
     }
 
@@ -904,7 +969,7 @@ $destroyDel.Invoke($hSession) | Out-Null
                 if (rawVal.HasValue) return rawVal.Value;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalDmfgTargetFps] Read failed, using default — {ex.Message}"); }
         return 0;
     }
 
@@ -931,15 +996,24 @@ $destroyDel.Invoke($hSession) | Out-Null
         }
     }
 
-    /// <summary>Gets whether G-Sync is disabled for a specific game. Returns true if G-Sync is enabled (Allow), false if disabled (Force Off).</summary>
+    /// <summary>
+    /// Gets whether G-Sync is disabled for a specific game. Returns true if G-Sync is enabled, false if disabled:
+    /// Requested State Force Off AND the game's own Application Mode Off. Games RHI turned off before the mode settings
+    /// were added (only the three state settings) still had G-SYNC working, so they read as enabled and turning it
+    /// off again writes the rest.
+    /// </summary>
     public bool GetPerGameGSyncEnabled(string gameName, string installPath)
     {
-        // If the Requested State setting is "Force Off" (0x01), G-Sync is disabled for this game
-        var val = GetPreset(gameName, installPath, GSYNC_REQUESTED_STATE_ID);
-        return val != 0x01; // 0x00 (Allow) or not set = enabled
+        if (GetPreset(gameName, installPath, GSYNC_REQUESTED_STATE_ID) != 0x01) return true; // Allow or not set
+        return GetOwnPreset(gameName, installPath, GSYNC_APP_MODE_ID) != 0x00;               // own Off = disabled
     }
 
-    /// <summary>Sets per-game G-Sync state. When disabled, writes Force Off to all three G-Sync control settings. When enabled, deletes them (inherit from global).</summary>
+    /// <summary>
+    /// Sets per-game G-Sync state. Disabled writes all five settings NVIDIA Profile Inspector shows for it in the game's
+    /// profile: Global Feature Off, Application Requested State and Application State Force Off, and Application Mode
+    /// (0x1194F158) and Global Mode (0x1094F1F7) Off. Without the two modes G-SYNC stayed on. Enabled deletes all five
+    /// (the game follows the global settings).
+    /// </summary>
     public bool SetPerGameGSyncEnabled(string gameName, string installPath, bool enabled)
     {
         if (!_isSupported || _session == null || _cachedProfiles == null)
@@ -949,17 +1023,19 @@ $destroyDel.Invoke($hSession) | Out-Null
         {
             if (enabled)
             {
-                // Delete all three per-game settings so the game inherits from global
                 DeletePreset(gameName, installPath, GSYNC_GLOBAL_FEATURE_ID);
                 DeletePreset(gameName, installPath, GSYNC_REQUESTED_STATE_ID);
                 DeletePreset(gameName, installPath, GSYNC_STATE_ID);
+                DeletePreset(gameName, installPath, GSYNC_APP_MODE_ID);
+                DeletePreset(gameName, installPath, GSYNC_GLOBAL_MODE_ID);
             }
             else
             {
-                // Force Off: disable G-Sync for this game
                 SetPreset(gameName, installPath, GSYNC_GLOBAL_FEATURE_ID, 0x00);
                 SetPreset(gameName, installPath, GSYNC_REQUESTED_STATE_ID, 0x01);
                 SetPreset(gameName, installPath, GSYNC_STATE_ID, 0x01);
+                SetPreset(gameName, installPath, GSYNC_APP_MODE_ID, 0x00);
+                SetPreset(gameName, installPath, GSYNC_GLOBAL_MODE_ID, 0x00);
             }
 
             CrashReporter.Log($"[DlssPresetService.SetPerGameGSyncEnabled] Set G-Sync {(enabled ? "Enabled" : "Disabled")} for '{gameName}'");
@@ -990,7 +1066,7 @@ $destroyDel.Invoke($hSession) | Out-Null
                 if (rawVal.HasValue) return rawVal.Value == 0x01;
             }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.GetGlobalGSyncIndicator] Read failed, using default — {ex.Message}"); }
         return false;
     }
 
@@ -1065,37 +1141,61 @@ $destroyDel.Invoke($hSession) | Out-Null
 
     // ── Global ReBAR ──────────────────────────────────────────────────────────
 
-    /// <summary>Gets the global ReBAR enable state from the base profile. Returns null if not set.</summary>
-    public bool? GetGlobalReBarEnabled()
-    {
-        if (!_isSupported || _session == null) return null;
-        try
-        {
-            var baseProfile = _session.BaseProfile;
-            var sessionHandle = GetHandlePtr(_session.Handle);
-            var profileHandle = GetHandlePtr(baseProfile.Handle);
-            if (sessionHandle != IntPtr.Zero && profileHandle != IntPtr.Zero)
-            {
-                var rawVal = GetSettingRawNvApi(sessionHandle, profileHandle, REBAR_FEATURE_ID);
-                if (rawVal.HasValue)
-                    return rawVal.Value != 0;
-            }
-            return null;
-        }
-        catch { return null; }
-    }
-
-    /// <summary>Sets global ReBAR enable on the base profile.</summary>
+    /// <summary>Sets global ReBAR enable on the base profile (in-process first; falls back to elevated helper if privilege denied).</summary>
     public bool SetGlobalReBarEnabled(bool enabled)
     {
         if (!_isSupported || _session == null) return false;
         try
         {
-            var baseProfile = _session.BaseProfile;
+            // Try direct in-process write first (avoids spawning powershell.exe + reloading 4,000+ profiles)
+            bool directOk = false;
+            bool needsElevation = false;
+            if (_sessionLock.Wait(millisecondsTimeout: 5_000))
+            {
+                try
+                {
+                    var baseProfile = _session.BaseProfile;
+                    if (enabled)
+                    {
+                        baseProfile.SetSetting(REBAR_FEATURE_ID, 1u);
+                        baseProfile.SetSetting(REBAR_EXPR_MODES_ID, 0u);
+                    }
+                    else
+                    {
+                        try { baseProfile.DeleteSetting(REBAR_FEATURE_ID); } catch (Exception) { /* not set */ }
+                        try { baseProfile.DeleteSetting(REBAR_EXPR_MODES_ID); } catch (Exception) { /* not set */ }
+                        try { baseProfile.DeleteSetting(REBAR_SIZE_LIMIT_ID); } catch (Exception) { /* not set */ }
+                    }
+                    _session.Save();
+                    directOk = true;
+                }
+                catch (Exception ex) when (ex.Message.Contains("INVALID_USER_PRIVILEGE"))
+                {
+                    needsElevation = true;
+                }
+                finally
+                {
+                    _sessionLock.Release();
+                }
+            }
 
-            // ReBAR Feature requires elevation — use elevated helper
+            if (directOk)
+            {
+                if (enabled)
+                {
+                    var currentSize = GetGlobalReBarSizeLimit();
+                    if (currentSize == 0)
+                        SetGlobalReBarSizeLimit(0x0000000040000000); // 1GB default
+                }
+                CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnabled] Set to {enabled} (in-process)");
+                return true;
+            }
+
+            if (!needsElevation) return false;
+
+            // Elevation required — use elevated PowerShell helper
             var scriptPath = Path.Combine(Path.GetTempPath(), "rhi_global_rebar_enable.ps1");
-            var nvApiPath = Path.Combine(AppContext.BaseDirectory, "NvAPIWrapper.dll");
+            var nvApiPath = AppPaths.InExeDir("NvAPIWrapper.dll");
 
             string scriptBody;
             if (enabled)
@@ -1112,7 +1212,6 @@ $session.Save()
             }
             else
             {
-                // When disabling, delete the settings to truly clear them
                 scriptBody = $@"
 Add-Type -Path '{nvApiPath.Replace("'", "''")}'
 [NvAPIWrapper.NVIDIA]::Initialize()
@@ -1130,17 +1229,17 @@ $session.Save()
             {
                 FileName = "powershell.exe",
                 Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
+                Verb = "runas",
+                UseShellExecute = true,
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
             };
             var process = System.Diagnostics.Process.Start(psi);
             if (process == null) return false;
             process.WaitForExit(10000);
-            try { File.Delete(scriptPath); } catch { }
+            try { File.Delete(scriptPath); } catch (Exception) { /* temp file in %TEMP%; a leftover is harmless */ }
 
             if (enabled)
             {
-                // Also write default size limit if not already set
                 var currentSize = GetGlobalReBarSizeLimit();
                 if (currentSize == 0)
                     SetGlobalReBarSizeLimit(0x0000000040000000); // 1GB default
@@ -1149,15 +1248,12 @@ $session.Save()
             // Reload session
             try
             {
-                _session = DriverSettingsSession.CreateAndLoad();
-                _cachedProfiles = new Dictionary<string, DriverSettingsProfile>(StringComparer.OrdinalIgnoreCase);
-                foreach (var p in _session.Profiles)
-                    _cachedProfiles.TryAdd(p.Name, p);
-                InvalidateProfileLookupCache();
+                SwapSession(DriverSettingsSession.CreateAndLoad());
+                PopulateProfileCachesFromSession();
             }
-            catch { }
+            catch (Exception ex) { CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnabled] Driver session reload failed — {ex.Message}"); }
 
-            CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnabled] Set to {enabled}");
+            CrashReporter.Log($"[DlssPresetService.SetGlobalReBarEnabled] Set to {enabled} (elevated)");
             return true;
         }
         catch (Exception ex)
@@ -1173,10 +1269,41 @@ $session.Save()
         if (!_isSupported || _session == null) return 0;
         try
         {
-            var baseProfile = _session.BaseProfile;
-            var setting = baseProfile.GetSetting(REBAR_SIZE_LIMIT_ID);
-            if (setting.CurrentValue is byte[] bytes && bytes.Length >= 8)
-                return BitConverter.ToUInt64(bytes, 0);
+            var sessionH = GetHandlePtr(_session.Handle);
+            var baseH = GetHandlePtr(_session.BaseProfile.Handle);
+            if (sessionH != IntPtr.Zero && baseH != IntPtr.Zero)
+            {
+                EnsureNativeFunctions();
+                if (_nativeGetSettingPtr != null)
+                {
+                    const int STRUCT_SIZE = 12320;
+                    var ptr = Marshal.AllocHGlobal(STRUCT_SIZE);
+                    try
+                    {
+                        unsafe { new Span<byte>((void*)ptr, STRUCT_SIZE).Clear(); }
+                        Marshal.WriteInt32(ptr, 0, STRUCT_SIZE | (1 << 16));
+                        uint extraParam = 0;
+                        int result = _nativeGetSettingPtr(sessionH, baseH, REBAR_SIZE_LIMIT_ID, ptr, ref extraParam);
+                        if (result == 0)
+                        {
+                            var settingType = Marshal.ReadInt32(ptr, 4104);
+                            if (settingType == 4) // QWORD — value directly at 8220
+                                return (ulong)Marshal.ReadInt64(ptr, 8220);
+                            if (settingType == 1) // BINARY — length at 8216, data at 8220
+                            {
+                                var binLen = Marshal.ReadInt32(ptr, 8216);
+                                if (binLen >= 8) return (ulong)Marshal.ReadInt64(ptr, 8220);
+                            }
+                            if (settingType == 0) // DWORD
+                            {
+                                var dword = (uint)Marshal.ReadInt32(ptr, 8220);
+                                if (dword != 0) return dword;
+                            }
+                        }
+                    }
+                    finally { Marshal.FreeHGlobal(ptr); }
+                }
+            }
             return 0;
         }
         catch { return 0; }
@@ -1187,27 +1314,16 @@ $session.Save()
     {
         if (!_isSupported || _session == null) return false;
 
-        // Try raw NVAPI binary write first (same approach as NVPI)
         var sessionH = GetHandlePtr(_session.Handle);
         var baseH = GetHandlePtr(_session.BaseProfile.Handle);
-        if (sessionH != IntPtr.Zero && baseH != IntPtr.Zero)
-        {
-            var data = BitConverter.GetBytes(sizeBytes);
-            if (SetBinarySettingRawNvApi(sessionH, baseH, REBAR_SIZE_LIMIT_ID, data))
-            {
-                CrashReporter.Log($"[DlssPresetService.SetGlobalReBarSizeLimit] Set 0x{sizeBytes:X16} via raw binary NVAPI");
-                return true;
-            }
-        }
+        if (sessionH == IntPtr.Zero || baseH == IntPtr.Zero) return false;
 
-        // Fallback to PS helper
-        CrashReporter.Log($"[DlssPresetService.SetGlobalReBarSizeLimit] Raw write failed, trying PS helper...");
-        return SetReBarSizeLimitViaPs(null, sizeBytes, useBaseProfile: true);
+        CrashReporter.Log($"[DlssPresetService.SetGlobalReBarSizeLimit] Writing 0x{sizeBytes:X16} via QWORD raw NVAPI");
+        return SetQwordSettingRawNvApi(sessionH, baseH, REBAR_SIZE_LIMIT_ID, sizeBytes);
     }
 
     // ── RTX HDR settings ──────────────────────────────────────────────────────
 
-    private const uint RTX_HDR_ALLOW_ID = 0x1077A11A;            // Disallow=0x00, Allow=0x01
     private const uint RTX_HDR_ENABLE_ID = 0x00DD48FB;           // Off=0x00, On=0x01
     private const uint RTX_HDR_CONTRAST_ID = 0x00DD48FE;         // stored = 100 + display (-100 to +100)
     private const uint RTX_HDR_SATURATION_ID = 0x00DD48FF;       // stored = 100 + display (-100 to +100)
@@ -1239,7 +1355,6 @@ $session.Save()
 
     // ── RTX HDR get/set ───────────────────────────────────────────────────────
 
-    public uint GetRtxHdrAllow(string gameName, string installPath) => GetPreset(gameName, installPath, RTX_HDR_ALLOW_ID);
     public uint GetRtxHdrEnable(string gameName, string installPath) => GetPreset(gameName, installPath, RTX_HDR_ENABLE_ID);
     public uint GetRtxHdrContrast(string gameName, string installPath) => GetPreset(gameName, installPath, RTX_HDR_CONTRAST_ID);
     public uint GetRtxHdrSaturation(string gameName, string installPath) => GetPreset(gameName, installPath, RTX_HDR_SATURATION_ID);
@@ -1253,6 +1368,11 @@ $session.Save()
     private bool SetRtxHdrRaw(string gameName, string installPath, uint settingId, uint value)
     {
         if (!_isSupported || _session == null) return false;
+        if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+        {
+            CrashReporter.Log($"[DlssPresetService.SetRtxHdrRaw] Lock timeout for '{gameName}' — NVAPI may be hung. Skipping.");
+            return false;
+        }
         try
         {
             var profile = FindProfile(gameName, installPath);
@@ -1283,14 +1403,94 @@ $session.Save()
             CrashReporter.Log($"[DlssPresetService.SetRtxHdrRaw] Error for '{gameName}' — {ex.Message}");
             return false;
         }
+        finally
+        {
+            _sessionLock.Release();
+        }
     }
 
-    public bool SetRtxHdrAllow(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_ALLOW_ID, value);
     public bool SetRtxHdrEnable(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_ENABLE_ID, value);
     public bool SetRtxHdrContrast(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_CONTRAST_ID, value);
     public bool SetRtxHdrSaturation(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_SATURATION_ID, value);
     public bool SetRtxHdrPeakBrightness(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_PEAK_BRIGHTNESS_ID, value);
     public bool SetRtxHdrMiddleGrey(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_MIDDLE_GREY_ID, value);
     public bool SetRtxHdrDebanding(string gameName, string installPath, uint value) => SetRtxHdrRaw(gameName, installPath, RTX_HDR_DEBANDING_ID, value);
+
+    // ── Bulk fetch for Settings page ──────────────────────────────────────────
+
+    /// <summary>
+    /// Fetches all global NVAPI settings on a background thread with a timeout.
+    /// Returns <see cref="NvApiSettingsSnapshot.Default"/> if the fetch times out or fails.
+    /// This prevents the UI from freezing if NVAPI becomes unresponsive after GPU sleep/wake.
+    /// </summary>
+    /// <param name="timeoutMs">Timeout in milliseconds (default 5 seconds).</param>
+    public async Task<NvApiSettingsSnapshot> FetchNvApiSettingsAsync(int timeoutMs = 5000)
+    {
+        if (!_isSupported)
+        {
+            CrashReporter.Log("[DlssPresetService.FetchNvApiSettingsAsync] NVAPI not supported, returning defaults");
+            return NvApiSettingsSnapshot.Default;
+        }
+
+        try
+        {
+            var fetchTask = Task.Run(() =>
+            {
+                if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+                {
+                    CrashReporter.Log("[DlssPresetService.FetchNvApiSettingsAsync] Lock timeout — NVAPI may be hung.");
+                    return NvApiSettingsSnapshot.Default;
+                }
+                try
+                {
+                    CrashReporter.Log("[DlssPresetService.FetchNvApiSettingsAsync] Starting NVAPI reads on background thread");
+                    var sw = Stopwatch.StartNew();
+
+                    var snapshot = new NvApiSettingsSnapshot
+                    {
+                        ShaderCacheSize = GetShaderCacheSize(),
+                        ShaderPrecompile = GetShaderPrecompile(),
+                        GSyncMode = GetGSyncMode(),
+                        GSyncEnabled = GetGlobalGSyncEnabled(),
+                        GSyncIndicator = GetGSyncIndicator(),
+                        FpsLimit = GetGlobalFpsLimit(),
+                        BackgroundFpsLimit = GetGlobalBackgroundFpsLimit(),
+                        PreferredRefreshRate = GetPreferredRefreshRate(),
+                        DmfgFrameCount = GetGlobalDmfgFrameCount(),
+                        DmfgTargetFps = GetGlobalDmfgTargetFps(),
+                        ReBarEnableMode = GetGlobalReBarEnableMode(),
+                        ReBarSizeLimit = GetGlobalReBarSizeLimit(),
+                        VSyncMode = GetGlobalVSyncMode(),
+                        PowerMode = GetGlobalPowerMode()
+                    };
+
+                    sw.Stop();
+                    CrashReporter.Log($"[DlssPresetService.FetchNvApiSettingsAsync] NVAPI reads completed in {sw.ElapsedMilliseconds}ms");
+                    return snapshot;
+                }
+                finally
+                {
+                    _sessionLock.Release();
+                }
+            });
+
+            var completedTask = await Task.WhenAny(fetchTask, Task.Delay(timeoutMs));
+
+            if (completedTask == fetchTask)
+            {
+                return await fetchTask;
+            }
+            else
+            {
+                CrashReporter.Log($"[DlssPresetService.FetchNvApiSettingsAsync] NVAPI reads timed out after {timeoutMs}ms — returning defaults");
+                return NvApiSettingsSnapshot.Default;
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.FetchNvApiSettingsAsync] Exception: {ex.Message}");
+            return NvApiSettingsSnapshot.Default;
+        }
+    }
 
 }

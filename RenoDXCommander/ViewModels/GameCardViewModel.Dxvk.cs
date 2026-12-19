@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Xaml;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
@@ -42,19 +43,22 @@ public partial class GameCardViewModel
     /// </summary>
     private bool HasHigherApiDetected =>
         DetectedApis.Contains(GraphicsApiType.DirectX12)
-        || DetectedApis.Contains(GraphicsApiType.Vulkan)
-        || (GraphicsApi == GraphicsApiType.DirectX11
-            && (EngineHint.StartsWith("Unreal Engine", StringComparison.OrdinalIgnoreCase) || EngineHint is "Unreal (Legacy)"));
+        || DetectedApis.Contains(GraphicsApiType.Vulkan);
 
     public bool IsDxvkToggleVisible =>
-        // DX11 is intentionally excluded — DXVK on Windows provides marginal to negative
-        // performance for DX11 games, and causes overlay/fullscreen/VRR issues.
-        // The DX11 install code is still in place; re-add DirectX11 here when ready.
+        // RenoDX's Source engine mod brings its own DXVK (ReShade proxy); RHI's DXVK would replace it
+        (Mod?.IsGenericSource != true || InstalledRecord == null || DxvkRecord != null) &&
+        // DX8/DX9/DX10/DX11 games are eligible for DXVK.
+        // HasHigherApiDetected blocks: games with DX12/Vulkan detected, or DX11 Unreal Engine titles
+        // (which commonly support DX12 alongside DX11 and don't benefit from DXVK).
         (GraphicsApi is GraphicsApiType.DirectX8
                      or GraphicsApiType.DirectX9
-                     or GraphicsApiType.DirectX10)
+                     or GraphicsApiType.DirectX10
+                     or GraphicsApiType.DirectX11)
         && !HasHigherApiDetected
-        || DxvkRecord?.InstalledDlls.Contains("d3d9.dll") == true; // Keep visible when direct DX9 mode is active (API switched to Vulkan)
+        || DxvkRecord?.InstalledDlls.Contains("d3d9.dll") == true   // DX9 direct mode: API switched to Vulkan, keep visible
+        || DxvkRecord?.InstalledDlls.Contains("d3d11.dll") == true  // DX11 mode: API switched to Vulkan, keep visible
+        || DxvkRecord?.InstalledDlls.Contains("dxgi.dll") == true;  // DX11 mode: dxgi.dll also signals DX10/DX11 install
 
     /// <summary>
     /// DXVK toggle is enabled when visible AND not blacklisted AND the API is not
@@ -70,11 +74,11 @@ public partial class GameCardViewModel
     /// </summary>
     public string? DxvkToggleTooltip =>
         IsDxvkToggleEnabled ? null
-        : IsDxvkBlacklisted ? "DXVK is blocked for this game due to anti-cheat software."
+        : IsDxvkBlacklisted ? L("DXVK is blocked for this game due to anti-cheat software.")
         : GraphicsApi == GraphicsApiType.Unknown && !HasDxvkApiOverride
-            ? "DXVK cannot be enabled because the game's DirectX version could not be determined."
+            ? L("DXVK cannot be enabled because the game's DirectX version could not be determined.")
         : GraphicsApi is GraphicsApiType.DirectX12 or GraphicsApiType.Vulkan or GraphicsApiType.OpenGL
-            ? $"DXVK does not support {GraphicsApi}. It only translates DirectX 8/9/10/11 to Vulkan."
+            ? L("DXVK does not support {0}. It only translates DirectX 8/9/10/11 to Vulkan.", GraphicsApi)
         : null;
 
     // ── DXVK computed properties ──────────────────────────────────────────────────
@@ -83,10 +87,10 @@ public partial class GameCardViewModel
     public string DxvkStatusDot => DxvkStatus == GameStatus.UpdateAvailable ? "🟢"
         : DxvkStatus == GameStatus.Installed ? "🟢" : "⚪";
 
-    public string DxvkActionLabel => DxvkIsInstalling ? "Installing..."
-        : DxvkStatus == GameStatus.UpdateAvailable ? "⬆  Update DXVK"
-        : DxvkStatus == GameStatus.Installed ? "↺  Reinstall DXVK"
-        : "⬇  Install DXVK";
+    public string DxvkActionLabel => DxvkIsInstalling ? L("Installing...")
+        : DxvkStatus == GameStatus.UpdateAvailable ? L("⬆  Update DXVK")
+        : DxvkStatus == GameStatus.Installed ? L("↺  Reinstall DXVK")
+        : L("⬇  Install DXVK");
 
     public string DxvkBtnBackground  => DxvkStatus == GameStatus.UpdateAvailable ? "#201838" : "#182840";
     public string DxvkBtnForeground  => DxvkStatus == GameStatus.UpdateAvailable ? "#B898E8" : "#7AACDD";
@@ -96,18 +100,18 @@ public partial class GameCardViewModel
     public Visibility DxvkDeleteVisibility   => DxvkStatus == GameStatus.Installed || DxvkStatus == GameStatus.UpdateAvailable
         ? Visibility.Visible : Visibility.Collapsed;
 
-    public string DxvkStatusText => DxvkIsInstalling ? "Installing…"
-        : DxvkStatus == GameStatus.UpdateAvailable ? "Update"
-        : DxvkStatus == GameStatus.Installed ? (DxvkInstalledVersion ?? "Installed")
-        : "Ready";
+    public string DxvkStatusText => DxvkIsInstalling ? N("Installing…")
+        : DxvkStatus == GameStatus.UpdateAvailable ? N("Update")
+        : DxvkStatus == GameStatus.Installed ? (DxvkInstalledVersion ?? N("Installed"))
+        : N("Ready");
     public string DxvkStatusColor => DxvkIsInstalling ? "#D4A856"
         : DxvkStatus == GameStatus.UpdateAvailable ? "#B898E8"
         : DxvkStatus == GameStatus.Installed ? "#5ECB7D"
         : "#A0AABB";
     public string DxvkShortAction => DxvkIsInstalling ? "…"
-        : DxvkStatus == GameStatus.UpdateAvailable ? "⬆ Update"
-        : DxvkStatus == GameStatus.Installed ? "↺ Reinstall"
-        : "⬇ Install";
+        : DxvkStatus == GameStatus.UpdateAvailable ? L("⬆ Update")
+        : DxvkStatus == GameStatus.Installed ? L("↺ Reinstall")
+        : L("⬇ Install");
 
     public bool IsDxvkNotInstalling => !DxvkIsInstalling;
     public bool IsDxvkInstalled => DxvkStatus == GameStatus.Installed || DxvkStatus == GameStatus.UpdateAvailable;

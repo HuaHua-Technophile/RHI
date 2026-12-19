@@ -19,18 +19,24 @@ public class WindowStateManager
     private IntPtr _origWndProc;
     private NativeInterop.WndProcDelegate? _wndProcDelegate; // prevent GC
     private OleDropTarget? _oleDropTarget; // prevent GC of COM drop target
+    private bool _oleInitialized;
 
-    private static readonly string _windowSettingsPath = System.IO.Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "window_main.json");
+    /// <summary>
+    /// UTC ticks of the last system resume from sleep/hibernate.
+    /// Zero if no resume has been observed this session.
+    /// Read by the heartbeat timer to apply a 30s grace period after wake.
+    /// </summary>
+    /// <summary>A device was plugged in or removed (UI thread; can come several times for one device).</summary>
+    internal Action? DevicesChanged { get; set; }
+    internal long LastResumeUtcTicks; // read/write via Interlocked
+
+    /// <summary>Counter for unexpected WM_APP (0x8000) messages that don't match the tray icon signature.</summary>
+    private int _unexpectedWmAppCount;
+
+    private static readonly string _windowSettingsPath = RhiPaths.Combine("window_main.json");
 
     // In-memory cache of window bounds (populated from file on first restore)
     private (int X, int Y, int W, int H)? _windowBounds;
-
-    // Compact-mode size locking
-    private bool _sizeLocked;
-    private bool _sizeLoggedOnce;
-    private (int W, int H) _compactSize = (1166, 840); // Fixed compact dimensions
 
     public WindowStateManager(Window window, IntPtr hwnd, DragDropHandler dragDropHandler, ICrashReporter crashReporter)
     {
@@ -44,49 +50,34 @@ public class WindowStateManager
     public IntPtr Hwnd => _hwnd;
 
     /// <summary>
-    /// Enables or disables window size locking for Compact mode.
-    /// When locked, WM_GETMINMAXINFO enforces both min and max track size
-    /// to the fixed compact dimensions, preventing user resizing.
+    /// Logs the windows owned by the UI thread: HWND, class name, IsWindow, and a WM_NULL PostMessage probe.
+    /// Call at startup and from the freeze block to detect missing or orphaned windows.
     /// </summary>
-    public void SetSizeLocked(bool locked) => _sizeLocked = locked;
-
-    /// <summary>
-    /// Captures the current window size and locks to it.
-    /// Used after WinUI's layout pass to lock to the actual rendered size
-    /// rather than a calculated size that may differ slightly.
-    /// </summary>
-    public void LockToCurrentSize()
+    public void LogWindowInventory(string context)
     {
-        if (!NativeInterop.GetWindowRect(_hwnd, out var rect)) return;
-        var w = rect.Right - rect.Left;
-        var h = rect.Bottom - rect.Top;
-        if (w < 100 || h < 100) return;
-
-        // Override the compact size with the actual window size (in physical pixels)
-        var dpi = NativeInterop.GetDpiForWindow(_hwnd);
-        var scale = dpi / 96.0;
-        _compactSize = ((int)(w / scale), (int)(h / scale));
-        _sizeLocked = true;
-        _crashReporter.Log($"[WindowStateManager.LockToCurrentSize] Locked to actual size: {w}x{h} (logical: {_compactSize.W}x{_compactSize.H}, DPI={dpi})");
-    }
-
-    /// <summary>
-    /// Resizes the window to the fixed compact dimensions, scaled for the current DPI.
-    /// Preserves the current window position (top-left corner).
-    /// </summary>
-    public void ApplyCompactSize()
-    {
-        var dpi = NativeInterop.GetDpiForWindow(_hwnd);
-        var scale = dpi / 96.0;
-        var w = (int)(_compactSize.W * scale);
-        var h = (int)(_compactSize.H * scale);
-
-        NativeInterop.GetWindowRect(_hwnd, out var rect);
-        var beforeW = rect.Right - rect.Left;
-        var beforeH = rect.Bottom - rect.Top;
-        _crashReporter.Log($"[WindowStateManager.ApplyCompactSize] DPI={dpi}, scale={scale:F2}, target={w}x{h}, before={beforeW}x{beforeH}");
-        NativeInterop.SetWindowPos(_hwnd, IntPtr.Zero,
-            rect.Left, rect.Top, w, h, 0x0040 /* SWP_NOZORDER */);
+        try
+        {
+            var threadId = NativeInterop.GetCurrentThreadId();
+            var windows = new System.Collections.Generic.List<string>();
+            NativeInterop.EnumWindowsProc callback = (hwnd, _) =>
+            {
+                var sb = new System.Text.StringBuilder(256);
+                NativeInterop.GetClassName(hwnd, sb, sb.Capacity);
+                bool isValid = NativeInterop.IsWindow(hwnd);
+                bool posted  = NativeInterop.PostMessage(hwnd, NativeInterop.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+                windows.Add($"hwnd=0x{hwnd:X} class={sb} IsWindow={isValid} WM_NULL_posted={posted}");
+                return true;
+            };
+            NativeInterop.EnumThreadWindows(threadId, callback, IntPtr.Zero);
+            GC.KeepAlive(callback);
+            _crashReporter.Log(windows.Count > 0
+                ? $"[WindowStateManager.WindowInventory:{context}] {windows.Count} window(s) on UI thread: {string.Join(" | ", windows)}"
+                : $"[WindowStateManager.WindowInventory:{context}] No windows found on UI thread (threadId={threadId})");
+        }
+        catch (Exception ex)
+        {
+            _crashReporter.Log($"[WindowStateManager.WindowInventory:{context}] Failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -99,6 +90,7 @@ public class WindowStateManager
         _wndProcDelegate = new NativeInterop.WndProcDelegate(WndProc);
         NativeInterop.SetWindowLongPtr(_hwnd, NativeInterop.GWLP_WNDPROC,
             Marshal.GetFunctionPointerForDelegate(_wndProcDelegate));
+        HidNative.WatchDevices(_hwnd); // controllers: WM_DEVICECHANGE below
     }
 
     /// <summary>
@@ -108,6 +100,7 @@ public class WindowStateManager
     /// </summary>
     public void EnableDragAccept(bool launchDropHelper = true)
     {
+        if (_oleInitialized) return;
         // Allow drag messages through UIPI when running as admin
         NativeInterop.ChangeWindowMessageFilterEx(_hwnd, NativeInterop.WM_DROPFILES, NativeInterop.MSGFLT_ALLOW, IntPtr.Zero);
         NativeInterop.ChangeWindowMessageFilterEx(_hwnd, NativeInterop.WM_COPYGLOBALDATA, NativeInterop.MSGFLT_ALLOW, IntPtr.Zero);
@@ -138,6 +131,7 @@ public class WindowStateManager
                 return;
             }
 
+            _oleInitialized = true;
             _oleDropTarget = new OleDropTarget(this);
             int regHr = NativeInterop.RegisterDragDrop(_hwnd, _oleDropTarget);
             if (regHr != 0)
@@ -165,7 +159,7 @@ public class WindowStateManager
         try
         {
             var helperPath = Path.Combine(
-                Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory,
+                AppPaths.ExeDir,
                 "RHI.DropHelper.exe");
             if (!File.Exists(helperPath))
             {
@@ -179,21 +173,11 @@ public class WindowStateManager
             // Try to get the configured watch folder from settings
             try
             {
-                var settingsPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "RHI", "settings.json");
-                if (File.Exists(settingsPath))
-                {
-                    var json = File.ReadAllText(settingsPath);
-                    var doc = System.Text.Json.JsonDocument.Parse(json);
-                    if (doc.RootElement.TryGetProperty("AddonWatchFolder", out var awf))
-                    {
-                        var custom = awf.GetString();
-                        if (!string.IsNullOrWhiteSpace(custom)) watchFolder = custom;
-                    }
-                }
+                if (RenoDXCommander.Services.SettingsFile.Snapshot().TryGetValue("AddonWatchFolder", out var custom)
+                    && !string.IsNullOrWhiteSpace(custom))
+                    watchFolder = custom;
             }
-            catch { }
+            catch (Exception ex) { CrashReporter.Log($"[WindowStateManager.LaunchDropHelper] Failed to read AddonWatchFolder from settings, using default — {ex.Message}"); }
             File.WriteAllText(hwndFile, $"{_hwnd.ToInt64()}\n{watchFolder}");
 
             // Launch via explorer.exe to de-elevate (Explorer runs at medium integrity)
@@ -220,28 +204,19 @@ public class WindowStateManager
             var scale = dpi / 96.0;
             var mmi = Marshal.PtrToStructure<NativeInterop.MINMAXINFO>(lParam);
 
-            if (_sizeLocked)
-            {
-                // Lock both min and max to the compact size, preventing user resizing
-                var w = (int)(_compactSize.W * scale);
-                var h = (int)(_compactSize.H * scale);
-                if (!_sizeLoggedOnce)
-                {
-                    _crashReporter.Log($"[WindowStateManager.WndProc] WM_GETMINMAXINFO locked: DPI={dpi}, scale={scale:F2}, lock={w}x{h}");
-                    _sizeLoggedOnce = true;
-                }
-                mmi.ptMinTrackSize = new System.Drawing.Point(w, h);
-                mmi.ptMaxTrackSize = new System.Drawing.Point(w, h);
-            }
-            else
-            {
-                mmi.ptMinTrackSize = new System.Drawing.Point(
-                    (int)(NativeInterop.MinWindowWidth * scale),
-                    (int)(NativeInterop.MinWindowHeight * scale));
-            }
+            mmi.ptMinTrackSize = new System.Drawing.Point(
+                (int)(NativeInterop.MinWindowWidth * scale),
+                (int)(NativeInterop.MinWindowHeight * scale));
 
             Marshal.StructureToPtr(mmi, lParam, false);
             return IntPtr.Zero;
+        }
+
+        // Save window position/size when the user finishes a resize or move drag.
+        // This means the bounds are always up to date, surviving End Task or installer-triggered restarts.
+        if (msg == (uint)NativeInterop.WM_EXITSIZEMOVE)
+        {
+            SaveWindowBounds();
         }
 
         if (msg == NativeInterop.WM_DROPFILES)
@@ -252,8 +227,35 @@ public class WindowStateManager
 
         if (msg == (uint)TrayIconService.WM_TRAYICON)
         {
-            TrayIconService.HandleTrayMessage(lParam);
-            return IntPtr.Zero;
+            // Guard: only handle genuine tray callbacks (wParam == icon ID 1, lParam low word is a mouse message).
+            // If something else sends WM_APP (0x8000) to our hwnd and we swallow it, we might drop
+            // a framework wake-up message. Forward non-tray 0x8000 messages to avoid that.
+            bool isTrayCallback = (wParam.ToInt64() == 1) && ((lParam.ToInt64() & 0xFFFF) is
+                0x0200 or 0x0201 or 0x0202 or 0x0203 or 0x0204 or 0x0205 or 0x0206 or // WM_MOUSE*
+                0x020A or 0x020E or // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+                0x007F); // NIN_BALLOONSHOW and similar tray notifications
+            if (isTrayCallback)
+            {
+                TrayIconService.HandleTrayMessage(lParam);
+                return IntPtr.Zero;
+            }
+            // Log the first few unexpected 0x8000 messages — may indicate a message ID collision.
+            int seen = System.Threading.Interlocked.Increment(ref _unexpectedWmAppCount);
+            if (seen <= 10)
+                _crashReporter.Log($"[WindowStateManager.WndProc] Unexpected 0x8000 message (not tray): wParam=0x{wParam.ToInt64():X} lParam=0x{lParam.ToInt64():X} (occurrence {seen})");
+            return NativeInterop.CallWindowProc(_origWndProc, hWnd, msg, wParam, lParam);
+        }
+
+        if (msg == NativeInterop.WM_DEVICECHANGE &&
+            (uint)wParam is NativeInterop.DBT_DEVNODES_CHANGED or NativeInterop.DBT_DEVICEARRIVAL or NativeInterop.DBT_DEVICEREMOVECOMPLETE)
+            DevicesChanged?.Invoke();
+
+        if (msg == NativeInterop.WM_POWERBROADCAST &&
+            ((uint)wParam == NativeInterop.PBT_APMRESUMEAUTOMATIC ||
+             (uint)wParam == NativeInterop.PBT_APMRESUMESUSPEND))
+        {
+            System.Threading.Interlocked.Exchange(ref LastResumeUtcTicks, DateTime.UtcNow.Ticks);
+            _crashReporter.Log($"[WindowStateManager.WndProc] WM_POWERBROADCAST: system resumed from sleep at {DateTime.UtcNow:HH:mm:ss.fff} UTC — freeze detection suppressed for 30s");
         }
 
         return NativeInterop.CallWindowProc(_origWndProc, hWnd, msg, wParam, lParam);
@@ -281,71 +283,125 @@ public class WindowStateManager
             NativeInterop.DragFinish(hDrop);
 
             // Process on the UI thread via DragDropHandler
-            _window.DispatcherQueue.TryEnqueue(async () =>
-            {
-                foreach (var path in paths)
-                {
-                    var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
-
-                    // .url shortcut files — parse the URL inside and route to ProcessDroppedUrl
-                    if (ext == ".url")
-                    {
-                        try
-                        {
-                            var url = DragDropHandler.ParseUrlFromShortcutFile(path);
-                            if (!string.IsNullOrEmpty(url))
-                            {
-                                _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Parsed URL from .url file '{Path.GetFileName(path)}': {url}");
-                                await _dragDropHandler.ProcessDroppedUrl(url);
-                            }
-                            else
-                            {
-                                _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] No URL found in .url file '{Path.GetFileName(path)}' — skipping");
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Error processing .url file '{Path.GetFileName(path)}' — {ex.Message}");
-                        }
-                        continue;
-                    }
-
-                    if (ext is ".addon64" or ".addon32"
-                        && Path.GetFileName(path).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase)
-                        && !Path.GetFileName(path).StartsWith("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
-                        && !Path.GetFileName(path).StartsWith("renodx-dlss.", StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { await _dragDropHandler.ProcessDroppedAddon(path); }
-                        catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Addon error — {ex.Message}"); }
-                        continue;
-                    }
-
-                    if (ext == ".ini")
-                    {
-                        try { await _dragDropHandler.ProcessDroppedPreset(path); }
-                        catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Preset error — {ex.Message}"); }
-                        continue;
-                    }
-
-                    if (DragDropHandler.AllowedExtensions.Contains(ext) && ext != ".exe"
-                        && ext is not ".addon64" and not ".addon32")
-                    {
-                        try { await _dragDropHandler.ProcessDroppedArchive(path); }
-                        catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Archive error — {ex.Message}"); }
-                        continue;
-                    }
-
-                    if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { await _dragDropHandler.ProcessDroppedExe(path); }
-                        catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Exe error — {ex.Message}"); }
-                    }
-                }
-            });
+            // NOTE: Use fire-and-forget pattern to avoid TryEnqueue(async) which detaches continuations
+            _window.DispatcherQueue.TryEnqueue(() => _ = ProcessWin32DropAsync(paths));
         }
         catch (Exception ex)
         {
             _crashReporter.Log($"[WindowStateManager.HandleWin32Drop] Failed — {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Async helper for processing Win32 dropped files. Called from TryEnqueue to stay on UI thread.
+    /// </summary>
+    private async Task ProcessWin32DropAsync(List<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
+
+            // .url shortcut files — parse the URL inside and route to ProcessDroppedUrl
+            if (ext == ".url")
+            {
+                try
+                {
+                    var url = DragDropHandler.ParseUrlFromShortcutFile(path);
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Parsed URL from .url file '{Path.GetFileName(path)}': {url}");
+                        await _dragDropHandler.ProcessDroppedUrl(url);
+                    }
+                    else
+                    {
+                        _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] No URL found in .url file '{Path.GetFileName(path)}' — skipping");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Error processing .url file '{Path.GetFileName(path)}' — {ex.Message}");
+                }
+                continue;
+            }
+
+            if (ext is ".addon64" or ".addon32"
+                && Path.GetFileName(path).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase)
+                && !Path.GetFileName(path).StartsWith("renodx-dlss5", StringComparison.OrdinalIgnoreCase)
+                && !Path.GetFileName(path).StartsWith("renodx-dlss.", StringComparison.OrdinalIgnoreCase))
+            {
+                try { await _dragDropHandler.ProcessDroppedAddon(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Addon error — {ex.Message}"); }
+                continue;
+            }
+
+            if (ext == ".ini")
+            {
+                try { await _dragDropHandler.ProcessDroppedPreset(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Preset error — {ex.Message}"); }
+                continue;
+            }
+
+            if (DragDropHandler.AllowedExtensions.Contains(ext) && ext != ".exe"
+                && ext is not ".addon64" and not ".addon32")
+            {
+                try { await _dragDropHandler.ProcessDroppedArchive(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Archive error — {ex.Message}"); }
+                continue;
+            }
+
+            if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                try { await _dragDropHandler.ProcessDroppedExe(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessWin32DropAsync] Exe error — {ex.Message}"); }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Async helper for processing OLE dropped files. Called from TryEnqueue to stay on UI thread.
+    /// </summary>
+    internal async Task ProcessOleDropFilesAsync(List<string> filePaths)
+    {
+        foreach (var path in filePaths)
+        {
+            var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
+
+            if (ext is ".addon64" or ".addon32"
+                && Path.GetFileName(path).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase))
+            {
+                try { await _dragDropHandler.ProcessDroppedAddon(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessOleDropFilesAsync] Addon error — {ex.Message}"); }
+                continue;
+            }
+
+            if (DragDropHandler.AllowedExtensions.Contains(ext) && ext != ".exe"
+                && ext is not ".addon64" and not ".addon32")
+            {
+                try { await _dragDropHandler.ProcessDroppedArchive(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessOleDropFilesAsync] Archive error — {ex.Message}"); }
+                continue;
+            }
+
+            if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                try { await _dragDropHandler.ProcessDroppedExe(path); }
+                catch (Exception ex) { _crashReporter.Log($"[WindowStateManager.ProcessOleDropFilesAsync] Exe error — {ex.Message}"); }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Async helper for processing OLE dropped URL. Called from TryEnqueue to stay on UI thread.
+    /// </summary>
+    internal async Task ProcessOleDropUrlAsync(string url)
+    {
+        try
+        {
+            await _dragDropHandler.ProcessDroppedUrl(url);
+        }
+        catch (Exception ex)
+        {
+            _crashReporter.Log($"[WindowStateManager.ProcessOleDropUrlAsync] ProcessDroppedUrl error — {ex.Message}");
         }
     }
 
@@ -364,16 +420,10 @@ public class WindowStateManager
                 doc.TryGetProperty("W", out var uw) && doc.TryGetProperty("H", out var uh))
                 _windowBounds = (ux.GetInt32(), uy.GetInt32(), uw.GetInt32(), uh.GetInt32());
 
-            // Legacy migration: old format stored FullX/FullY or CompactX/CompactY — prefer Compact (closest to new layout)
-            if (_windowBounds == null &&
-                doc.TryGetProperty("CompactX", out var cx) && doc.TryGetProperty("CompactY", out var cy) &&
-                doc.TryGetProperty("CompactW", out var cw) && doc.TryGetProperty("CompactH", out var ch))
-                _windowBounds = (cx.GetInt32(), cy.GetInt32(), cw.GetInt32(), ch.GetInt32());
 
-            if (_windowBounds == null &&
-                doc.TryGetProperty("FullX", out var fx) && doc.TryGetProperty("FullY", out var fy) &&
-                doc.TryGetProperty("FullW", out var fw) && doc.TryGetProperty("FullH", out var fh))
-                _windowBounds = (fx.GetInt32(), fy.GetInt32(), fw.GetInt32(), fh.GetInt32());
+            bool restoreMaximized = !positionOnly
+                && doc.TryGetProperty("Maximized", out var maxProp)
+                && maxProp.GetBoolean();
 
             // Apply the bounds
             if (_windowBounds is var (x, y, w, h) && w >= 400 && h >= 300 && w <= 7680 && h <= 4320)
@@ -387,24 +437,33 @@ public class WindowStateManager
                     if (NativeInterop.GetMonitorInfo(hMonitor, ref mi))
                     {
                         var work = mi.rcWork;
-                        // Ensure bottom edge doesn't exceed work area
-                        if (y + h > work.Bottom)
-                            y = work.Bottom - h;
-                        // Ensure top edge isn't above work area
-                        if (y < work.Top)
-                            y = work.Top;
-                        // Ensure right edge doesn't exceed work area
-                        if (x + w > work.Right)
-                            x = work.Right - w;
-                        // Ensure left edge isn't off-screen
-                        if (x < work.Left)
-                            x = work.Left;
+                        if (y + h > work.Bottom) y = work.Bottom - h;
+                        if (y < work.Top)        y = work.Top;
+                        if (x + w > work.Right)  x = work.Right - w;
+                        if (x < work.Left)       x = work.Left;
                     }
                 }
 
-                if (positionOnly)
+                if (restoreMaximized)
                 {
-                    // Restore position only — size will be set by ApplyCompactSize
+                    // Use SetWindowPlacement to atomically set both the restored rect and
+                    // SW_MAXIMIZE. This avoids the pseudo-maximized bug where calling
+                    // SetWindowPos on an already-maximized window produces an invalid state.
+                    var placement = new NativeInterop.WINDOWPLACEMENT();
+                    placement.length = System.Runtime.InteropServices.Marshal.SizeOf<NativeInterop.WINDOWPLACEMENT>();
+                    NativeInterop.GetWindowPlacement(_hwnd, ref placement); // read flags/min position
+                    placement.showCmd        = NativeInterop.SW_MAXIMIZE;
+                    placement.rcNormalPosition = new NativeInterop.RECT
+                    {
+                        Left   = x,
+                        Top    = y,
+                        Right  = x + w,
+                        Bottom = y + h,
+                    };
+                    NativeInterop.SetWindowPlacement(_hwnd, ref placement);
+                }
+                else if (positionOnly)
+                {
                     NativeInterop.GetWindowRect(_hwnd, out var current);
                     var curW = current.Right - current.Left;
                     var curH = current.Bottom - current.Top;
@@ -415,14 +474,8 @@ public class WindowStateManager
                     NativeInterop.SetWindowPos(_hwnd, IntPtr.Zero, x, y, w, h, 0x0040 /* SWP_NOZORDER */);
                 }
             }
-
-            // Restore maximized state if it was saved (skip for compact mode)
-            if (!positionOnly && doc.TryGetProperty("Maximized", out var maxProp) && maxProp.GetBoolean())
-            {
-                NativeInterop.ShowWindow(_hwnd, NativeInterop.SW_MAXIMIZE);
-            }
         }
-        catch { }
+        catch (Exception ex) { CrashReporter.Log($"[WindowStateManager.TryRestoreWindowBounds] Failed to restore window bounds — {ex.Message}"); }
     }
 
     /// <summary>Captures the current window rect into the in-memory cache.</summary>
@@ -436,20 +489,7 @@ public class WindowStateManager
             if (w < 100 || h < 100) return;
             _windowBounds = (r.Left, r.Top, w, h);
         }
-        catch { }
-    }
-
-    /// <summary>Restores the cached window bounds, if available.</summary>
-    public void RestoreWindowBounds()
-    {
-        try
-        {
-            if (_windowBounds is var (x, y, w, h) && w >= 400 && h >= 300 && w <= 7680 && h <= 4320)
-            {
-                NativeInterop.SetWindowPos(_hwnd, IntPtr.Zero, x, y, w, h, 0x0040 /* SWP_NOZORDER */);
-            }
-        }
-        catch { }
+        catch (Exception) { /* Safe to ignore: runs from the window procedure (WM_EXITSIZEMOVE) and shutdown; keeps the previous cached bounds. */ }
     }
 
     /// <summary>
@@ -459,12 +499,9 @@ public class WindowStateManager
     /// </summary>
     public void CleanupOleDragDrop()
     {
-        if (_oleDropTarget == null)
-            return;
-
         try
         {
-            int hr = NativeInterop.RevokeDragDrop(_hwnd);
+            int hr = _oleDropTarget != null ? NativeInterop.RevokeDragDrop(_hwnd) : 0;
             if (hr != 0)
             {
                 _crashReporter.Log($"[WindowStateManager.CleanupOleDragDrop] RevokeDragDrop failed with HRESULT 0x{hr:X8} — continuing shutdown");
@@ -477,6 +514,11 @@ public class WindowStateManager
         finally
         {
             _oleDropTarget = null;
+            if (_oleInitialized)
+            {
+                _oleInitialized = false;
+                NativeInterop.OleUninitialize();
+            }
         }
     }
 
@@ -515,9 +557,9 @@ public class WindowStateManager
             }
             data["Maximized"] = isMaximized;
             var json = System.Text.Json.JsonSerializer.Serialize(data);
-            System.IO.File.WriteAllText(_windowSettingsPath, json);
+            RenoDXCommander.Services.FileHelper.WriteAllTextAtomic(_windowSettingsPath, json, "WindowStateManager.SaveWindowBounds");
         }
-        catch { }
+        catch (Exception) { /* Safe to ignore: runs from the window procedure (WM_EXITSIZEMOVE) and during shutdown; bounds are saved again on the next move/resize. */ }
     }
 
     // ── OLE IDropTarget implementation ──────────────────────────────────────────
@@ -592,35 +634,8 @@ public class WindowStateManager
                         pdwEffect = DROPEFFECT_COPY;
                         _owner._crashReporter.Log($"[OleDropTarget.Drop] Received {filePaths.Count} file(s) via CF_HDROP — routing to HandleWin32Drop logic");
 
-                        _owner._window.DispatcherQueue.TryEnqueue(async () =>
-                        {
-                            foreach (var path in filePaths)
-                            {
-                                var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
-
-                                if (ext is ".addon64" or ".addon32"
-                                    && Path.GetFileName(path).StartsWith("renodx-", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    try { await _owner._dragDropHandler.ProcessDroppedAddon(path); }
-                                    catch (Exception ex) { _owner._crashReporter.Log($"[OleDropTarget.Drop] Addon error — {ex.Message}"); }
-                                    continue;
-                                }
-
-                                if (DragDropHandler.AllowedExtensions.Contains(ext) && ext != ".exe"
-                                    && ext is not ".addon64" and not ".addon32")
-                                {
-                                    try { await _owner._dragDropHandler.ProcessDroppedArchive(path); }
-                                    catch (Exception ex) { _owner._crashReporter.Log($"[OleDropTarget.Drop] Archive error — {ex.Message}"); }
-                                    continue;
-                                }
-
-                                if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    try { await _owner._dragDropHandler.ProcessDroppedExe(path); }
-                                    catch (Exception ex) { _owner._crashReporter.Log($"[OleDropTarget.Drop] Exe error — {ex.Message}"); }
-                                }
-                            }
-                        });
+                        // NOTE: Use fire-and-forget pattern to avoid TryEnqueue(async) which detaches continuations
+                        _owner._window.DispatcherQueue.TryEnqueue(() => _ = _owner.ProcessOleDropFilesAsync(filePaths));
 
                         return 0;
                     }
@@ -658,17 +673,9 @@ public class WindowStateManager
                                                  || ext.Equals(".addon32", StringComparison.OrdinalIgnoreCase)))
                                 {
                                     pdwEffect = DROPEFFECT_COPY;
-                                    _owner._window.DispatcherQueue.TryEnqueue(async () =>
-                                    {
-                                        try
-                                        {
-                                            await _owner._dragDropHandler.ProcessDroppedUrl(url);
-                                        }
-                                        catch (Exception ex)
-                                        {
-                                            _owner._crashReporter.Log($"[OleDropTarget.Drop] ProcessDroppedUrl error — {ex.Message}");
-                                        }
-                                    });
+                                    // NOTE: Use fire-and-forget pattern to avoid TryEnqueue(async) which detaches continuations
+                                    var capturedUrl = url; // Capture for closure
+                                    _owner._window.DispatcherQueue.TryEnqueue(() => _ = _owner.ProcessOleDropUrlAsync(capturedUrl));
                                     return 0;
                                 }
                             }

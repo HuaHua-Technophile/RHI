@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using NvAPIWrapper;
 using NvAPIWrapper.DRS;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -12,22 +13,30 @@ namespace RenoDXCommander.Services;
 /// </summary>
 public partial class DlssPresetService
 {
+    // ── Session serialization lock ─────────────────────────────────────────────
+    // All _session access (reads AND writes) must be serialized — NvAPIWrapper's
+    // DriverSettingsSession is a COM wrapper and is not thread-safe for concurrent
+    // access from multiple thread-pool threads. Without this lock, concurrent panel
+    // reads and user-triggered writes can corrupt the internal COM object state,
+    // causing the UI thread's dispatcher to deadlock waiting for work that will
+    // never complete (observed as a permanent 12-second UI freeze).
+    //
+    // Safe to use blocking Wait() because every caller is already on a Task.Run
+    // background thread — the UI thread never acquires this lock directly.
+    private static readonly SemaphoreSlim _sessionLock = new SemaphoreSlim(1, 1);
+
     // ── Raw NVAPI P/Invoke for settings that NvAPIWrapper doesn't recognize ───
     [DllImport("nvapi64.dll", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr NvAPI_QueryInterface(uint id);
 
-    private const uint NVAPI_DRS_SET_SETTING_ID = 0x8A2CF5F5; // Primary (R610+), fallback: 0x577DD202
-    private const uint NVAPI_DRS_SET_SETTING_LEGACY_ID = 0x577DD202; // Legacy 3-param version (works for BINARY settings)
-    private const uint NVAPI_DRS_GET_SETTING_ID = 0xEA99498D; // Primary (R610+), fallback: 0x73BF8338
+    private const uint NVAPI_DRS_SET_SETTING_ID = 0x8A2CF5F5;
+    private const uint NVAPI_DRS_GET_SETTING_ID = 0xEA99498D;
     private const uint NVAPI_DRS_SAVE_SETTINGS_ID = 0xFCBC7E14;
     private const uint NVAPI_DRS_RESTORE_PROFILE_DEFAULT_ID = 0xFA5B6166;
     private const uint NVAPI_DRS_DELETE_PROFILE_SETTING_ID = 0xE4A26362;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NvAPI_DRS_SetSettingPtr_t(IntPtr hSession, IntPtr hProfile, IntPtr pSetting, uint x, uint y);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NvAPI_DRS_SetSettingLegacy_t(IntPtr hSession, IntPtr hProfile, IntPtr pSetting);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NvAPI_DRS_GetSettingPtr_t(IntPtr hSession, IntPtr hProfile, uint settingId, IntPtr pSetting, ref uint x);
@@ -42,7 +51,6 @@ public partial class DlssPresetService
     private delegate int NvAPI_DRS_DeleteProfileSetting_t(IntPtr hSession, IntPtr hProfile, uint settingId);
 
     private static NvAPI_DRS_SetSettingPtr_t? _nativeSetSettingPtr;
-    private static NvAPI_DRS_SetSettingLegacy_t? _nativeSetSettingLegacy;
     private static NvAPI_DRS_GetSettingPtr_t? _nativeGetSettingPtr;
     private static NvAPI_DRS_SaveSettings_t? _nativeSaveSettings;
     private static NvAPI_DRS_RestoreProfileDefault_t? _nativeRestoreProfileDefault;
@@ -52,15 +60,12 @@ public partial class DlssPresetService
     {
         if (_nativeSetSettingPtr != null) return;
         var setPtr = NvAPI_QueryInterface(NVAPI_DRS_SET_SETTING_ID);
-        var setLegacyPtr = NvAPI_QueryInterface(NVAPI_DRS_SET_SETTING_LEGACY_ID);
         var getPtr = NvAPI_QueryInterface(NVAPI_DRS_GET_SETTING_ID);
         var savePtr = NvAPI_QueryInterface(NVAPI_DRS_SAVE_SETTINGS_ID);
         var restorePtr = NvAPI_QueryInterface(NVAPI_DRS_RESTORE_PROFILE_DEFAULT_ID);
         var deletePtr = NvAPI_QueryInterface(NVAPI_DRS_DELETE_PROFILE_SETTING_ID);
         if (setPtr != IntPtr.Zero)
             _nativeSetSettingPtr = Marshal.GetDelegateForFunctionPointer<NvAPI_DRS_SetSettingPtr_t>(setPtr);
-        if (setLegacyPtr != IntPtr.Zero)
-            _nativeSetSettingLegacy = Marshal.GetDelegateForFunctionPointer<NvAPI_DRS_SetSettingLegacy_t>(setLegacyPtr);
         if (getPtr != IntPtr.Zero)
             _nativeGetSettingPtr = Marshal.GetDelegateForFunctionPointer<NvAPI_DRS_GetSettingPtr_t>(getPtr);
         if (savePtr != IntPtr.Zero)
@@ -76,10 +81,10 @@ public partial class DlssPresetService
     /// Used for settings that NvAPIWrapper doesn't recognize (SETTING_NOT_FOUND).
     /// Uses unmanaged memory with the exact struct size (12320 bytes) matching the driver's expectation.
     /// </summary>
-    private bool SetSettingRawNvApi(IntPtr sessionHandle, IntPtr profileHandle, uint settingId, uint value)
+    private bool SetSettingRawNvApi(IntPtr sessionHandle, IntPtr profileHandle, uint settingId, uint value, bool save = true)
     {
         EnsureNativeFunctions();
-        if (_nativeSetSettingPtr == null || _nativeSaveSettings == null) return false;
+        if (_nativeSetSettingPtr == null || (save && _nativeSaveSettings == null)) return false;
 
         // Allocate exactly 12320 bytes (the correct NVDRS_SETTING_V1 size as reported by NvAPIWrapper)
         const int STRUCT_SIZE = 12320;
@@ -116,11 +121,14 @@ public partial class DlssPresetService
                 return false;
             }
 
-            int saveResult = _nativeSaveSettings(sessionHandle);
-            if (saveResult != 0)
+            if (save)
             {
-                CrashReporter.Log($"[DlssPresetService.SetSettingRawNvApi] NvAPI_DRS_SaveSettings returned {saveResult}");
-                return false;
+                int saveResult = _nativeSaveSettings!(sessionHandle);
+                if (saveResult != 0)
+                {
+                    CrashReporter.Log($"[DlssPresetService.SetSettingRawNvApi] NvAPI_DRS_SaveSettings returned {saveResult}");
+                    return false;
+                }
             }
 
             CrashReporter.Log($"[DlssPresetService.SetSettingRawNvApi] Set 0x{settingId:X8}={value} via raw NVAPI");
@@ -133,12 +141,11 @@ public partial class DlssPresetService
     }
 
     /// <summary>
-    /// Sets a BINARY setting directly via raw NVAPI, bypassing NvAPIWrapper.
-    /// Replicates NVPI's StoreBinaryValue approach: settingType=1 (BINARY),
-    /// currentValue = [int32 length][data bytes].
-    /// Used for QWORD/binary settings like ReBAR Size Limit (0x000F00FF).
+    /// Sets a QWORD (64-bit integer) setting directly via raw NVAPI (settingType=4 / DRS_DWORD64).
+    /// Used for ReBAR Size Limit (0x000F00FF) which the driver stores as a 64-bit integer.
+    /// NvAPIWrapper has no UInt64 overload and incorrectly encodes it as Binary — use this instead.
     /// </summary>
-    private bool SetBinarySettingRawNvApi(IntPtr sessionHandle, IntPtr profileHandle, uint settingId, byte[] data)
+    private bool SetQwordSettingRawNvApi(IntPtr sessionHandle, IntPtr profileHandle, uint settingId, ulong value)
     {
         EnsureNativeFunctions();
         if (_nativeSetSettingPtr == null || _nativeSaveSettings == null) return false;
@@ -148,42 +155,28 @@ public partial class DlssPresetService
         try
         {
             unsafe { new Span<byte>((void*)ptr, STRUCT_SIZE).Clear(); }
-
-            // version at offset 0: size | (1 << 16)
-            Marshal.WriteInt32(ptr, 0, STRUCT_SIZE | (1 << 16));
-            // settingId at offset 4100
-            Marshal.WriteInt32(ptr, 4100, (int)settingId);
-            // settingType at offset 4104: 1 = BINARY (matches NVPI's NVDRS_BINARY_TYPE enum)
-            Marshal.WriteInt32(ptr, 4104, 1);
-            // settingLocation at offset 4108: 0 = CURRENT_PROFILE_LOCATION
-            Marshal.WriteInt32(ptr, 4108, 0);
-
-            // currentValue union at offset 8220:
-            // NVPI's binaryValue layout: [int32 length][data bytes]
-            Marshal.WriteInt32(ptr, 8220, data.Length);
-            Marshal.Copy(data, 0, ptr + 8224, data.Length);
+            Marshal.WriteInt32(ptr, 0, STRUCT_SIZE | (1 << 16)); // version
+            Marshal.WriteInt32(ptr, 4100, (int)settingId);        // settingId
+            Marshal.WriteInt32(ptr, 4104, 4);                     // settingType = 4 (DRS_DWORD64)
+            Marshal.WriteInt32(ptr, 4108, 0);                     // settingLocation = CURRENT_PROFILE
+            Marshal.WriteInt64(ptr, 8220, (long)value);           // 64-bit value at same offset as DWORD
 
             int result = _nativeSetSettingPtr(sessionHandle, profileHandle, ptr, 0, 0);
             if (result != 0)
             {
-                CrashReporter.Log($"[DlssPresetService.SetBinarySettingRawNvApi] NvAPI_DRS_SetSetting returned {result} for 0x{settingId:X8} (len={data.Length})");
+                CrashReporter.Log($"[DlssPresetService.SetQwordSettingRawNvApi] NvAPI_DRS_SetSetting returned {result} for 0x{settingId:X8}");
                 return false;
             }
-
             int saveResult = _nativeSaveSettings(sessionHandle);
             if (saveResult != 0)
             {
-                CrashReporter.Log($"[DlssPresetService.SetBinarySettingRawNvApi] NvAPI_DRS_SaveSettings returned {saveResult}");
+                CrashReporter.Log($"[DlssPresetService.SetQwordSettingRawNvApi] NvAPI_DRS_SaveSettings returned {saveResult}");
                 return false;
             }
-
-            CrashReporter.Log($"[DlssPresetService.SetBinarySettingRawNvApi] Set BINARY 0x{settingId:X8} (len={data.Length}) via raw NVAPI");
+            CrashReporter.Log($"[DlssPresetService.SetQwordSettingRawNvApi] Set QWORD 0x{settingId:X8} = 0x{value:X16}");
             return true;
         }
-        finally
-        {
-            Marshal.FreeHGlobal(ptr);
-        }
+        finally { Marshal.FreeHGlobal(ptr); }
     }
 
     /// <summary>
@@ -284,6 +277,43 @@ public partial class DlssPresetService
         }
     }
 
+    /// <summary>
+    /// Like <see cref="GetSettingRawNvApi"/>, but returns null unless the setting is stored on
+    /// this profile itself. NvAPI_DRS_GetSetting also returns values inherited from the
+    /// global/base profile; settingLocation (offset 4108) is 0 only for the profile's own value.
+    /// </summary>
+    private uint? GetOwnSettingRawNvApi(IntPtr sessionHandle, IntPtr profileHandle, uint settingId)
+    {
+        EnsureNativeFunctions();
+        if (_nativeGetSettingPtr == null) return null;
+
+        const int STRUCT_SIZE = 12320;
+        var ptr = Marshal.AllocHGlobal(STRUCT_SIZE);
+        try
+        {
+            unsafe
+            {
+                new Span<byte>((void*)ptr, STRUCT_SIZE).Clear();
+            }
+            Marshal.WriteInt32(ptr, 0, STRUCT_SIZE | (1 << 16));
+
+            uint extraParam = 0;
+            int result = _nativeGetSettingPtr(sessionHandle, profileHandle, settingId, ptr, ref extraParam);
+            if (result != 0)
+                return null;
+
+            const int NVDRS_CURRENT_PROFILE_LOCATION = 0;
+            if (Marshal.ReadInt32(ptr, 4108) != NVDRS_CURRENT_PROFILE_LOCATION)
+                return null;
+
+            return (uint)Marshal.ReadInt32(ptr, 8220);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
     // ── Setting IDs ───────────────────────────────────────────────────────────
     private const uint NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID = 0x10E41DF3;
     private const uint NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION_ID = 0x10E41DF7;
@@ -310,58 +340,65 @@ public partial class DlssPresetService
     private const uint MFG_DYNAMIC_MAX_COUNT_ID = 0x10562D0F;   // Off=0, 3x=2, 4x=3, 5x=4, 6x=5
     private const uint MFG_DYNAMIC_TARGET_FPS_ID = 0x10CF4125;  // Off=0, MaxRefresh=0x01000000, or FPS value directly
 
-    private const uint RENDER_SCALE_DEFAULT = 0x03;
     private const uint RENDER_SCALE_CUSTOM = 0x06;
 
     // ── Preset values ─────────────────────────────────────────────────────────
     public static (string Name, uint Value)[] SrPresets =
     [
-        ("Default", 0x00000000),
+        (N("Default"), 0x00000000),
         ("J - TF1", 0x0000000A),
         ("K - TF1", 0x0000000B),
         ("L - TF2", 0x0000000C),
         ("M - TF2", 0x0000000D),
-        ("NVIDIA Recommended", 0x00FFFFFF),
+        (N("NVIDIA Recommended"), 0x00FFFFFF),
     ];
 
     public static (string Name, uint Value)[] RrPresets =
     [
-        ("Default", 0x00000000),
+        (N("Default"), 0x00000000),
         ("D - TF1", 0x00000004),
         ("E - TF1", 0x00000005),
-        ("NVIDIA Recommended", 0x00FFFFFF),
+        (N("NVIDIA Recommended"), 0x00FFFFFF),
     ];
 
     public static (string Name, uint Value)[] FgPresets =
     [
-        ("Default", 0x00000000),
+        (N("Default"), 0x00000000),
         ("A", 0x00000001),
         ("B", 0x00000002),
-        ("NVIDIA Recommended", 0x00FFFFFE),
+        (N("NVIDIA Recommended"), 0x00FFFFFE),
     ];
 
     /// <summary>Neural Rendering (DLSS NR) presets. A–O are dev-only; merged via dlssPresetsDev.nr in manifest.</summary>
     public static (string Name, uint Value)[] NrPresets =
     [
-        ("Default", 0x00000000),
-        ("NVIDIA Recommended", 0x00FFFFFF),
+        (N("Default"), 0x00000000),
+        (N("NVIDIA Recommended"), 0x00FFFFFF),
+    ];
+
+    /// <summary>Multi Frame Generation (MFG) mode options for NVIDIA driver profiles (0x10308298).</summary>
+    public static readonly (string Name, uint Value)[] MfgModeOptions =
+    [
+        (N("Default"), 0u),
+        (N("Fixed"), 2u),
+        (N("Dynamic"), 4u),
     ];
 
     /// <summary>Named render scale options for SR and RR. "Custom" is handled separately via a TextBox.</summary>
     public static readonly (string Name, uint Value)[] RenderScaleOptions =
     [
-        ("Off", 0),
+        (N("Off"), 0),
         ("100% DLAA", 100),
-        ("99% DLAA Alt", 99),
-        ("88% DLAA Lite", 88),
-        ("77% Ultra Quality", 77),
-        ("75% Quality+", 75),
-        ("67% Quality", 67),
-        ("58% Balanced", 58),
-        ("50% Performance", 50),
-        ("45% Performance-", 45),
-        ("33% Ultra Perf", 33),
-        ("Custom", 0xFFFFFFFF), // Sentinel — actual value comes from TextBox
+        (N("99% DLAA Alt"), 99),
+        (N("88% DLAA Lite"), 88),
+        (N("77% Ultra Quality"), 77),
+        (N("75% Quality+"), 75),
+        (N("67% Quality"), 67),
+        (N("58% Balanced"), 58),
+        (N("50% Performance"), 50),
+        (N("45% Performance-"), 45),
+        (N("33% Ultra Perf"), 33),
+        (N("Custom"), 0xFFFFFFFF), // Sentinel — actual value comes from TextBox
     ];
 
     // ── State ─────────────────────────────────────────────────────────────────
@@ -380,24 +417,42 @@ public partial class DlssPresetService
     private void InvalidateProfileLookupCache() => _profileLookupCache.Clear();
 
     /// <summary>
-    /// Generic exe names excluded from profile matching — these appear in many games
-    /// and cause false matches against unrelated NVIDIA profiles.
+    /// Makes <paramref name="fresh"/> the session and closes the one it replaces. Each session holds a copy of the
+    /// driver's whole profile database (~16 MB native) until it's closed, and reloads used to just drop the old one.
+    /// Closed a minute later, not at once, because a caller may still be using one of its profiles.
     /// </summary>
-    private static readonly HashSet<string> _defaultExcludedExeNames = new(StringComparer.OrdinalIgnoreCase)
+    [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_session))]
+    private void SwapSession(DriverSettingsSession fresh)
     {
-        "Launcher.exe", "launcher.exe",
-        "EpicOnlineServicesInstaller.exe",
-        "UnityCrashHandler64.exe", "UnityCrashHandler32.exe",
-        "CrashReporter.exe", "CrashReportClient.exe",
-        "unins000.exe", "Uninstall.exe",
-        "dxsetup.exe", "DXSETUP.exe",
-        "vcredist_x64.exe", "vcredist_x86.exe",
-        "UE4PrereqSetup_x64.exe",
-        "crashpad_handler.exe",
-        "UbisoftConnectInstaller.exe",
-    };
+        var old = _session;
+        _session = fresh;
+        if (old == null || ReferenceEquals(old, fresh)) return;
+        _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(_ =>
+        {
+            if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+            {
+                CrashReporter.Log("[DlssPresetService.SwapSession] Lock busy; the previous session is left to the garbage collector");
+                return;
+            }
+            try { old.Dispose(); }
+            catch (Exception ex) when (ex is NvAPIWrapper.Native.Exceptions.NVIDIAApiException or InvalidOperationException or ObjectDisposedException)
+            {
+                CrashReporter.Log($"[DlssPresetService.SwapSession] Closing the previous session failed — {ex.Message}");
+            }
+            finally { _sessionLock.Release(); }
+        }, TaskScheduler.Default);
+    }
 
-    private HashSet<string> _excludedProfileExeNames = _defaultExcludedExeNames;
+    /// <summary>Exe names the manifest adds to the ones excluded from profile matching (profileExeExclusions).</summary>
+    private HashSet<string> _manifestExcludedExeNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Generic exes (launchers, crash handlers, redists) appear in many games and cause false matches
+    /// against unrelated NVIDIA profiles.
+    /// </summary>
+    private bool IsExcludedFromProfileMatch(string exeName)
+        => CustomGameExeScorer.IsNeverGameExe(exeName) || _manifestExcludedExeNames.Contains(exeName);
+
     private Dictionary<string, string>? _launchExeOverrides;
     private Dictionary<string, string>? _profileNameOverrides;
 
@@ -409,6 +464,12 @@ public partial class DlssPresetService
 
     public bool IsSupported => _isSupported;
 
+    /// <summary>
+    /// Raised (on a background thread) once NVAPI is ready. The game page shown at startup can be built
+    /// before then, which leaves DLSS / Driver Settings in their "no NVIDIA driver" state until rebuilt.
+    /// </summary>
+    public event Action? Initialized;
+
     /// <summary>The NVIDIA driver version string (e.g. "572.16") or empty if not available.</summary>
     public string DriverVersionString { get; private set; } = "";
 
@@ -417,12 +478,6 @@ public partial class DlssPresetService
 
     /// <summary>Counter for profiles created during the current batch operation. Reset before use.</summary>
     public int ProfilesCreatedCount { get; set; }
-
-    /// <summary>When true, the ReBAR enable warning dialog won't be shown again this session.</summary>
-    public bool ReBarWarningAcknowledged { get; set; }
-
-    /// <summary>When true, the ReBAR Optimized mode warning won't be shown again this session.</summary>
-    public bool ReBarOptimizedWarningAcknowledged { get; set; }
 
     /// <summary>
     /// Initializes NVAPI. Call once during app startup.
@@ -450,16 +505,14 @@ public partial class DlssPresetService
             }
             catch { DriverVersionString = ""; }
 
-            _session = DriverSettingsSession.CreateAndLoad();
-            _cachedProfiles = new Dictionary<string, DriverSettingsProfile>(StringComparer.OrdinalIgnoreCase);
-            foreach (var profile in _session.Profiles)
-            {
-                _cachedProfiles.TryAdd(profile.Name, profile);
-            }
-            InvalidateProfileLookupCache();
+            SwapSession(DriverSettingsSession.CreateAndLoad());
+            // Build all profile maps (case-insensitive, exact, case-twin set, normalized fuzzy index)
+            // in a single pass over _session.Profiles and assign atomically.
+            PopulateProfileCachesFromSession();
             _isSupported = true;
 
-            CrashReporter.Log($"[DlssPresetService.Initialize] NVAPI initialized, {_cachedProfiles.Count} profiles cached");
+            CrashReporter.Log($"[DlssPresetService.Initialize] NVAPI initialized, {_cachedProfiles?.Count ?? 0} profiles cached");
+            Initialized?.Invoke();
         }
         catch (Exception ex)
         {
@@ -511,13 +564,8 @@ public partial class DlssPresetService
     {
         if (manifest == null) return;
 
-        // Merge manifest exe exclusions with hardcoded defaults
-        if (manifest.ProfileExeExclusions is { Count: > 0 } exclusions)
-        {
-            _excludedProfileExeNames = new HashSet<string>(_defaultExcludedExeNames, StringComparer.OrdinalIgnoreCase);
-            foreach (var exe in exclusions)
-                _excludedProfileExeNames.Add(exe);
-        }
+        // On top of the built-in ones (CustomGameExeScorer.IsNeverGameExe)
+        _manifestExcludedExeNames = new HashSet<string>(manifest.ProfileExeExclusions ?? [], StringComparer.OrdinalIgnoreCase);
 
         // Store launch exe overrides for direct profile matching
         _launchExeOverrides = manifest.LaunchExeOverrides;
@@ -600,27 +648,56 @@ public partial class DlssPresetService
     public bool IsNrDriverOverrideActive(string gameName, string installPath)
         => GetPreset(gameName, installPath, DLSS_NR_LATEST_DLL_ID) == 1;
 
+    // ── Enable / disable the driver "Latest DLL" overrides ────────────────────
+
+    /// <summary>Writes 1 to DLSS_SR_LATEST_DLL_ID so the driver injects its own SR DLL for this game.</summary>
+    public bool SetSrDriverOverride(string gameName, string installPath, bool enable)
+    {
+        if (!enable) return DeletePreset(gameName, installPath, DLSS_SR_LATEST_DLL_ID);
+        return SetPreset(gameName, installPath, DLSS_SR_LATEST_DLL_ID, 1u);
+    }
+
+    /// <summary>Writes 1 to DLSS_RR_LATEST_DLL_ID so the driver injects its own RR DLL for this game.</summary>
+    public bool SetRrDriverOverride(string gameName, string installPath, bool enable)
+    {
+        if (!enable) return DeletePreset(gameName, installPath, DLSS_RR_LATEST_DLL_ID);
+        return SetPreset(gameName, installPath, DLSS_RR_LATEST_DLL_ID, 1u);
+    }
+
+    /// <summary>Writes 1 to DLSS_FG_LATEST_DLL_ID so the driver injects its own FG DLL for this game.</summary>
+    public bool SetFgDriverOverride(string gameName, string installPath, bool enable)
+    {
+        if (!enable) return DeletePreset(gameName, installPath, DLSS_FG_LATEST_DLL_ID);
+        return SetPreset(gameName, installPath, DLSS_FG_LATEST_DLL_ID, 1u);
+    }
+
+    /// <summary>Clears all three Latest DLL driver overrides for a game in a single session save.</summary>
+    public void ClearAllDriverOverrides(string gameName, string installPath)
+    {
+        DeletePresetsBatch(gameName, installPath,
+            stackalloc uint[] { DLSS_SR_LATEST_DLL_ID, DLSS_RR_LATEST_DLL_ID, DLSS_FG_LATEST_DLL_ID });
+    }
+
     // ── Set presets ───────────────────────────────────────────────────────────
 
     public bool SetSrPreset(string gameName, string installPath, uint preset)
     {
         if (preset == 0x00000000u)
         {
-            // Delete the setting so it inherits from global/base profile
-            DeletePreset(gameName, installPath, NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID);
-            DeletePreset(gameName, installPath, DLSS_SR_PRESET_OVERRIDE_ID);
+            // Delete both settings in one session save so they inherit from global/base profile
+            DeletePresetsBatch(gameName, installPath,
+                stackalloc uint[] { NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID, DLSS_SR_PRESET_OVERRIDE_ID });
             return true;
         }
 
-        var result = SetPreset(gameName, installPath, NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID, preset);
-        if (result)
-        {
-            // Set the companion "Preset Override" setting so the driver knows to apply it
-            uint overrideMode = preset == 0x00FFFFFFu ? 0x00000001u  // NVIDIA Recommended
-                              : 0x00000002u;                         // Custom (any specific preset)
-            SetPreset(gameName, installPath, DLSS_SR_PRESET_OVERRIDE_ID, overrideMode);
-        }
-        return result;
+        uint overrideMode = preset == 0x00FFFFFFu ? 0x00000001u  // NVIDIA Recommended
+                          : 0x00000002u;                         // Custom (any specific preset)
+        return SetPresetsBatch(gameName, installPath,
+            stackalloc (uint, uint)[]
+            {
+                (NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID, preset),
+                (DLSS_SR_PRESET_OVERRIDE_ID, overrideMode),
+            });
     }
 
     public bool SetRrPreset(string gameName, string installPath, uint preset)
@@ -687,13 +764,148 @@ public partial class DlssPresetService
     public bool DeleteMfgDynamicTargetFps(string gameName, string installPath)
         => DeletePreset(gameName, installPath, MFG_DYNAMIC_TARGET_FPS_ID);
 
-    /// <summary>Public wrapper for DeletePreset — allows callers to delete any setting by ID for global inheritance.</summary>
-    public bool DeletePresetPublic(string gameName, string installPath, uint settingId)
-        => DeletePreset(gameName, installPath, settingId);
-
     /// <summary>Sets the per-game FPS Limiter V3 value. Used to disable the driver cap when a software limiter is installed.</summary>
     public bool SetPerGameFpsLimit(string gameName, string installPath, uint fps)
         => SetPreset(gameName, installPath, FPS_LIMITER_V3_ID, fps);
+
+    /// <summary>
+    /// Gets the FPS Limiter V3 value set on this game's own profile.
+    /// Returns null when the game has no value of its own (it follows the global limit).
+    /// </summary>
+    public uint? GetPerGameFpsLimit(string gameName, string installPath)
+    {
+        if (!_isSupported || _session == null || _cachedProfiles == null) return null;
+        if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+        {
+            CrashReporter.Log($"[DlssPresetService.GetPerGameFpsLimit] Lock timeout for '{gameName}' — NVAPI may be hung.");
+            return null;
+        }
+        try
+        {
+            var profile = FindProfile(gameName, installPath);
+            if (profile == null) return null;
+            var sH = GetHandlePtr(_session.Handle);
+            var pH = GetHandlePtr(profile.Handle);
+            if (sH == IntPtr.Zero || pH == IntPtr.Zero) return null;
+            return GetOwnSettingRawNvApi(sH, pH, FPS_LIMITER_V3_ID);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.GetPerGameFpsLimit] Error for '{gameName}' — {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            _sessionLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// A setting's value in the game's own profile, or null when the game has none of its own (it inherits).
+    /// Unlike GetPreset, which returns 0 for "not set" and so can't tell that apart from a real 0 / Off.
+    /// </summary>
+    private uint? GetOwnPreset(string gameName, string installPath, uint settingId)
+    {
+        if (!_isSupported || _session == null || _cachedProfiles == null) return null;
+        if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+        {
+            CrashReporter.Log($"[DlssPresetService.GetOwnPreset] Lock timeout for '{gameName}' — NVAPI may be hung.");
+            return null;
+        }
+        try
+        {
+            var profile = FindProfile(gameName, installPath);
+            if (profile == null) return null;
+            var sH = GetHandlePtr(_session.Handle);
+            var pH = GetHandlePtr(profile.Handle);
+            if (sH == IntPtr.Zero || pH == IntPtr.Zero) return null;
+            return GetOwnSettingRawNvApi(sH, pH, settingId);
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.GetOwnPreset] Error for '{gameName}' 0x{settingId:X8} — {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            _sessionLock.Release();
+        }
+    }
+
+    /// <summary>Removes the game's own FPS Limiter V3 value so it follows the global limit again.</summary>
+    public bool ClearPerGameFpsLimit(string gameName, string installPath)
+    {
+        if (!_isSupported || _session == null || _cachedProfiles == null) return false;
+        if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+        {
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameFpsLimit] Lock timeout for '{gameName}' — NVAPI may be hung. Skipping.");
+            return false;
+        }
+        try
+        {
+            var profile = FindProfile(gameName, installPath);
+            if (profile == null) return true; // no profile = nothing to clear
+            var sH = GetHandlePtr(_session.Handle);
+            var pH = GetHandlePtr(profile.Handle);
+            if (sH == IntPtr.Zero || pH == IntPtr.Zero) return false;
+            if (GetOwnSettingRawNvApi(sH, pH, FPS_LIMITER_V3_ID) == null) return true; // already following global
+            bool ok = DeleteSettingRawNvApi(sH, pH, FPS_LIMITER_V3_ID);
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameFpsLimit] '{gameName}' → global ({(ok ? "ok" : "failed")})");
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameFpsLimit] Error for '{gameName}' — {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            _sessionLock.Release();
+        }
+    }
+
+    /// <summary>Sets the per-game Background Application Max Frame Rate (0x10835005). 0 = Off.</summary>
+    public bool SetPerGameBackgroundFpsLimit(string gameName, string installPath, uint fps)
+        => SetPreset(gameName, installPath, BACKGROUND_FPS_LIMITER_ID, fps);
+
+    /// <summary>
+    /// Gets the Background Application Max Frame Rate (0x10835005) set on this game's own profile.
+    /// Returns null when the game has no value of its own (it follows the global limit).
+    /// </summary>
+    public uint? GetPerGameBackgroundFpsLimit(string gameName, string installPath)
+        => GetOwnPreset(gameName, installPath, BACKGROUND_FPS_LIMITER_ID);
+
+    /// <summary>Removes the game's own Background Application Max Frame Rate value so it follows the global limit again.</summary>
+    public bool ClearPerGameBackgroundFpsLimit(string gameName, string installPath)
+    {
+        if (!_isSupported || _session == null || _cachedProfiles == null) return false;
+        if (!_sessionLock.Wait(millisecondsTimeout: 5_000))
+        {
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameBackgroundFpsLimit] Lock timeout for '{gameName}' — NVAPI may be hung. Skipping.");
+            return false;
+        }
+        try
+        {
+            var profile = FindProfile(gameName, installPath);
+            if (profile == null) return true;
+            var sH = GetHandlePtr(_session.Handle);
+            var pH = GetHandlePtr(profile.Handle);
+            if (sH == IntPtr.Zero || pH == IntPtr.Zero) return false;
+            if (GetOwnSettingRawNvApi(sH, pH, BACKGROUND_FPS_LIMITER_ID) == null) return true;
+            bool ok = DeleteSettingRawNvApi(sH, pH, BACKGROUND_FPS_LIMITER_ID);
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameBackgroundFpsLimit] '{gameName}' → global ({(ok ? "ok" : "failed")})");
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            CrashReporter.Log($"[DlssPresetService.ClearPerGameBackgroundFpsLimit] Error for '{gameName}' — {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            _sessionLock.Release();
+        }
+    }
 
     // ── Lilium HDR DXVK Present Method ────────────────────────────────────────
 

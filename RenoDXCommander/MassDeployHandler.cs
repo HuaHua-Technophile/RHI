@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
@@ -24,152 +25,202 @@ public class MassDeployHandler
 
     public async void MassDeployRsIni_Click(object sender, RoutedEventArgs e)
     {
-        var eligible = _window.ViewModel.AllCards.Where(c => c.RsStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath)).ToList();
-        var confirmDialog = new ContentDialog
+        try
         {
-            Title = "Confirm Mass Deployment",
-            Content = $"This will deploy reshade.ini to {eligible.Count} game(s) with ReShade installed.\n\nCustom hotkey and screenshot path settings are preserved.\n\nContinue?",
-            PrimaryButtonText = "Deploy",
-            CloseButtonText = "Cancel",
-            XamlRoot = _window.Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
+            // Hidden games are left alone; games whose reshade.ini is locked (Keep reshade.ini updated off) are skipped
+            var vm = _window.ViewModel;
+            var eligible = vm.AllCards.Where(c => c.RsStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath)
+                                                  && !c.IsHidden && vm.GetKeepRsIniUpdated(c.GameName, c.Source ?? "")).ToList();
+            var confirmDialog = new ContentDialog
+            {
+                Title = L("Confirm Mass Deployment"),
+                Content = L("This will deploy ReShade.ini to {0} game(s) with ReShade installed (hidden games and games with Keep reshade.ini updated off are skipped).\n\nCustom hotkey and screenshot path settings are preserved.\n\nContinue?", eligible.Count),
+                PrimaryButtonText = L("Deploy"),
+                CloseButtonText = L("Cancel"),
+                XamlRoot = _window.Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
 
-        int count = 0;
-        foreach (var card in eligible)
-        {
-            try
+            int count = 0;
+            var screenshotPath = _window.BuildScreenshotSavePath(null); // base path
+            var overlayHotkey = _window.ViewModel.Settings.OverlayHotkey;
+            var screenshotHotkey = _window.ViewModel.Settings.ScreenshotHotkey;
+        
+            await Task.Run(() =>
             {
-                var screenshotPath = _window.BuildScreenshotSavePath(card.GameName);
-                var overlayHotkey = _window.ViewModel.Settings.OverlayHotkey;
-                var screenshotHotkey = _window.ViewModel.Settings.ScreenshotHotkey;
-                if (card.RequiresVulkanInstall)
-                    AuxInstallService.MergeRsVulkanIni(card.InstallPath, card.GameName, screenshotPath, overlayHotkey, screenshotHotkey);
-                else
-                    AuxInstallService.MergeRsIni(card.InstallPath, screenshotPath, overlayHotkey, screenshotHotkey);
-                count++;
-            }
-            catch (Exception ex)
-            {
-                CrashReporter.Log($"[MassDeployRsIni] Failed for '{card.GameName}' — {ex.Message}");
-            }
+                foreach (var card in eligible)
+                {
+                    try
+                    {
+                        var gameName = card.GameName;
+                        var installPath = card.InstallPath;
+                        var actualScreenshotPath = _window.BuildScreenshotSavePath(gameName);
+                        if (card.RequiresVulkanInstall)
+                            AuxInstallService.MergeRsVulkanIni(installPath, gameName, actualScreenshotPath, overlayHotkey, screenshotHotkey);
+                        else
+                            AuxInstallService.MergeRsIni(installPath, actualScreenshotPath, overlayHotkey, screenshotHotkey);
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashReporter.Log($"[MassDeployRsIni] Failed for '{card.GameName}' — {ex.Message}");
+                    }
+                }
+            });
+            CrashReporter.Log($"[MassDeployRsIni] Deployed reshade.ini to {count} game(s)");
+            await ShowDeployResult("ReShade.ini", count);
         }
-        CrashReporter.Log($"[MassDeployRsIni] Deployed reshade.ini to {count} game(s)");
-        await ShowDeployResult("reshade.ini", count);
+        catch (Exception unhandledEx)
+        {
+            CrashReporter.Log($"[MassDeployHandler.MassDeployRsIni_Click] Unhandled error — {unhandledEx.Message}\n{unhandledEx.StackTrace}");
+        }
     }
 
     public async void MassDeployUlIni_Click(object sender, RoutedEventArgs e)
     {
-        var eligible = _window.ViewModel.AllCards.Where(c => c.UlStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath)).ToList();
-        var confirmDialog = new ContentDialog
+        try
         {
-            Title = "Confirm Mass Deployment",
-            Content = $"This will deploy relimiter.ini to {eligible.Count} game(s) with ReLimiter installed.\n\nContinue?",
-            PrimaryButtonText = "Deploy",
-            CloseButtonText = "Cancel",
-            XamlRoot = _window.Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
+            var eligible = _window.ViewModel.AllCards.Where(c => c.UlStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath) && !c.IsHidden).ToList();
+            var confirmDialog = new ContentDialog
+            {
+                Title = L("Confirm Mass Deployment"),
+                Content = L("This will deploy relimiter.ini to {0} game(s) with ReLimiter installed.\n\nContinue?", eligible.Count),
+                PrimaryButtonText = L("Deploy"),
+                CloseButtonText = L("Cancel"),
+                XamlRoot = _window.Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
 
-        int count = 0;
-        foreach (var card in eligible)
-        {
-            try
+            int count = 0;
+            await Task.Run(() =>
             {
-                AuxInstallService.CopyUlIni(card.InstallPath);
-                count++;
-            }
-            catch (Exception ex)
-            {
-                CrashReporter.Log($"[MassDeployUlIni] Failed for '{card.GameName}' — {ex.Message}");
-            }
+                foreach (var card in eligible)
+                {
+                    try
+                    {
+                        AuxInstallService.CopyUlIni(card.InstallPath, MainViewModel.UlInstalledMajor(card));
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashReporter.Log($"[MassDeployUlIni] Failed for '{card.GameName}' — {ex.Message}");
+                    }
+                }
+            });
+            CrashReporter.Log($"[MassDeployUlIni] Deployed relimiter.ini to {count} game(s)");
+            await ShowDeployResult("relimiter.ini", count);
         }
-        CrashReporter.Log($"[MassDeployUlIni] Deployed relimiter.ini to {count} game(s)");
-        await ShowDeployResult("relimiter.ini", count);
+        catch (Exception unhandledEx)
+        {
+            CrashReporter.Log($"[MassDeployHandler.MassDeployUlIni_Click] Unhandled error — {unhandledEx.Message}\n{unhandledEx.StackTrace}");
+        }
     }
 
     public async void MassDeployDcIni_Click(object sender, RoutedEventArgs e)
     {
-        var eligible = _window.ViewModel.AllCards.Where(c => c.DcStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath)).ToList();
-        var confirmDialog = new ContentDialog
+        try
         {
-            Title = "Confirm Mass Deployment",
-            Content = $"This will deploy DisplayCommander.ini to {eligible.Count} game(s) with Display Commander installed.\n\nContinue?",
-            PrimaryButtonText = "Deploy",
-            CloseButtonText = "Cancel",
-            XamlRoot = _window.Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
+            var eligible = _window.ViewModel.AllCards.Where(c => c.DcStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath) && !c.IsHidden).ToList();
+            var confirmDialog = new ContentDialog
+            {
+                Title = L("Confirm Mass Deployment"),
+                Content = L("This will deploy DisplayCommander.ini to {0} game(s) with Display Commander installed.\n\nContinue?", eligible.Count),
+                PrimaryButtonText = L("Deploy"),
+                CloseButtonText = L("Cancel"),
+                XamlRoot = _window.Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
 
-        int count = 0;
-        foreach (var card in eligible)
-        {
-            try
+            int count = 0;
+            await Task.Run(() =>
             {
-                AuxInstallService.CopyDcIni(card.InstallPath);
-                count++;
-            }
-            catch (Exception ex)
-            {
-                CrashReporter.Log($"[MassDeployDcIni] Failed for '{card.GameName}' — {ex.Message}");
-            }
+                foreach (var card in eligible)
+                {
+                    try
+                    {
+                        AuxInstallService.CopyDcIni(card.InstallPath);
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashReporter.Log($"[MassDeployDcIni] Failed for '{card.GameName}' — {ex.Message}");
+                    }
+                }
+            });
+            CrashReporter.Log($"[MassDeployDcIni] Deployed DisplayCommander.ini to {count} game(s)");
+            await ShowDeployResult("DisplayCommander.ini", count);
         }
-        CrashReporter.Log($"[MassDeployDcIni] Deployed DisplayCommander.ini to {count} game(s)");
-        await ShowDeployResult("DisplayCommander.ini", count);
+        catch (Exception unhandledEx)
+        {
+            CrashReporter.Log($"[MassDeployHandler.MassDeployDcIni_Click] Unhandled error — {unhandledEx.Message}\n{unhandledEx.StackTrace}");
+        }
     }
 
     public async void MassDeployOsIni_Click(object sender, RoutedEventArgs e)
     {
-        int count = 0;
-        var sourceIni = Services.OptiScalerService.OsIniPath;
-        if (!File.Exists(sourceIni))
+        try
         {
-            CrashReporter.Log("[MassDeployOsIni] No OptiScaler.ini found in INIs folder — aborting");
-            await ShowDeployResult("OptiScaler.ini", 0);
-            return;
-        }
-
-        var eligible = _window.ViewModel.AllCards.Where(c => c.OsStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath)).ToList();
-        var confirmDialog = new ContentDialog
-        {
-            Title = "Confirm Mass Deployment",
-            Content = $"This will deploy OptiScaler.ini to {eligible.Count} game(s) with OptiScaler installed.\n\nContinue?",
-            PrimaryButtonText = "Deploy",
-            CloseButtonText = "Cancel",
-            XamlRoot = _window.Content.XamlRoot,
-            RequestedTheme = ElementTheme.Dark,
-        };
-        if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
-
-        foreach (var card in eligible)
-        {
-            try
+            int count = 0;
+            var sourceIni = Services.OptiScalerService.OsIniPath;
+            if (!File.Exists(sourceIni))
             {
-                _optiScalerService.CopyIniToGame(card, _window.ViewModel.Settings.OsHotkey);
-                count++;
+                CrashReporter.Log("[MassDeployOsIni] No OptiScaler.ini found in INIs folder — aborting");
+                await ShowDeployResult("OptiScaler.ini", 0);
+                return;
             }
-            catch (Exception ex)
+
+            var eligible = _window.ViewModel.AllCards.Where(c => c.OsStatus == GameStatus.Installed && !string.IsNullOrEmpty(c.InstallPath) && !c.IsHidden).ToList();
+            var confirmDialog = new ContentDialog
             {
-                CrashReporter.Log($"[MassDeployOsIni] Failed for '{card.GameName}' — {ex.Message}");
-            }
+                Title = L("Confirm Mass Deployment"),
+                Content = L("This will deploy OptiScaler.ini to {0} game(s) with OptiScaler installed.\n\nContinue?", eligible.Count),
+                PrimaryButtonText = L("Deploy"),
+                CloseButtonText = L("Cancel"),
+                XamlRoot = _window.Content.XamlRoot,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            if (await DialogService.ShowSafeAsync(confirmDialog) != ContentDialogResult.Primary) return;
+
+            var osHotkey = _window.ViewModel.Settings.OsHotkey;
+            var osGpuType = _window.ViewModel.Settings.OsGpuType;
+            var osDlssInputs = _window.ViewModel.Settings.OsDlssInputs;
+            await Task.Run(() =>
+            {
+                foreach (var card in eligible)
+                {
+                    try
+                    {
+                        _optiScalerService.CopyIniToGame(card, osHotkey, osGpuType, osDlssInputs);
+                        count++;
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashReporter.Log($"[MassDeployOsIni] Failed for '{card.GameName}' — {ex.Message}");
+                    }
+                }
+            });
+            CrashReporter.Log($"[MassDeployOsIni] Deployed OptiScaler.ini to {count} game(s)");
+            await ShowDeployResult("OptiScaler.ini", count);
         }
-        CrashReporter.Log($"[MassDeployOsIni] Deployed OptiScaler.ini to {count} game(s)");
-        await ShowDeployResult("OptiScaler.ini", count);
+        catch (Exception unhandledEx)
+        {
+            CrashReporter.Log($"[MassDeployHandler.MassDeployOsIni_Click] Unhandled error — {unhandledEx.Message}\n{unhandledEx.StackTrace}");
+        }
     }
 
     private async Task ShowDeployResult(string iniName, int count)
     {
         var message = count > 0
-            ? $"✅ Deployed {iniName} to {count} game(s)."
-            : $"No games found with the corresponding component installed.";
+            ? "✅ " + L("Deployed {0} to {1} game(s).", iniName, count)
+            : L("No games found with the corresponding component installed.");
         var dialog = new ContentDialog
         {
-            Title = "Mass INI Deployment",
+            Title = L("Mass INI Deployment"),
             Content = message,
-            CloseButtonText = "OK",
+            CloseButtonText = L("OK"),
             XamlRoot = _window.Content.XamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
@@ -192,9 +243,9 @@ public class MassDeployHandler
         {
             var noGamesDialog = new ContentDialog
             {
-                Title = "No Games Available",
-                Content = "No games with ReShade installed were found. Install ReShade on at least one game first.",
-                CloseButtonText = "OK",
+                Title = L("No Games Available"),
+                Content = L("No games with ReShade installed were found. Install ReShade on at least one game first."),
+                CloseButtonText = L("OK"),
                 XamlRoot = xamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
@@ -208,14 +259,14 @@ public class MassDeployHandler
         // Select All / Deselect All buttons
         var selectAllBtn = new Button
         {
-            Content = "Select All",
+            Content = L("Select All"),
             FontSize = 11,
             Padding = new Thickness(8, 4, 8, 4),
             Margin = new Thickness(0, 0, 8, 8),
         };
         var deselectAllBtn = new Button
         {
-            Content = "Deselect All",
+            Content = L("Deselect All"),
             FontSize = 11,
             Padding = new Thickness(8, 4, 8, 4),
             Margin = new Thickness(0, 0, 0, 8),
@@ -251,11 +302,11 @@ public class MassDeployHandler
 
         var gameDialog = new ContentDialog
         {
-            Title = $"Select Games — {string.Join(", ", selectedPresets)}",
+            Title = L("Select Games — {0}", string.Join(", ", selectedPresets)),
             Content = gameScrollViewer,
-            PrimaryButtonText = "Deploy",
+            PrimaryButtonText = L("Deploy"),
             IsPrimaryButtonEnabled = false,
-            CloseButtonText = "Cancel",
+            CloseButtonText = L("Cancel"),
             XamlRoot = xamlRoot,
             RequestedTheme = ElementTheme.Dark,
             MinWidth = 500,
@@ -278,18 +329,21 @@ public class MassDeployHandler
             .ToList();
 
         int totalDeployed = 0;
-        foreach (var card in selectedGames)
+        await Task.Run(() =>
         {
-            try
+            foreach (var card in selectedGames)
             {
-                int count = PresetPopupHelper.DeployPresets(selectedPresets, card.InstallPath);
-                totalDeployed += count;
+                try
+                {
+                    int count = PresetPopupHelper.DeployPresets(selectedPresets, card.InstallPath);
+                    totalDeployed += count;
+                }
+                catch (Exception ex)
+                {
+                    CrashReporter.Log($"[MassPresetInstall] Failed for '{card.GameName}' — {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                CrashReporter.Log($"[MassPresetInstall] Failed for '{card.GameName}' — {ex.Message}");
-            }
-        }
+        });
         CrashReporter.Log($"[MassPresetInstall] Deployed {selectedPresets.Count} preset(s) to {selectedGames.Count} game(s) ({totalDeployed} total copies)");
 
         if (totalDeployed == 0) return;
@@ -297,10 +351,10 @@ public class MassDeployHandler
         // ── 4. Offer shader installation ─────────────────────────────────────
         var shaderDialog = new ContentDialog
         {
-            Title = "🔧 Install Shaders?",
-            Content = $"Presets deployed to {selectedGames.Count} game(s).\n\nAlso install the required shader packs for these games?",
-            PrimaryButtonText = "Yes",
-            CloseButtonText = "No",
+            Title = "🔧 " + L("Install Shaders?"),
+            Content = L("Presets deployed to {0} game(s).\n\nAlso install the required shader packs for these games?", selectedGames.Count),
+            PrimaryButtonText = L("Yes"),
+            CloseButtonText = L("No"),
             XamlRoot = xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };

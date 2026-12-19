@@ -14,9 +14,7 @@ public class NexusModsService : INexusModsService
 
     private const string GamesJsonUrl = "https://data.nexusmods.com/file/nexus-data/games.json";
 
-    private static readonly string CachePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "nexus_games.json");
+    private static readonly string CachePath = RhiPaths.Combine("nexus_games.json");
 
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(24);
 
@@ -180,11 +178,4 @@ public class NexusModsService : INexusModsService
         }
         return null;
     }
-
-    /// <summary>
-    /// Determines whether the cache file is still fresh (less than 24 hours old).
-    /// Exposed for testability (Property 10: Cache TTL decision).
-    /// </summary>
-    internal static bool IsCacheFresh(DateTime lastWriteUtc, DateTime currentUtc)
-        => (currentUtc - lastWriteUtc) < CacheTtl;
 }

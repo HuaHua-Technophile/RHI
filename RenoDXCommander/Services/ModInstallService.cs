@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using RenoDXCommander.Models;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -19,9 +20,7 @@ public class ModInstallService : IModInstallService
 {
     public event Action<InstalledModRecord>? InstallCompleted;
 
-    private static readonly string DbPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "installed.json");
+    private static readonly string DbPath = RhiPaths.Combine("installed.json");
 
     private readonly HttpClient _http;
 
@@ -40,6 +39,9 @@ public class ModInstallService : IModInstallService
     {
         // Extended UE addon maintained by marat569 at a separate repo
         ["renodx-ue-extended.addon64"] = "https://marat569.github.io/renodx/renodx-ue-extended.addon64",
+        // Unity addon: not here, ResolveSnapshotUrl uses WikiService.GenericUnityUrl64/32 (manifest-overridable).
+        // GitHub Pages gives the exact Content-Length as long as the request doesn't ask for gzip, and RHI's
+        // HttpClient doesn't (checked 15 Nov 2026: 152008704 plain, 28547907 only with Accept-Encoding: gzip).
     };
 
     /// <summary>
@@ -53,6 +55,12 @@ public class ModInstallService : IModInstallService
             var fileName = Path.GetFileName(new Uri(url).LocalPath);
             if (_addonUrlOverrides.TryGetValue(fileName, out var overrideUrl))
                 return overrideUrl;
+            // Generic Unity addon: always the current link (built-in, or manifest componentUrls unity64 / unity32),
+            // so installs and records made from an older link follow a move
+            if (fileName.Equals(WikiService.GenericUnityFile64, StringComparison.OrdinalIgnoreCase))
+                return WikiService.GenericUnityUrl64;
+            if (fileName.Equals(WikiService.GenericUnityFile32, StringComparison.OrdinalIgnoreCase))
+                return WikiService.GenericUnityUrl32;
         }
         catch (Exception ex) { CrashReporter.Log($"[ModInstallService.ResolveSnapshotUrl] Failed to resolve URL '{url}' — {ex.Message}"); }
         return url;
@@ -77,6 +85,10 @@ public class ModInstallService : IModInstallService
 
         Directory.CreateDirectory(DownloadPaths.RenoDX);
 
+        // A .zip snapshot (addon + helper files, e.g. Batman: Arkham City) is unpacked instead of copied
+        if (RenoDxZipPackage.IsZip(resolvedUrl))
+            return await InstallZipPackageAsync(mod, resolvedUrl, gameInstallPath, progress, gameName, store).ConfigureAwait(false);
+
         var fileName  = Path.GetFileName(resolvedUrl);
 
         // Only allow .addon64 / .addon32 files from the RenoDX wiki.
@@ -92,12 +104,17 @@ public class ModInstallService : IModInstallService
         var destPath  = Path.Combine(GetAddonDeployPath(gameInstallPath), fileName);
         var cachePath = Path.Combine(DownloadPaths.RenoDX, fileName);
 
+        // Capture the previously-installed version before overwriting — used for update log
+        string? previousVersion = null;
+        try { previousVersion = AuxInstallService.ReadInstalledVersion(GetAddonDeployPath(gameInstallPath), fileName); } catch (Exception ex) { CrashReporter.Log($"[ModInstallService.InstallAsync] Could not read previous addon version — {ex.Message}"); }
+
         // ── Step 1: get remote Content-Length (single HEAD) ───────────────────────
         long? remoteSize = null;
         try
         {
-            var headResp = await _http.SendAsync(
-                new HttpRequestMessage(HttpMethod.Head, resolvedUrl));
+            using var headCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var headResp = await _http.SendAsync(
+                new HttpRequestMessage(HttpMethod.Head, resolvedUrl), headCts.Token);
             if (headResp.IsSuccessStatusCode)
                 remoteSize = headResp.Content.Headers.ContentLength;
         }
@@ -114,12 +131,17 @@ public class ModInstallService : IModInstallService
         {
             var cacheSize = new FileInfo(cachePath).Length;
             bool sizeOk   = remoteSize.HasValue && remoteSize.Value == cacheSize;
-            if (sizeOk && HasPeSignature(cachePath))
+            // Trust the cache when size matches, OR when remote returns no Content-Length
+            // (GitHub Releases redirects to S3 which drops Content-Length on HEAD).
+            // An explicit size mismatch (remote returned a size AND it differs) still triggers re-download.
+            bool sizeExplicitMismatch = remoteSize.HasValue && remoteSize.Value != cacheSize;
+            CrashReporter.Log($"[ModInstallService.InstallAsync] Cache check for '{fileName}': cacheSize={cacheSize}, remoteSize={remoteSize?.ToString() ?? "null"}, sizeOk={sizeOk}, sizeExplicitMismatch={sizeExplicitMismatch}, isPE={HasPeSignature(cachePath)}");
+            if (!sizeExplicitMismatch && HasPeSignature(cachePath))
             {
-                progress?.Report(("Installing from cache...", 50));
+                progress?.Report((L("Installing from cache..."), 50));
                 File.Copy(cachePath, destPath, overwrite: true);
                 usedCache = true;
-                progress?.Report(("✅ Installed from cache!", 100));
+                progress?.Report((L("✅ Installed from cache!"), 100));
             }
             else if (!HasPeSignature(cachePath))
             {
@@ -132,7 +154,7 @@ public class ModInstallService : IModInstallService
         // ── Step 3: fresh download if no usable cache ─────────────────────────────
         if (!usedCache)
         {
-            progress?.Report(("Downloading...", 0));
+            progress?.Report((L("Downloading..."), 0));
             HttpResponseMessage? response = null;
             var tried      = new List<string>();
             var candidates = new List<string> { resolvedUrl };
@@ -141,13 +163,18 @@ public class ModInstallService : IModInstallService
                 var uri = new Uri(resolvedUrl);
                 var fn  = Path.GetFileName(uri.LocalPath);
 
-                // Unity fallbacks: try NotVoosh GitHub Pages, then clshortfuse GitHub Pages
-                if (fn.Equals("renodx-unityengine.addon64", StringComparison.OrdinalIgnoreCase)
-                 || fn.Equals("renodx-unityengine.addon32", StringComparison.OrdinalIgnoreCase))
+                // Unity fallbacks: Voosh's new GitHub Pages location, his old release, his old Pages repo, clshortfuse's Pages
+                if (fn.Equals(WikiService.GenericUnityFile64, StringComparison.OrdinalIgnoreCase)
+                 || fn.Equals(WikiService.GenericUnityFile32, StringComparison.OrdinalIgnoreCase))
                 {
-                    candidates.Add($"https://github.com/NotVoosh/renodx-unity/releases/download/snapshot/{fn}");
-                    candidates.Add($"https://notvoosh.github.io/renodx-unity/{fn}");
-                    candidates.Add($"https://clshortfuse.github.io/renodx/{fn}");
+                    foreach (var alt in new[]
+                    {
+                        $"https://notvoosh.github.io/renodx/{fn}",
+                        $"https://github.com/NotVoosh/renodx-unity/releases/download/snapshot/{fn}",
+                        $"https://notvoosh.github.io/renodx-unity/{fn}",
+                        $"https://clshortfuse.github.io/renodx/{fn}",
+                    })
+                        if (!candidates.Contains(alt, StringComparer.OrdinalIgnoreCase)) candidates.Add(alt);
                 }
 
                 // Unreal fallbacks: try GitHub Releases, then GitHub Pages
@@ -157,12 +184,20 @@ public class ModInstallService : IModInstallService
                     candidates.Add($"https://clshortfuse.github.io/renodx/{fn}");
                 }
 
-                // Generic fallback for any github.io URL: try GitHub Releases
-                if (uri.Host.EndsWith("github.io", StringComparison.OrdinalIgnoreCase))
+                // Generic fallback for any github.io URL: try GitHub Releases.
+                // <owner>.github.io/<repo>/<file> → the owner's own snapshot release first
+                // (e.g. marat569's UE-Extended), for users whose network blocks github.io.
+                if (uri.Host.EndsWith(".github.io", StringComparison.OrdinalIgnoreCase))
                 {
                     var fn2 = Path.GetFileName(uri.LocalPath);
                     if (!string.IsNullOrEmpty(fn2))
+                    {
+                        var owner    = uri.Host[..^".github.io".Length];
+                        var segments = uri.AbsolutePath.Trim('/').Split('/');
+                        if (owner.Length > 0 && segments.Length == 2)
+                            candidates.Add($"https://github.com/{owner}/{segments[0]}/releases/download/snapshot/{fn2}");
                         candidates.Add($"https://github.com/clshortfuse/renodx/releases/download/snapshot/{fn2}");
+                    }
                 }
             }
             catch (Exception ex) { CrashReporter.Log($"[ModInstallService.InstallAsync] Failed to build fallback URL candidates — {ex.Message}"); }
@@ -172,6 +207,7 @@ public class ModInstallService : IModInstallService
                 tried.Add(url);
                 try
                 {
+                    response?.Dispose();
                     response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
                     if (response.IsSuccessStatusCode) break;
                 }
@@ -179,8 +215,12 @@ public class ModInstallService : IModInstallService
             }
 
             if (response == null || !response.IsSuccessStatusCode)
+            {
+                response?.Dispose();
                 throw new HttpRequestException(
                     $"Failed to download snapshot. Tried: {string.Join(", ", tried)}");
+            }
+            using var downloadResponse = response;
 
             // Capture size from actual download response if HEAD didn't return one
             if (!remoteSize.HasValue)
@@ -201,7 +241,7 @@ public class ModInstallService : IModInstallService
                     await cacheFile.WriteAsync(buffer.AsMemory(0, read));
                     downloaded += read;
                     if (total > 0)
-                        progress?.Report(($"Downloading... {downloaded / 1024} KB",
+                        progress?.Report((L("Downloading... {0} KB", downloaded / 1024),
                                           (double)downloaded / total * 100));
                 }
                 cacheFile.Flush();
@@ -226,6 +266,11 @@ public class ModInstallService : IModInstallService
                 remoteSize = new FileInfo(cachePath).Length;
         }
 
+        // A second download of the same addon ("renodx-x (1).addon64") would be loaded as well: remove it
+        AddonFileNames.RemoveDuplicates(Path.GetDirectoryName(destPath)!, fileName);
+        if (!string.Equals(Path.GetDirectoryName(destPath), gameInstallPath.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            AddonFileNames.RemoveDuplicates(gameInstallPath, fileName);
+
         var hash = await ComputeHashAsync(destPath);
 
         var record = new InstalledModRecord
@@ -236,13 +281,114 @@ public class ModInstallService : IModInstallService
             AddonFileName  = fileName,
             FileHash       = hash,
             InstalledAt    = DateTime.UtcNow,
-            SnapshotUrl    = resolvedUrl,   // resolved URL ensures future update checks hit the right CDN
-            RemoteFileSize = remoteSize,   // ← stored for stable update detection
+            SnapshotUrl    = resolvedUrl,
+            RemoteFileSize = remoteSize,
+            PreviousVersion = previousVersion,
         };
         SaveRecord(record);
         try { InstallCompleted?.Invoke(record); } catch (Exception ex) { CrashReporter.Log($"[ModInstallService.InstallAsync] InstallCompleted event handler failed — {ex.Message}"); }
-        progress?.Report(("Installed!", 100));
+        progress?.Report((L("Installed!"), 100));
         return record;
+    }
+
+    /// <summary>
+    /// Installs a RenoDX mod whose snapshot is a .zip (RenoDxZipPackage): downloads it (always: it's small and the
+    /// release host gives no reliable size), unpacks the addon and its runtime files next to the addon, and records the
+    /// zip's SHA-256 and size, which the update check compares.
+    /// </summary>
+    private async Task<InstalledModRecord> InstallZipPackageAsync(GameMod mod, string url, string gameInstallPath,
+        IProgress<(string message, double percent)>? progress, string? gameName, string? store)
+    {
+        var zipName   = Path.GetFileName(new Uri(url).LocalPath);
+        var cachePath = Path.Combine(DownloadPaths.RenoDX, zipName);
+        var addonDir  = GetAddonDeployPath(gameInstallPath);
+        var addonName = RenoDxZipPackage.AddonNameFor(zipName);
+
+        string? previousVersion = null;
+        try { previousVersion = AuxInstallService.ReadInstalledVersion(addonDir, addonName); }
+        catch (Exception ex) { CrashReporter.Log($"[ModInstallService.InstallZipPackageAsync] Could not read previous addon version — {ex.Message}"); }
+
+        progress?.Report((L("Downloading..."), 0));
+        var tmp = cachePath + ".tmp";
+        using (var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+        {
+            if (!resp.IsSuccessStatusCode)
+                throw new HttpRequestException($"Failed to download '{url}' (HTTP {(int)resp.StatusCode}).");
+            var total = resp.Content.Headers.ContentLength ?? -1L;
+            long done = 0;
+            var buf = new byte[1024 * 1024];
+            await using (var net = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+            await using (var file = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, useAsync: true))
+            {
+                int read;
+                while ((read = await net.ReadAsync(buf).ConfigureAwait(false)) > 0)
+                {
+                    await file.WriteAsync(buf.AsMemory(0, read)).ConfigureAwait(false);
+                    done += read;
+                    if (total > 0) progress?.Report((L("Downloading... {0} KB", done / 1024), (double)done / total * 100));
+                }
+            }
+        }
+        File.Move(tmp, cachePath, overwrite: true);
+
+        progress?.Report((L("Installing..."), 90));
+        string installedAddon;
+        try { installedAddon = RenoDxZipPackage.Extract(cachePath, addonDir); }
+        catch (InvalidDataException ex)
+        {
+            File.Delete(cachePath);
+            throw new InvalidOperationException($"The download from '{url}' is not a valid zip. Please try again. ({ex.Message})");
+        }
+
+        AddonFileNames.RemoveDuplicates(addonDir, installedAddon);
+        var record = new InstalledModRecord
+        {
+            GameName        = gameName ?? mod.Name,
+            InstallPath     = gameInstallPath,
+            Store           = store ?? "",
+            AddonFileName   = installedAddon,
+            FileHash        = await ComputeHashAsync(cachePath).ConfigureAwait(false), // the zip's hash (update check)
+            InstalledAt     = DateTime.UtcNow,
+            SnapshotUrl     = url,
+            RemoteFileSize  = new FileInfo(cachePath).Length,
+            PreviousVersion = previousVersion,
+        };
+        SaveRecord(record);
+        try { InstallCompleted?.Invoke(record); } catch (Exception ex) { CrashReporter.Log($"[ModInstallService.InstallZipPackageAsync] InstallCompleted event handler failed — {ex.Message}"); }
+        progress?.Report((L("Installed!"), 100));
+        return record;
+    }
+
+    /// <summary>Zip packages: downloads the zip and compares its SHA-256 with the installed one's.</summary>
+    private async Task<bool> CheckZipPackageUpdateAsync(InstalledModRecord record, string url)
+    {
+        var tmp = Path.Combine(DownloadPaths.RenoDX, Path.GetFileName(new Uri(url).LocalPath) + $".update_check_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            Directory.CreateDirectory(DownloadPaths.RenoDX);
+            using (var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+            {
+                if (!resp.IsSuccessStatusCode) return false;
+                await using var net = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                await using var file = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, useAsync: true);
+                await net.CopyToAsync(file).ConfigureAwait(false);
+            }
+            var hash = await ComputeHashAsync(tmp).ConfigureAwait(false);
+            bool changed = !string.Equals(hash, record.FileHash, StringComparison.OrdinalIgnoreCase);
+            CrashReporter.Log($"[ModInstallService.CheckZipPackageUpdateAsync] '{record.GameName}': {(changed ? "new package" : "up to date")}");
+            return changed;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException or UnauthorizedAccessException)
+        {
+            CrashReporter.Log($"[ModInstallService.CheckZipPackageUpdateAsync] '{record.GameName}' — {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { CrashReporter.Log($"[ModInstallService.CheckZipPackageUpdateAsync] Temp cleanup — {ex.Message}"); }
+        }
     }
 
     // ── Update detection ──────────────────────────────────────────────────────────
@@ -275,15 +421,18 @@ public class ModInstallService : IModInstallService
         // the override table existed (their stored URL may be the generic CDN).
         var checkUrl = ResolveSnapshotUrl(record.SnapshotUrl);
 
-        // For CDNs that don't serve reliable Content-Length on HEAD (e.g. marat569
-        // github.io), fall back to a full download comparison.
+        if (RenoDxZipPackage.IsZip(checkUrl))
+            return await CheckZipPackageUpdateAsync(record, checkUrl).ConfigureAwait(false);
+
+        // For CDNs that don't serve reliable Content-Length on HEAD (e.g. github.io, /snapshot/ paths),
+        // fall back to a full download comparison — do this check FIRST before any HEAD request.
         if (ShouldUseDownloadCheck(checkUrl))
             return await CheckForUpdateByDownloadAsync(record, checkUrl, localFile);
 
         try
         {
             var req  = new HttpRequestMessage(HttpMethod.Head, checkUrl);
-            var resp = await _http.SendAsync(req);
+            using var resp = await _http.SendAsync(req);
 
             if (resp.IsSuccessStatusCode)
             {
@@ -368,6 +517,12 @@ public class ModInstallService : IModInstallService
     /// when the local file was touched by another process (e.g. game, ReShade) or when
     /// the addon deploy path changed after installation.
     /// </summary>
+    /// <summary>
+    /// Progress of the full downloads the RenoDX update check makes (file name, bytes so far, total or null, finished),
+    /// so the status bar can say what a slow check is waiting for. Raised at most twice a second per file.
+    /// </summary>
+    public static event Action<string, long, long?, bool>? UpdateCheckDownloadProgress;
+
     private async Task<bool> CheckForUpdateByDownloadAsync(
         InstalledModRecord record,
         string url,
@@ -393,10 +548,33 @@ public class ModInstallService : IModInstallService
             // Download the remote file to a temp path.
             // Use Cache-Control: no-cache to bypass CDN caches (GitHub Pages can serve
             // stale content for up to 10 minutes after a push, preventing update detection).
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-            var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+
+            // Conditional request: if the last check of this URL saw the exact build that's
+            // installed, send its ETag. An unchanged file then answers 304 with no body instead
+            // of a full download (the generic Unity addons alone are ~100 MB each).
+            var known = SnapshotETags.Get(url);
+            bool conditional = false;
+            if (known != null
+                && !string.IsNullOrEmpty(record.FileHash)
+                && known.Hash.Equals(record.FileHash, StringComparison.OrdinalIgnoreCase)
+                && System.Net.Http.Headers.EntityTagHeaderValue.TryParse(known.ETag, out var knownTag))
+            {
+                req.Headers.IfNoneMatch.Add(knownTag);
+                conditional = true;
+            }
+
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotModified)
+            {
+                CrashReporter.Log($"[ModInstallService.CheckForUpdateByDownloadAsync] '{Path.GetFileName(localFile)}' unchanged (304)");
+                return false;
+            }
             if (!resp.IsSuccessStatusCode) return false;
+            var responseETag = resp.Headers.ETag?.ToString();
+            if (conditional)
+                CrashReporter.Log($"[ModInstallService.CheckForUpdateByDownloadAsync] '{Path.GetFileName(localFile)}' changed or server ignored ETag — downloading");
 
             // Reject HTML responses — GitHub Pages may return a 200 with an HTML error
             // page instead of the actual binary file.
@@ -407,13 +585,33 @@ public class ModInstallService : IModInstallService
                 return false;
             }
 
-            using (var net  = await resp.Content.ReadAsStreamAsync())
-            using (var file = File.Create(tempFile))
+            var progressName = Path.GetFileName(localFile);
+            long? total = resp.Content.Headers.ContentLength;
+            long received = 0;
+            try
             {
-                var buf = new byte[1024 * 1024]; // 1 MB
-                int read;
-                while ((read = await net.ReadAsync(buf)) > 0)
-                    await file.WriteAsync(buf.AsMemory(0, read));
+                using (var net  = await resp.Content.ReadAsStreamAsync())
+                using (var file = File.Create(tempFile))
+                {
+                    var buf = new byte[1024 * 1024]; // 1 MB
+                    int read;
+                    long lastReport = 0;
+                    while ((read = await net.ReadAsync(buf)) > 0)
+                    {
+                        await file.WriteAsync(buf.AsMemory(0, read));
+                        received += read;
+                        long now = Environment.TickCount64;
+                        if (now - lastReport >= 500)
+                        {
+                            lastReport = now;
+                            UpdateCheckDownloadProgress?.Invoke(progressName, received, total, false);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                UpdateCheckDownloadProgress?.Invoke(progressName, received, total, true);
             }
 
             var remoteSize = new FileInfo(tempFile).Length;
@@ -428,6 +626,10 @@ public class ModInstallService : IModInstallService
             }
 
             var remoteHash = await ComputeHashAsync(tempFile);
+
+            // Remember which build this ETag describes, for the next conditional check.
+            if (!string.IsNullOrEmpty(responseETag))
+                SnapshotETags.Set(url, responseETag, remoteHash);
 
             // Compare against the stored install-time hash first — this is the most
             // reliable reference because it was computed from the exact bytes we
@@ -486,6 +688,55 @@ public class ModInstallService : IModInstallService
         }
     }
 
+    /// <summary>
+    /// Snapshot URL → (ETag, SHA-256 of the build that ETag described). Lets the update check
+    /// send If-None-Match so unchanged rolling-tag addons aren't re-downloaded every launch.
+    /// </summary>
+    private static class SnapshotETags
+    {
+        public sealed class Entry
+        {
+            public string ETag { get; set; } = "";
+            public string Hash { get; set; } = "";
+        }
+
+        private static readonly string FilePath = RhiPaths.Combine("renodx_snapshot_etags.json");
+
+        private static readonly object _cacheLock = new();
+        private static Dictionary<string, Entry>? _cache;
+
+        private static Dictionary<string, Entry> EnsureLoaded_Unlocked()
+        {
+            if (_cache != null) return _cache;
+            var loaded = SafeJsonFile.Read<Dictionary<string, Entry>>(FilePath, out _);
+            _cache = loaded != null
+                ? new Dictionary<string, Entry>(loaded, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            return _cache;
+        }
+
+        public static Entry? Get(string url)
+        {
+            lock (_cacheLock)
+            {
+                var all = EnsureLoaded_Unlocked();
+                return all.TryGetValue(url, out var e) && !string.IsNullOrEmpty(e.ETag) ? e : null;
+            }
+        }
+
+        public static void Set(string url, string etag, string hash)
+        {
+            var entry = new Entry { ETag = etag, Hash = hash };
+            SafeJsonFile.Update<Dictionary<string, Entry>>(FilePath,
+                all => all[url] = entry,
+                "ModInstallService.SnapshotETags", SafeJsonFile.Indented);
+            lock (_cacheLock)
+            {
+                if (_cache != null) _cache[url] = entry;
+            }
+        }
+    }
+
     // ── Uninstall ─────────────────────────────────────────────────────────────────
 
     public void Uninstall(InstalledModRecord record)
@@ -501,11 +752,31 @@ public class ModInstallService : IModInstallService
             var fallback = Path.Combine(record.InstallPath, record.AddonFileName);
             if (File.Exists(fallback)) File.Delete(fallback);
         }
+        // Copies under a duplicate-download name ("renodx-x (1).addon64") are the same mod: remove them too
+        var realName = AddonFileNames.Canonical(record.AddonFileName);
+        foreach (var dir in new[] { addonDir, record.InstallPath }.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            AddonFileNames.RemoveDuplicates(dir, realName);
+            var real = Path.Combine(dir, realName);
+            if (!realName.Equals(record.AddonFileName, StringComparison.OrdinalIgnoreCase) && File.Exists(real))
+            {
+                try { File.Delete(real); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { CrashReporter.Log($"[ModInstallService.Uninstall] Couldn't delete '{realName}' — {ex.Message}"); }
+            }
+        }
+        // Files a .zip package brought with the addon (helper exe, DLLs RHI added for it)
+        foreach (var dir in new[] { addonDir, record.InstallPath }.Distinct(StringComparer.OrdinalIgnoreCase))
+            RenoDxZipPackage.RemoveFiles(dir, AddonFileNames.Canonical(record.AddonFileName));
         // Cache copy intentionally kept for future reinstalls.
 
-        var db = LoadDb();
-        db.RemoveAll(r => r.GameName == record.GameName && r.InstallPath == record.InstallPath);
-        SaveDb(db);
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            db.RemoveAll(r => r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase)
+                           && r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
+            SaveDb(db);
+        }
     }
 
     // ── Database ──────────────────────────────────────────────────────────────────
@@ -522,42 +793,91 @@ public class ModInstallService : IModInstallService
 
     public void SaveRecordPublic(InstalledModRecord record) => SaveRecord(record);
 
+    public void SaveRecordsBatch(IEnumerable<InstalledModRecord> records)
+    {
+        var list = records as IList<InstalledModRecord> ?? records.ToList();
+        if (list.Count == 0) return;
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            foreach (var record in list)
+            {
+                var i = db.FindIndex(r =>
+                    r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                    r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
+                if (i >= 0) db[i] = record; else db.Add(record);
+            }
+            SaveDb(db);
+        }
+    }
+
     /// <summary>Removes the install record from the DB without touching any files on disk.</summary>
     public void RemoveRecord(InstalledModRecord record)
     {
-        var db = LoadDb();
-        db.RemoveAll(r => r.GameName == record.GameName && r.InstallPath == record.InstallPath);
-        SaveDb(db);
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            db.RemoveAll(r => r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase)
+                           && r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
+            SaveDb(db);
+        }
     }
 
     private void SaveRecord(InstalledModRecord record)
     {
-        var db = LoadDb();
-        var i  = db.FindIndex(r =>
-            r.GameName == record.GameName &&
-            r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
-        if (i >= 0) db[i] = record; else db.Add(record);
-        SaveDb(db);
-    }
-
-    private List<InstalledModRecord> LoadDb()
-    {
-        try
+        lock (SafeJsonFile.LockFor(DbPath))
         {
-            if (!File.Exists(DbPath)) return new();
-            return JsonSerializer.Deserialize<List<InstalledModRecord>>(File.ReadAllText(DbPath)) ?? new();
+            var db = LoadDb();
+            var i  = db.FindIndex(r =>
+                r.GameName.Equals(record.GameName, StringComparison.OrdinalIgnoreCase) &&
+                r.InstallPath.Equals(record.InstallPath, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0) db[i] = record; else db.Add(record);
+            SaveDb(db);
         }
-        catch (Exception ex) { CrashReporter.Log($"[ModInstallService.LoadDb] Failed to load DB from '{DbPath}' — {ex.Message}"); return new(); }
     }
 
-    private void SaveDb(List<InstalledModRecord> db)
+    /// <inheritdoc/>
+    public int RepointRecords(string gameName, string oldPath, string newPath)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
-        var json = JsonSerializer.Serialize(db,
-            new JsonSerializerOptions { WriteIndented = true });
-
-        FileHelper.WriteAllTextWithRetry(DbPath, json, "ModInstallService.SaveDb");
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            var db = LoadDb();
+            int changed = 0;
+            foreach (var r in db.Where(r => r.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase)
+                                         && r.InstallPath.Equals(oldPath, StringComparison.OrdinalIgnoreCase)
+                                         ).ToList())
+            {
+                bool newExists = db.Any(o => o != r && o.GameName.Equals(gameName, StringComparison.OrdinalIgnoreCase) && o.InstallPath.Equals(newPath, StringComparison.OrdinalIgnoreCase));
+                if (newExists) db.Remove(r); else r.InstallPath = newPath;
+                changed++;
+                CrashReporter.Log($"[ModInstallService.RepointRecords] '{gameName}': {(newExists ? "dropped old record (new folder has one)" : "moved")} '{oldPath}' → '{newPath}'");
+            }
+            if (changed > 0) SaveDb(db);
+            return changed;
+        }
     }
+
+    /// <summary>Drops records left in an old folder of a game that has a record in its current one (see StaleRecords).</summary>
+    public static void RemoveStaleDuplicateRecords()
+    {
+        lock (SafeJsonFile.LockFor(DbPath))
+        {
+            if (!File.Exists(DbPath)) return;
+            var db = SafeJsonFile.ReadList<InstalledModRecord>(DbPath);
+            var kept = StaleRecords.WithoutStaleDuplicates(db, r => $"{r.GameName}|{r.Store}", r => r.InstallPath,
+                Directory.Exists, out var removed);
+            if (removed.Count == 0) return;
+            foreach (var r in removed)
+                CrashReporter.Log($"[ModInstallService.RemoveStaleDuplicateRecords] '{r.GameName}': dropped old record for '{r.InstallPath}' (folder gone; current folder has one)");
+            SafeJsonFile.Write(DbPath, kept, "ModInstallService.RemoveStaleDuplicateRecords", SafeJsonFile.Indented);
+        }
+    }
+
+    // SafeJsonFile: atomic write + .bak, corrupt-file recovery, no save over an unreadable file.
+    private List<InstalledModRecord> LoadDb() => SafeJsonFile.ReadList<InstalledModRecord>(DbPath);
+
+    private void SaveDb(List<InstalledModRecord> db) =>
+        SafeJsonFile.Write(DbPath, db, "ModInstallService.SaveDb", SafeJsonFile.Indented);
 
     private static async Task<string> ComputeHashAsync(string path)
     {
@@ -583,9 +903,6 @@ public class ModInstallService : IModInstallService
         catch { return false; }
     }
 
-    public static bool IsValidGameFolder(string path) =>
-        Directory.Exists(path) && Directory.GetFiles(path, "*.exe").Length > 0;
-
     // ── Addon search path resolution ──────────────────────────────────────────────
 
     /// <summary>
@@ -599,13 +916,29 @@ public class ModInstallService : IModInstallService
     /// <paramref name="gameInstallPath"/>. Absolute paths are used as-is.
     /// The directory is created if it doesn't already exist.
     /// </remarks>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime IniWriteUtc, long IniLength, string? ResolvedPath)>
+        s_addonSearchPathCache = new(StringComparer.OrdinalIgnoreCase);
+
     public static string? ResolveAddonSearchPath(string gameInstallPath)
     {
+        if (string.IsNullOrEmpty(gameInstallPath)) return null;
         try
         {
             var iniPath = Path.Combine(gameInstallPath, "reshade.ini");
-            if (!File.Exists(iniPath)) return null;
+            var fi = new FileInfo(iniPath);
+            if (!fi.Exists)
+            {
+                s_addonSearchPathCache.TryRemove(gameInstallPath, out _);
+                return null;
+            }
 
+            var writeUtc = fi.LastWriteTimeUtc;
+            var length   = fi.Length;
+            if (s_addonSearchPathCache.TryGetValue(gameInstallPath, out var cached)
+                && cached.IniWriteUtc == writeUtc && cached.IniLength == length)
+                return cached.ResolvedPath;
+
+            string? resolved = null;
             bool inAddon = false;
             foreach (var rawLine in File.ReadLines(iniPath))
             {
@@ -621,17 +954,20 @@ public class ModInstallService : IModInstallService
                     && line.Contains('='))
                 {
                     var value = line[(line.IndexOf('=') + 1)..].Trim();
-                    if (string.IsNullOrEmpty(value)) return null;
+                    if (string.IsNullOrEmpty(value)) break;
 
                     // Resolve relative paths against the game folder
-                    var resolved = Path.IsPathRooted(value)
+                    resolved = Path.IsPathRooted(value)
                         ? value
                         : Path.GetFullPath(Path.Combine(gameInstallPath, value));
 
                     Directory.CreateDirectory(resolved);
-                    return resolved;
+                    break;
                 }
             }
+
+            s_addonSearchPathCache[gameInstallPath] = (writeUtc, length, resolved);
+            return resolved;
         }
         catch (Exception ex)
         {

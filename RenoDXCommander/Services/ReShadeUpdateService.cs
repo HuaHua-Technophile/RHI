@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using System.Net.Http;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.DependencyInjection;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.Services;
 
@@ -10,9 +12,7 @@ namespace RenoDXCommander.Services;
 /// </summary>
 public class ReShadeUpdateService : IReShadeUpdateService
 {
-    private static readonly string CacheDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "RHI", "reshade");
+    private static readonly string CacheDir = RhiPaths.Combine("reshade");
 
     private static readonly string VersionFile = Path.Combine(CacheDir, "reshade_version.txt");
 
@@ -48,8 +48,12 @@ public class ReShadeUpdateService : IReShadeUpdateService
         try
         {
             CrashReporter.Log($"[ReShadeUpdateService.CheckLatestVersionAsync] Fetching {ReShadeMeUrl}...");
-            var html = await _http.GetStringAsync(ReShadeMeUrl);
-            CrashReporter.Log($"[ReShadeUpdateService.CheckLatestVersionAsync] Page fetched, {html.Length} chars");
+            // Use SendAsync so we can read the HTML body even when the server returns a 5xx
+            // error (reshade.me returns HTTP 500 due to a PHP template cache write failure
+            // even though the page itself renders correctly with the download links present).
+            // The page is shared with the other ReShade update check (ReShadeHomePage), one download for both.
+            var (html, status) = await ReShadeHomePage.GetAsync(_http, ReShadeMeUrl);
+            CrashReporter.Log($"[ReShadeUpdateService.CheckLatestVersionAsync] Page fetched (HTTP {status}), {html.Length} chars");
             var match = DownloadLinkRegex.Match(html);
             if (!match.Success)
             {
@@ -80,7 +84,7 @@ public class ReShadeUpdateService : IReShadeUpdateService
         CrashReporter.Log("[ReShadeUpdateService.EnsureLatestAsync] Started");
         Directory.CreateDirectory(CacheDir);
 
-        progress?.Report(("Checking for ReShade updates...", 5));
+        progress?.Report((L("Checking for ReShade updates..."), 5));
         var latest = await CheckLatestVersionAsync();
         if (latest == null)
         {
@@ -99,7 +103,7 @@ public class ReShadeUpdateService : IReShadeUpdateService
             && new FileInfo(AuxInstallService.RsStagedPath32).Length > 1_000_000)
         {
             CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Already have v{version}");
-            progress?.Report(($"ReShade {version} is current", 100));
+            progress?.Report((L("ReShade {0} is current", version), 100));
             return false;
         }
 
@@ -109,7 +113,7 @@ public class ReShadeUpdateService : IReShadeUpdateService
 
         if (!File.Exists(exePath))
         {
-            progress?.Report(($"Downloading ReShade {version}...", 15));
+            progress?.Report((L("Downloading ReShade {0}...", version), 15));
             CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Downloading {url}");
 
             try
@@ -140,16 +144,17 @@ public class ReShadeUpdateService : IReShadeUpdateService
                         if (totalBytes > 0)
                         {
                             var pct = 15.0 + (downloaded / (double)totalBytes * 60.0);
-                            progress?.Report(($"Downloading ReShade {version}... {downloaded / 1024}KB", pct));
+                            progress?.Report((L("Downloading ReShade {0}... {1}KB", version, downloaded / 1024), pct));
                         }
                     }
                 }
 
                 // Validate it's actually a PE file (starts with MZ)
                 var header = new byte[2];
+                int headerRead;
                 using (var fs = File.OpenRead(tempPath))
-                    fs.Read(header, 0, 2);
-                if (header[0] != 0x4D || header[1] != 0x5A) // "MZ"
+                    headerRead = fs.ReadAtLeast(header, 2, throwOnEndOfStream: false);
+                if (headerRead < 2 || header[0] != 0x4D || header[1] != 0x5A) // "MZ"
                 {
                     var snippet = File.ReadAllText(tempPath)[..Math.Min(200, (int)new FileInfo(tempPath).Length)];
                     CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Downloaded file is NOT a valid PE exe. First bytes: {header[0]:X2} {header[1]:X2}. Snippet: {snippet}");
@@ -177,9 +182,10 @@ public class ReShadeUpdateService : IReShadeUpdateService
             try
             {
                 var header = new byte[2];
+                int headerRead;
                 using (var fs = File.OpenRead(exePath))
-                    fs.Read(header, 0, 2);
-                if (header[0] != 0x4D || header[1] != 0x5A) // "MZ"
+                    headerRead = fs.ReadAtLeast(header, 2, throwOnEndOfStream: false);
+                if (headerRead < 2 || header[0] != 0x4D || header[1] != 0x5A) // "MZ"
                 {
                     CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Cached exe is NOT a valid PE (bytes: {header[0]:X2} {header[1]:X2}), deleting and re-downloading");
                     File.Delete(exePath);
@@ -202,11 +208,11 @@ public class ReShadeUpdateService : IReShadeUpdateService
         }
 
         // Extract DLLs from the exe (it has an appended ZIP archive)
-        progress?.Report(("Extracting ReShade DLLs...", 80));
+        progress?.Report((L("Extracting ReShade DLLs..."), 80));
         try
         {
-            _extractor.ExtractFile(exePath, "ReShade64.dll", AuxInstallService.RsStagedPath64);
-            _extractor.ExtractFile(exePath, "ReShade32.dll", AuxInstallService.RsStagedPath32);
+            await _extractor.ExtractFileAsync(exePath, "ReShade64.dll", AuxInstallService.RsStagedPath64);
+            await _extractor.ExtractFileAsync(exePath, "ReShade32.dll", AuxInstallService.RsStagedPath32);
         }
         catch (Exception ex)
         {
@@ -236,8 +242,15 @@ public class ReShadeUpdateService : IReShadeUpdateService
         }
         catch (Exception ex) { CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Failed to clean up old installers — {ex.Message}"); }
 
-        progress?.Report(($"ReShade {version} ready!", 100));
+        progress?.Report((L("ReShade {0} ready!", version), 100));
         CrashReporter.Log($"[ReShadeUpdateService.EnsureLatestAsync] Staged v{version} successfully");
+        App.Services.GetRequiredService<IUpdateLogService>().Record(new Models.UpdateLogEntry
+        {
+            Timestamp     = DateTime.UtcNow,
+            Category      = "ReShade",
+            ComponentName = "ReShade (Addon)",
+            NewVersion    = version,
+        });
         return true;
     }
 }

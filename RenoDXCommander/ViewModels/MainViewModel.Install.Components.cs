@@ -5,11 +5,19 @@ using System.Text.Json;
 using CommunityToolkit.Mvvm.Input;
 using RenoDXCommander.Models;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 
 namespace RenoDXCommander.ViewModels;
 
 public partial class MainViewModel
 {
+    /// <summary>
+    /// RHI changed this game's NVIDIA driver profile outside the Driver Settings section (e.g. ReLimiter / Display Commander
+    /// install turning the driver FPS limit off). May fire off the UI thread. The detail page rebuilds Driver Settings
+    /// when the game is shown, since that section reads the profile only when it's built.
+    /// </summary>
+    public event Action<GameCardViewModel>? DriverProfileChanged;
+
 
     /// <summary>
     /// Runs background detection for Display Commander, OptiScaler, DXVK, and DLSS/Streamline
@@ -149,7 +157,7 @@ public partial class MainViewModel
             return;
 
         card.IsInstalling = true;
-        card.ActionMessage = "Installing emulator addons...";
+        card.ActionMessage = L("Installing emulator addons...");
         _crashReporter.Log($"[MainViewModel.InstallEmulatorAddonsAsync] Starting bundle install for {card.GameName}");
 
         int installed = 0;
@@ -160,27 +168,7 @@ public partial class MainViewModel
         {
             foreach (var wikiName in card.EmulatorAddonNames)
             {
-                // Resolve URL: manifest addonUrls takes priority, then wiki-scraped mod list
-                string? resolvedUrl = null;
-                string? fileName = null;
-
-                if (_manifest?.EmulatorGames?.TryGetValue("Ryubing", out var emuCfgInstall) == true
-                    && emuCfgInstall.AddonUrls?.TryGetValue(wikiName, out var manifestUrl) == true
-                    && !string.IsNullOrEmpty(manifestUrl))
-                {
-                    resolvedUrl = manifestUrl;
-                    fileName = Path.GetFileName(manifestUrl);
-                }
-                else
-                {
-                    var mod = _allMods.FirstOrDefault(m =>
-                        m.Name.Equals(wikiName, StringComparison.OrdinalIgnoreCase));
-                    if (mod?.SnapshotUrl != null)
-                    {
-                        resolvedUrl = mod.SnapshotUrl;
-                        fileName = Path.GetFileName(mod.SnapshotUrl);
-                    }
-                }
+                var (resolvedUrl, fileName) = ResolveEmulatorAddon(wikiName);
 
                 if (resolvedUrl == null || fileName == null)
                 {
@@ -188,7 +176,7 @@ public partial class MainViewModel
                     failed++;
                     continue;
                 }
-                card.ActionMessage = $"Downloading {wikiName}... ({installed + 1}/{card.EmulatorAddonNames.Count})";
+                card.ActionMessage = L("Downloading {0}... ({1}/{2})", wikiName, installed + 1, card.EmulatorAddonNames.Count);
 
                 try
                 {
@@ -225,23 +213,53 @@ public partial class MainViewModel
                 card.Status = installed > 0 ? GameStatus.Installed : GameStatus.Available;
                 card.InstalledAddonFileName = $"{installed} addons";
                 card.ActionMessage = failed == 0
-                    ? $"✅ {installed} addons installed!"
-                    : $"✅ {installed} installed, {failed} failed.";
+                    ? L("✅ {0} addons installed!", installed)
+                    : L("✅ {0} installed, {1} failed.", installed, failed);
                 card.FadeMessage(m => card.ActionMessage = m, card.ActionMessage);
                 card.NotifyAll();
-                SaveLibrary();
                 _filterViewModel.UpdateCounts();
             });
+            _ = Task.Run(() => SaveLibrary());
         }
         catch (Exception ex)
         {
-            card.ActionMessage = $"❌ Failed: {ex.Message}";
+            card.ActionMessage = L("❌ Failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("InstallEmulatorAddonsAsync", ex, note: $"Game: {card.GameName}");
         }
         finally
         {
-            card.IsInstalling = false;
+            if (DispatchUiAction != null) DispatchUiAction(() => card.IsInstalling = false);
+            else DispatcherQueue?.TryEnqueue(() => card.IsInstalling = false);
         }
+    }
+
+    /// <summary>
+    /// URL and file name of one emulator bundle addon: manifest <c>addonUrls</c> first, then the
+    /// wiki-scraped mod list. Install, uninstall and the update check must all use this, or
+    /// uninstall misses files installed from a manifest URL.
+    /// </summary>
+    private (string? Url, string? FileName) ResolveEmulatorAddon(string wikiName)
+    {
+        if (_manifest?.EmulatorGames?.TryGetValue("Ryubing", out var emuCfg) == true
+            && emuCfg.AddonUrls?.TryGetValue(wikiName, out var manifestUrl) == true
+            && !string.IsNullOrEmpty(manifestUrl))
+            return (manifestUrl, EmulatorAddonFileName(manifestUrl));
+
+        var mod = _allMods.FirstOrDefault(m =>
+            m.Name.Equals(wikiName, StringComparison.OrdinalIgnoreCase));
+        return mod?.SnapshotUrl != null ? (mod.SnapshotUrl, EmulatorAddonFileName(mod.SnapshotUrl)) : (null, null);
+    }
+
+    /// <summary>
+    /// File name part of a remote URL (query string / fragment dropped); null when it has none.
+    /// Not URL-decoded, as before: existing installs from a URL with %xx in the name were saved
+    /// under the raw name, and decoding would make them look missing (and install a second copy).
+    /// </summary>
+    internal static string? EmulatorAddonFileName(string url)
+    {
+        var cut = url.IndexOfAny(new[] { '?', '#' });
+        var name = Path.GetFileName(cut >= 0 ? url[..cut] : url);
+        return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 
     /// <summary>
@@ -257,11 +275,13 @@ public partial class MainViewModel
 
         foreach (var wikiName in card.EmulatorAddonNames)
         {
-            var mod = _allMods.FirstOrDefault(m =>
-                m.Name.Equals(wikiName, StringComparison.OrdinalIgnoreCase));
-            if (mod?.SnapshotUrl == null) continue;
+            var (_, fileName) = ResolveEmulatorAddon(wikiName);
+            if (fileName == null)
+            {
+                _crashReporter.Log($"[UninstallEmulatorAddons] '{wikiName}' — not found in manifest addonUrls or wiki; can't tell its file name");
+                continue;
+            }
 
-            var fileName = Path.GetFileName(mod.SnapshotUrl);
             var filePath = Path.Combine(deployPath, fileName);
             if (File.Exists(filePath))
             {
@@ -280,7 +300,7 @@ public partial class MainViewModel
 
         card.Status = GameStatus.Available;
         card.InstalledAddonFileName = null;
-        card.ActionMessage = $"✖ {removed} addons removed.";
+        card.ActionMessage = L("✖ {0} addons removed.", removed);
         card.FadeMessage(m => card.ActionMessage = m, card.ActionMessage);
         card.NotifyAll();
         SaveLibrary();
@@ -310,40 +330,102 @@ public partial class MainViewModel
     /// Downloads ReLimiter from GitHub (or uses cache) and deploys to the game folder.
     /// Stores file size + SHA-256 hash for update detection.
     /// </summary>
-    public async Task InstallUlAsync(GameCardViewModel card)
+    public async Task InstallUlAsync(GameCardViewModel card) => await InstallUlCoreAsync(card, binaryOnly: false);
+
+    /// <summary>
+    /// Swaps the installed ReLimiter addon for the game's chosen version (ReLimiter ⚙ › Version) without
+    /// touching the driver FPS cap. relimiter.ini is kept unless the major version changes (v3 ↔ v4), which gives
+    /// the game a fresh ini (IniReset). Error is null on success.
+    /// </summary>
+    public Task<(string? Error, bool IniReset)> SwitchUlVersionAsync(GameCardViewModel card) => InstallUlCoreAsync(card, binaryOnly: true);
+
+    /// <summary>Error is null on success, else why it didn't install. IniReset = relimiter.ini was replaced (v3 ↔ v4).</summary>
+    private async Task<(string? Error, bool IniReset)> InstallUlCoreAsync(GameCardViewModel card, bool binaryOnly)
     {
-        if (string.IsNullOrEmpty(card.InstallPath)) return;
+        if (string.IsNullOrEmpty(card.InstallPath)) return (L("The game has no install folder."), false);
 
         // Mutual exclusion guard: ReLimiter cannot be installed when DC is installed
-        if (card.IsDcInstalled) return;
+        if (card.IsDcInstalled) return (L("Display Commander is installed on this game."), false);
 
         // Check for manifest-driven install warning
-        if (!await CheckInstallWarningAsync(card.GameName, "relimiter")) return;
+        if (!binaryOnly && !await CheckInstallWarningAsync(card.GameName, "relimiter")) return (L("Cancelled."), false);
+
+        // Auto-install ReShade (and RE Framework on RE Engine games) if missing
+        if (!binaryOnly && !await EnsureReShadePrerequisiteAsync(card, m => card.UlActionMessage = m))
+            return (L("ReShade install failed or was cancelled."), false);
 
         card.UlIsInstalling = true;
-        card.UlActionMessage = "Downloading ReLimiter...";
+        card.UlActionMessage = L("Downloading ReLimiter...");
         card.UlProgress = 0;
         try
         {
-            // Force fresh download on reinstall (but not update — the check already cached the new file)
-            if (card.UlStatus == GameStatus.Installed)
-            {
-                if (File.Exists(GetUlCachePath(card.Is32Bit))) File.Delete(GetUlCachePath(card.Is32Bit));
-            }
-
-            // Download to cache if not already cached
-            await EnsureUlCachedAsync(card.Is32Bit, new Progress<(string msg, double pct)>(p =>
+            var ulProgress = new Progress<(string msg, double pct)>(p =>
             {
                 DispatcherQueue?.TryEnqueue(() =>
                 {
                     card.UlActionMessage = p.msg;
                     card.UlProgress = p.pct;
                 });
-            }));
+            });
+
+            // A game pinned to a release (ReLimiter ⚙ › Version) installs that build, not the latest.
+            // Once the latest release is v4, games that shouldn't run it get the last v3 release instead.
+            var pinnedTag = GetUlPinnedVersion(card.GameName, card.Source ?? "")
+                ?? await LastV3TagInsteadOfLatestAsync(card);
+            bool isLatest = pinnedTag == null;
+            string sourcePath;
+            if (pinnedTag != null)
+            {
+                var (pinnedPath, pinErr) = await UlReleaseService.EnsurePinnedAsync(pinnedTag, card.Is32Bit, ulProgress);
+                if (pinnedPath == null)
+                    throw new InvalidOperationException($"Couldn't get ReLimiter {pinnedTag}: {pinErr}");
+                sourcePath = pinnedPath;
+            }
+            else
+            {
+                // Force fresh download on reinstall (but not update — the check already cached the new file)
+                // A v4 test build placed in the cache by hand is kept (it's newer than any release).
+                // The cached file is replaced only once the new download is complete (never deleted first),
+                // so a reinstall offline or rate-limited still installs from the cache.
+                bool forceDownload = false;
+                if (card.UlStatus == GameStatus.Installed && File.Exists(GetUlCachePath(card.Is32Bit)))
+                {
+                    if (string.IsNullOrEmpty(_latestUlVersion)) await FetchLatestUlReleaseInfoAsync(card.Is32Bit);
+                    forceDownload = !await Task.Run(() => IsUlCacheNewerThanLatest(card.Is32Bit));
+                }
+
+                // Download to cache if not already cached (dev test build: copy that instead)
+                if (!card.Is32Bit && UlDevTestVersion() != null)
+                {
+                    sourcePath = UlDevTestPath;
+                    CrashReporter.Log($"[MainViewModel.InstallUlAsync] Using the dev test build '{UlDevTestPath}'");
+                }
+                else
+                {
+                    try
+                    {
+                        await EnsureUlCachedAsync(card.Is32Bit, ulProgress, forceDownload);
+                    }
+                    catch (Exception ex) when (forceDownload && File.Exists(GetUlCachePath(card.Is32Bit))
+                        && ex is HttpRequestException or IOException or InvalidOperationException or TaskCanceledException)
+                    {
+                        CrashReporter.Log($"[MainViewModel.InstallUlAsync] Fresh download failed — installing the cached build — {ex.Message}");
+                    }
+                    sourcePath = GetUlCachePath(card.Is32Bit);
+                }
+            }
 
             var deployPath = ModInstallService.GetAddonDeployPath(card.InstallPath);
             var destPath = Path.Combine(deployPath, GetUlFileName(card.Is32Bit));
-            File.Copy(GetUlCachePath(card.Is32Bit), destPath, overwrite: true);
+            int? oldMajor = ReadUlAddonVersion(FindUlAddon(card.InstallPath, card.Is32Bit))?.Major;
+            File.Copy(sourcePath, destPath, overwrite: true);
+            var newVer = ReadUlAddonVersion(destPath);
+            CrashReporter.Log($"[MainViewModel.InstallUlAsync] Deployed {(pinnedTag ?? "latest")} ({(newVer == null ? "no version" : UlV4Rules.DisplayVersion(newVer))}) to '{destPath}'");
+
+            // v3 ↔ v4: the old relimiter.ini doesn't carry over; the game gets the template without the other version's keys
+            bool iniReset = false;
+            if (oldMajor != null && newVer != null && oldMajor != newVer.Major)
+                iniReset = ResetUlIniForMajorChange(card, oldMajor.Value, newVer.Major);
 
             // Remove legacy ultra_limiter.addon64 / ultra_limiter.addon32 if present
             var legacyPath = Path.Combine(deployPath, LegacyUltraLimiterFileName);
@@ -360,61 +442,100 @@ public partial class MainViewModel
             // but before installing), fetch it from GitHub now so the meta file is always updated.
             // Without this, ul_meta.json keeps the old version and update checks keep flagging
             // an update even though the new binary is already deployed.
-            if (string.IsNullOrEmpty(_latestUlVersion))
-                await FetchLatestUlReleaseInfoAsync(card.Is32Bit);
-            if (!string.IsNullOrEmpty(_latestUlVersion))
-                SaveUlMeta(_latestUlVersion, card.Is32Bit);
-
-            // Deploy relimiter.ini from AppData if not already present in game folder
-            AuxInstallService.DeployUlIniIfAbsent(card.InstallPath);
-
-            // Disable driver FPS limiter for this game (conflicts with ReLimiter)
-            try { _dlssPresetService.SetPerGameFpsLimit(card.GameName, card.InstallPath, 0); }
-            catch { }
-
-            // Apply shared presets setting to the newly deployed INI if enabled
-            if (_settingsViewModel.UlSharedPresets)
+            // ul_meta.json tracks the latest build only; a pinned install leaves it alone.
+            if (isLatest && UlDevTestVersion() == null) // a dev test build isn't a release: ul_meta.json is left alone
             {
-                var deployPath2 = ModInstallService.GetAddonDeployPath(card.InstallPath);
-                var iniFile = Path.Combine(deployPath2, "relimiter.ini");
-                if (File.Exists(iniFile))
-                {
-                    AuxInstallService.ApplyUlSharedPresets(iniFile, true);
-                    if (_settingsViewModel.UlDlssHooks)
-                        AuxInstallService.ApplyUlDlssHooks(iniFile, true);
-                }
+                if (string.IsNullOrEmpty(_latestUlVersion))
+                    await FetchLatestUlReleaseInfoAsync(card.Is32Bit);
+                if (!string.IsNullOrEmpty(_latestUlVersion))
+                    SaveUlMeta(_latestUlVersion, card.Is32Bit);
             }
 
-            // Apply target FPS setting to the newly deployed INI
-            if (_settingsViewModel.UlTargetFps > 0)
+            if (!binaryOnly)
             {
-                var deployPath3 = ModInstallService.GetAddonDeployPath(card.InstallPath);
-                var iniFile3 = Path.Combine(deployPath3, "relimiter.ini");
-                if (File.Exists(iniFile3))
-                    AuxInstallService.ApplyUlTargetFps(iniFile3, _settingsViewModel.UlTargetFps);
+                // Display modes: the frame rate cap / OSD key this game swaps keep its current mode's values
+                var keepModes = AuxInstallService.KeepDisplayModeValues(card.InstallPath, DisplayModeItemKeys.ReLimiterItems);
+
+                // relimiter.ini from the template when the game has none, without the other major version's keys
+                WriteUlIniIfAbsent(card.InstallPath, newVer?.Major ?? 3);
+
+                // Disable driver FPS limiter for this game (conflicts with ReLimiter), unless Settings says leave it alone
+                if (Settings.LimiterTurnsOffDriverFps)
+                {
+                    try { _dlssPresetService.SetPerGameFpsLimit(card.GameName, card.InstallPath, 0); }
+                    catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InstallUlAsync] Failed to disable driver FPS limiter — {ex.Message}"); }
+                }
+                else CrashReporter.Log($"[MainViewModel.InstallUlAsync] Driver FPS limit left alone for '{card.GameName}' (Settings)");
+
+                // Disable driver Low Latency Mode for this game (conflicts with ReLimiter — causes stutters/issues)
+                try
+                {
+                    uint llMode = _dlssPresetService.GetLowLatencyMode(card.GameName, card.InstallPath);
+                    if (llMode != 0)
+                    {
+                        _dlssPresetService.SetLowLatencyMode(card.GameName, card.InstallPath, 0);
+                        CrashReporter.Log($"[MainViewModel.InstallUlAsync] Disabled Low Latency Mode (was {llMode}) for '{card.GameName}'");
+                    }
+                }
+                catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InstallUlAsync] Failed to disable Low Latency Mode — {ex.Message}"); }
+
+                DriverProfileChanged?.Invoke(card); // Driver Settings re-reads the FPS limit and Low Latency
+
+                // Apply shared presets setting to the newly deployed INI if enabled
+                if (_settingsViewModel.UlSharedPresets)
+                {
+                    var deployPath2 = ModInstallService.GetAddonDeployPath(card.InstallPath);
+                    var iniFile = Path.Combine(deployPath2, "relimiter.ini");
+                    if (File.Exists(iniFile))
+                    {
+                        AuxInstallService.ApplyUlSharedPresets(iniFile, true);
+                        if (_settingsViewModel.UlDlssHooks)
+                            AuxInstallService.ApplyUlDlssHooks(iniFile, true);
+                    }
+                }
+
+                // Apply target FPS setting to the newly deployed INI
+                if (_settingsViewModel.UlTargetFps > 0)
+                {
+                    var deployPath3 = ModInstallService.GetAddonDeployPath(card.InstallPath);
+                    var iniFile3 = Path.Combine(deployPath3, "relimiter.ini");
+                    if (File.Exists(iniFile3))
+                        AuxInstallService.ApplyUlTargetFps(iniFile3, _settingsViewModel.UlTargetFps);
+                }
+
+                // v4 with PC Latency allowed in Settings: turn it on in the game's ini (fresh or existing)
+                if (newVer?.Major >= UlV4Rules.V4Major) ApplyUlNativePclIfAllowed(card.InstallPath);
+                keepModes?.Invoke();
             }
 
             DispatcherQueue?.TryEnqueue(() =>
             {
                 card.UlInstalledFile = GetUlFileName(card.Is32Bit);
-                card.UlInstalledVersion = _latestUlVersion?.TrimStart('v', 'V')
+                card.UlInstalledVersion = (newVer != null ? UlV4Rules.DisplayVersion(newVer) : null)
+                    ?? pinnedTag?.TrimStart('v', 'V')
+                    ?? _latestUlVersion?.TrimStart('v', 'V')
                     ?? ReadUlInstalledVersion(card.Is32Bit);
                 card.UlStatus = GameStatus.Installed;
-                card.UlActionMessage = "✅ ReLimiter installed!";
+                card.UlActionMessage = binaryOnly
+                    ? L("✅ ReLimiter {0} installed!", pinnedTag ?? "latest")
+                    : L("✅ ReLimiter installed!");
                 card.UlIsInstalling = false;
                 card.NotifyAll();
                 card.FadeMessage(m => card.UlActionMessage = m, card.UlActionMessage);
             });
+            if (binaryOnly) SaveLibrary(); // drop a saved "update available" flag for this game
+            return (null, iniReset);
         }
         catch (Exception ex)
         {
             DispatcherQueue?.TryEnqueue(() =>
             {
-                card.UlActionMessage = $"❌ Install failed: {ex.Message}";
+                card.UlActionMessage = L("❌ Install failed: {0}", ex.Message);
                 card.UlIsInstalling = false;
                 card.NotifyAll();
             });
             _crashReporter.WriteCrashReport("InstallUl", ex, note: $"Game: {card.GameName}");
+            return (ex.Message, false);
         }
     }
 
@@ -422,12 +543,30 @@ public partial class MainViewModel
     /// Downloads ReLimiter to the cache directory if not already present.
     /// Fetches the latest release info from GitHub if not already cached from an update check.
     /// </summary>
-    private async Task EnsureUlCachedAsync(bool is32Bit, IProgress<(string msg, double pct)>? progress = null)
+    private async Task EnsureUlCachedAsync(bool is32Bit, IProgress<(string msg, double pct)>? progress = null, bool forceDownload = false)
     {
-        if (File.Exists(GetUlCachePath(is32Bit)))
+        // forceDownload (reinstall): download again; the cached file is only replaced once the download is complete
+        if (!forceDownload && File.Exists(GetUlCachePath(is32Bit)))
         {
-            progress?.Report(("Installing from cache...", 50));
-            return;
+            // The cache must hold the latest release when that's known: once v4 is out, games staying on v3
+            // no longer trigger the update pre-cache, so an older build could otherwise sit here as "latest"
+            // A cached build newer than the latest release can only be a test build put there by hand
+            // (v4 testers): keep it. Read off the UI thread (FileVersionInfo froze RHI here).
+            var cachePath = GetUlCachePath(is32Bit);
+            var cachedVer = await Task.Run(() => ReadUlAddonVersion(cachePath));
+            var latestVer = UlV4Rules.ParseVersion(_latestUlVersion);
+            if (latestVer == null || cachedVer == null || UlV4Rules.SameVersion(cachedVer, latestVer))
+            {
+                progress?.Report((L("Installing from cache..."), 50));
+                return;
+            }
+            if (IsNewerThan(cachedVer, latestVer))
+            {
+                CrashReporter.Log($"[MainViewModel.EnsureUlCachedAsync] Cached {UlV4Rules.DisplayVersion(cachedVer)} is newer than the latest release ({_latestUlVersion}) — keeping it (test build)");
+                progress?.Report((L("Installing from cache..."), 50));
+                return;
+            }
+            CrashReporter.Log($"[MainViewModel.EnsureUlCachedAsync] Cached {UlV4Rules.DisplayVersion(cachedVer)} isn't the latest ({_latestUlVersion}) — downloading again");
         }
 
         // If we don't have a download URL yet (fresh install, not from update check), fetch it
@@ -447,8 +586,8 @@ public partial class MainViewModel
         Directory.CreateDirectory(DownloadPaths.FrameLimiter);
         var tempPath = GetUlCachePath(is32Bit) + ".tmp";
 
-        progress?.Report(("Downloading...", 0));
-        var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        progress?.Report((L("Downloading..."), 0));
+        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
         resp.EnsureSuccessStatusCode();
 
         var total = resp.Content.Headers.ContentLength ?? -1L;
@@ -464,7 +603,7 @@ public partial class MainViewModel
                 await file.WriteAsync(buffer.AsMemory(0, read));
                 downloaded += read;
                 if (total > 0)
-                    progress?.Report(($"Downloading... {downloaded / 1024} KB", (double)downloaded / total * 100));
+                    progress?.Report((L("Downloading... {0} KB", downloaded / 1024), (double)downloaded / total * 100));
             }
         }
 
@@ -474,40 +613,42 @@ public partial class MainViewModel
         // Save version metadata for update detection
         if (!string.IsNullOrEmpty(_latestUlVersion))
             SaveUlMeta(_latestUlVersion, is32Bit);
-        progress?.Report(("Downloaded!", 100));
+        progress?.Report((L("Downloaded!"), 100));
     }
+
+    /// <summary>True when the cached "latest" build is newer than the latest release (a test build put there by hand).</summary>
+    private bool IsUlCacheNewerThanLatest(bool is32Bit)
+    {
+        var cachedVer = ReadUlAddonVersion(GetUlCachePath(is32Bit));
+        var latestVer = UlV4Rules.ParseVersion(_latestUlVersion);
+        return cachedVer != null && latestVer != null && IsNewerThan(cachedVer, latestVer);
+    }
+
+    // Version compares 3.3.5.0 as newer than 3.3.5, so equal versions are ruled out first
+    private static bool IsNewerThan(Version a, Version b) => !UlV4Rules.SameVersion(a, b) && a > b;
 
     private async Task FetchLatestUlReleaseInfoAsync(bool is32Bit)
     {
+        // Dev test build (unlock.txt): it is the latest release, nothing to fetch
+        if (ApplyUlDevOverride()) return;
         try
         {
-            var json = await _etagCache.GetWithETagAsync(_http, UltraLimiterReleasesApiUrl).ConfigureAwait(false);
-            if (json == null) return;
+            var release = await _releases.GetReleaseAsync(UltraLimiterReleasesApiUrl).ConfigureAwait(false);
+            if (release == null) return;
 
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (release.Tag.Length > 0)
+                _latestUlVersion = release.Tag;
 
-            if (doc.RootElement.TryGetProperty("tag_name", out var tagEl))
-                _latestUlVersion = tagEl.GetString();
-
-            if (doc.RootElement.TryGetProperty("body", out var bodyEl))
-                _latestUlReleaseBody = bodyEl.GetString();
+            _latestUlReleaseBody = release.Body;
 
             var targetFileName = GetUlFileName(is32Bit);
-            if (doc.RootElement.TryGetProperty("assets", out var assets))
+            var ulAsset = release.AssetNamed(targetFileName);
+            if (ulAsset != null)
             {
-                foreach (var asset in assets.EnumerateArray())
-                {
-                    if (asset.TryGetProperty("name", out var name) &&
-                        name.GetString()?.Equals(targetFileName, StringComparison.OrdinalIgnoreCase) == true &&
-                        asset.TryGetProperty("browser_download_url", out var urlEl))
-                    {
-                        if (is32Bit)
-                            _latestUlDownloadUrl32 = urlEl.GetString();
-                        else
-                            _latestUlDownloadUrl = urlEl.GetString();
-                        break;
-                    }
-                }
+                if (is32Bit)
+                    _latestUlDownloadUrl32 = ulAsset.Url;
+                else
+                    _latestUlDownloadUrl = ulAsset.Url;
             }
         }
         catch (Exception ex)
@@ -543,9 +684,14 @@ public partial class MainViewModel
             var legacyDirect32 = Path.Combine(card.InstallPath, LegacyUltraLimiterFileName32);
             if (File.Exists(legacyDirect32)) File.Delete(legacyDirect32);
 
-            // Remove relimiter.ini from both deploy path and game folder
+            // Remove relimiter.ini from both deploy path and game folder (and the backups made on v3 ↔ v4 changes)
             var ulIniPath = Path.Combine(deployPath, "relimiter.ini");
             if (File.Exists(ulIniPath)) File.Delete(ulIniPath);
+            foreach (var major in new[] { 3, UlV4Rules.V4Major })
+            {
+                var backup = Path.Combine(deployPath, UlV4Rules.BackupName(major));
+                if (File.Exists(backup)) File.Delete(backup);
+            }
             var ulIniDirect = Path.Combine(card.InstallPath, "relimiter.ini");
             if (File.Exists(ulIniDirect)) File.Delete(ulIniDirect);
 
@@ -555,22 +701,27 @@ public partial class MainViewModel
                 foreach (var f in Directory.GetFiles(card.InstallPath, "relimiter*.log")) File.Delete(f);
                 foreach (var f in Directory.GetFiles(card.InstallPath, "relimiter*.csv")) File.Delete(f);
             }
-            catch { /* best effort */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { _crashReporter.Log($"[MainViewModel.UninstallUl] ReLimiter log/csv files not removed for '{card.GameName}' — {ex.Message}"); }
 
-            // Restore driver FPS limiter inheritance (delete per-game override set on install)
-            try { _dlssPresetService.DeletePresetPublic(card.GameName, card.InstallPath, 0x10835002); }
-            catch { }
+            // Restore driver FPS limiter inheritance (delete per-game override set on install), unless Settings says leave it alone
+            if (Settings.LimiterTurnsOffDriverFps)
+            {
+                try { _dlssPresetService.ClearPerGameFpsLimit(card.GameName, card.InstallPath); }
+                catch (Exception ex) { CrashReporter.Log($"[MainViewModel.UninstallUl] Failed to restore driver FPS limiter — {ex.Message}"); }
+            }
+            DriverProfileChanged?.Invoke(card); // Driver Settings re-reads the FPS limit
 
             card.UlInstalledFile = null;
             card.UlInstalledVersion = null;
             card.UlStatus = GameStatus.NotInstalled;
-            card.UlActionMessage = "✖ ReLimiter removed.";
+            card.UlActionMessage = L("✖ ReLimiter removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.UlActionMessage = m, card.UlActionMessage);
         }
         catch (Exception ex)
         {
-            card.UlActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.UlActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallUl", ex, note: $"Game: {card.GameName}");
         }
     }
@@ -582,8 +733,6 @@ public partial class MainViewModel
     // Legacy filenames for migration from DC Lite
     private const string LegacyDcFileName64 = "zzz_display_commander_lite.addon64";
     private const string LegacyDcFileName32 = "zzz_display_commander_lite.addon32";
-    private const string DcReleasesUrl =
-        "https://github.com/pmnoxx/display-commander/releases/tag/latest";
     private const string DcReleasesApiUrl =
         "https://api.github.com/repos/pmnoxx/display-commander/releases/tags/latest";
 
@@ -610,13 +759,14 @@ public partial class MainViewModel
         if (card.DllOverrideEnabled)
         {
             var overrideCfg = GetDllOverride(card.GameName);
-            if (overrideCfg != null && !string.IsNullOrEmpty(overrideCfg.DcFileName))
+            if (overrideCfg != null && !string.IsNullOrEmpty(overrideCfg.DcFileName)
+                && !ReservedDllNames.IsReserved(card.GameName, overrideCfg.DcFileName)) // CET / RED4ext in Cyberpunk 2077
                 return overrideCfg.DcFileName;
         }
 
         // Priority 2: manifest override
         var manifestNames = GetManifestDllNames(card.GameName);
-        if (manifestNames?.Dc is { Length: > 0 } mDc)
+        if (manifestNames?.Dc is { Length: > 0 } mDc && !ReservedDllNames.IsReserved(card.GameName, mDc))
             return mDc;
 
         // Priority 3: default
@@ -630,7 +780,7 @@ public partial class MainViewModel
     /// Downloads Display Commander to the cache directory if not already present.
     /// Fetches the latest release info from GitHub if not already cached from an update check.
     /// </summary>
-    private async Task EnsureDcCachedAsync(bool is32Bit, IProgress<(string msg, double pct)>? progress = null)
+    private async Task EnsureDcCachedAsync(bool is32Bit, IProgress<(string msg, double pct)>? progress = null, bool forceDownload = false)
     {
         // Clean up legacy DC Lite cache files
         var legacyCachePath64 = Path.Combine(DownloadPaths.FrameLimiter, LegacyDcFileName64);
@@ -638,9 +788,10 @@ public partial class MainViewModel
         if (File.Exists(legacyCachePath64)) { File.Delete(legacyCachePath64); _crashReporter.Log("[DC] Cleaned up legacy lite cache (64-bit)"); }
         if (File.Exists(legacyCachePath32)) { File.Delete(legacyCachePath32); _crashReporter.Log("[DC] Cleaned up legacy lite cache (32-bit)"); }
 
-        if (File.Exists(GetDcCachePath(is32Bit)))
+        // forceDownload (reinstall): download again; the cached file is only replaced once the download is complete
+        if (!forceDownload && File.Exists(GetDcCachePath(is32Bit)))
         {
-            progress?.Report(("Installing from cache...", 50));
+            progress?.Report((L("Installing from cache..."), 50));
             return;
         }
 
@@ -661,8 +812,8 @@ public partial class MainViewModel
         Directory.CreateDirectory(DownloadPaths.FrameLimiter);
         var tempPath = GetDcCachePath(is32Bit) + ".tmp";
 
-        progress?.Report(("Downloading...", 0));
-        var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        progress?.Report((L("Downloading..."), 0));
+        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
         resp.EnsureSuccessStatusCode();
 
         var total = resp.Content.Headers.ContentLength ?? -1L;
@@ -678,7 +829,7 @@ public partial class MainViewModel
                 await file.WriteAsync(buffer.AsMemory(0, read));
                 downloaded += read;
                 if (total > 0)
-                    progress?.Report(($"Downloading... {downloaded / 1024} KB", (double)downloaded / total * 100));
+                    progress?.Report((L("Downloading... {0} KB", downloaded / 1024), (double)downloaded / total * 100));
             }
         }
 
@@ -688,59 +839,46 @@ public partial class MainViewModel
         // Save version metadata for update detection
         if (!string.IsNullOrEmpty(_latestDcVersion))
             SaveDcMeta(_latestDcVersion, is32Bit);
-        progress?.Report(("Downloaded!", 100));
+        progress?.Report((L("Downloaded!"), 100));
     }
 
     private async Task FetchLatestDcReleaseInfoAsync(bool is32Bit)
     {
         try
         {
-            var json = await _etagCache.GetWithETagAsync(_http, EffectiveDcReleasesApiUrl).ConfigureAwait(false);
-            if (json == null) return;
+            var release = await _releases.GetReleaseAsync(EffectiveDcReleasesApiUrl).ConfigureAwait(false);
+            if (release == null) return;
 
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
-
-            if (doc.RootElement.TryGetProperty("tag_name", out var tagEl))
+            if (release.Tag.Length > 0)
             {
-                var tag = tagEl.GetString();
+                var tag = release.Tag;
                 // DC uses a fixed "latest_build" tag — extract real version from release body
-                if (tag == "latest_build" && doc.RootElement.TryGetProperty("body", out var bodyEl))
+                if (tag == "latest_build")
                 {
-                    var body = bodyEl.GetString() ?? "";
+                    var body = release.Body ?? "";
                     _latestDcReleaseBody = body;
                     var versionMatch = System.Text.RegularExpressions.Regex.Match(
                         body, @"\*{0,2}Version in binaries\*{0,2}:\s*([\d.]+)");
                     if (versionMatch.Success)
                         _latestDcVersion = versionMatch.Groups[1].Value;
-                    else if (doc.RootElement.TryGetProperty("name", out var nameEl))
-                        _latestDcVersion = nameEl.GetString();
                     else
-                        _latestDcVersion = tag;
+                        _latestDcVersion = release.Name;
                 }
                 else
                 {
                     _latestDcVersion = tag;
-                    if (doc.RootElement.TryGetProperty("body", out var bodyEl2))
-                        _latestDcReleaseBody = bodyEl2.GetString();
+                    _latestDcReleaseBody = release.Body;
                 }
             }
 
             var targetFileName = GetDcFileName(is32Bit);
-            if (doc.RootElement.TryGetProperty("assets", out var assets))
+            var dcAsset = release.AssetNamed(targetFileName);
+            if (dcAsset != null)
             {
-                foreach (var asset in assets.EnumerateArray())
-                {
-                    if (asset.TryGetProperty("name", out var name) &&
-                        name.GetString()?.Equals(targetFileName, StringComparison.OrdinalIgnoreCase) == true &&
-                        asset.TryGetProperty("browser_download_url", out var urlEl))
-                    {
-                        if (is32Bit)
-                            _latestDcDownloadUrl32 = urlEl.GetString();
-                        else
-                            _latestDcDownloadUrl = urlEl.GetString();
-                        break;
-                    }
-                }
+                if (is32Bit)
+                    _latestDcDownloadUrl32 = dcAsset.Url;
+                else
+                    _latestDcDownloadUrl = dcAsset.Url;
             }
         }
         catch (Exception ex)
@@ -761,29 +899,48 @@ public partial class MainViewModel
         // Mutual exclusion guard: DC cannot be installed when ReLimiter is installed
         if (card.IsUlInstalled) return;
 
+        // Standalone Luma is dxgi.dll: DC can't take that name in this game
+        var dcName = ResolveDcFileName(card);
+        if (dcName.Equals(LumaPackage.StandaloneDll, StringComparison.OrdinalIgnoreCase) && LumaService.HasStandaloneLuma(card.InstallPath))
+        {
+            _crashReporter.Log($"[MainViewModel.InstallDcAsync] '{card.GameName}': {dcName} is Luma's — not installing");
+            card.DcActionMessage = L("{0} is used by Luma in this game. Choose another DLL name for Display Commander.", dcName);
+            return;
+        }
+
         // Check for manifest-driven install warning
         if (!await CheckInstallWarningAsync(card.GameName, "dc")) return;
 
+        // Auto-install ReShade (and RE Framework on RE Engine games) if missing
+        if (!await EnsureReShadePrerequisiteAsync(card, m => card.DcActionMessage = m)) return;
+
         card.DcIsInstalling = true;
-        card.DcActionMessage = "Downloading Display Commander...";
+        card.DcActionMessage = L("Downloading Display Commander...");
         card.DcProgress = 0;
         try
         {
-            // Force fresh download on reinstall (but not update — the check already cached the new file)
-            if (card.DcStatus == GameStatus.Installed)
-            {
-                if (File.Exists(GetDcCachePath(card.Is32Bit))) File.Delete(GetDcCachePath(card.Is32Bit));
-            }
+            // Force fresh download on reinstall (but not update — the check already cached the new file).
+            // The cached file is replaced only once the new download is complete (never deleted first),
+            // so a reinstall offline or rate-limited still installs from the cache.
+            bool forceDownload = card.DcStatus == GameStatus.Installed && File.Exists(GetDcCachePath(card.Is32Bit));
 
             // Download to cache if not already cached
-            await EnsureDcCachedAsync(card.Is32Bit, new Progress<(string msg, double pct)>(p =>
+            try
             {
-                DispatcherQueue?.TryEnqueue(() =>
+                await EnsureDcCachedAsync(card.Is32Bit, new Progress<(string msg, double pct)>(p =>
                 {
-                    card.DcActionMessage = p.msg;
-                    card.DcProgress = p.pct;
-                });
-            }));
+                    DispatcherQueue?.TryEnqueue(() =>
+                    {
+                        card.DcActionMessage = p.msg;
+                        card.DcProgress = p.pct;
+                    });
+                }), forceDownload);
+            }
+            catch (Exception ex) when (forceDownload && File.Exists(GetDcCachePath(card.Is32Bit))
+                && ex is HttpRequestException or IOException or InvalidOperationException or TaskCanceledException)
+            {
+                _crashReporter.Log($"[MainViewModel.InstallDcAsync] Fresh download failed — installing the cached build — {ex.Message}");
+            }
 
             // Resolve the target filename using the priority chain
             var targetFileName = ResolveDcFileName(card);
@@ -819,9 +976,14 @@ public partial class MainViewModel
             // Deploy DisplayCommander.ini from AppData if not already present in game folder
             AuxInstallService.DeployDcIniIfAbsent(card.InstallPath);
 
-            // Disable driver FPS limiter for this game (conflicts with Display Commander)
-            try { _dlssPresetService.SetPerGameFpsLimit(card.GameName, card.InstallPath, 0); }
-            catch { }
+            // Disable driver FPS limiter for this game (conflicts with Display Commander), unless Settings says leave it alone
+            if (Settings.LimiterTurnsOffDriverFps)
+            {
+                try { _dlssPresetService.SetPerGameFpsLimit(card.GameName, card.InstallPath, 0); }
+                catch (Exception ex) { CrashReporter.Log($"[MainViewModel.InstallDcAsync] Failed to disable driver FPS limiter — {ex.Message}"); }
+            }
+            else CrashReporter.Log($"[MainViewModel.InstallDcAsync] Driver FPS limit left alone for '{card.GameName}' (Settings)");
+            DriverProfileChanged?.Invoke(card); // Driver Settings re-reads the FPS limit
 
             // Create and persist AuxInstalledRecord for DC tracking
             var dcRecord = new AuxInstalledRecord
@@ -846,7 +1008,7 @@ public partial class MainViewModel
                 if (cachedVersion == "latest_build") cachedVersion = null;
                 card.DcInstalledVersion = peVersion ?? cachedVersion ?? ReadDcInstalledVersion(card.Is32Bit);
                 card.DcStatus = GameStatus.Installed;
-                card.DcActionMessage = "✅ Display Commander installed!";
+                card.DcActionMessage = L("✅ Display Commander installed!");
                 card.DcIsInstalling = false;
                 card.NotifyAll();
                 card.FadeMessage(m => card.DcActionMessage = m, card.DcActionMessage);
@@ -856,7 +1018,7 @@ public partial class MainViewModel
         {
             DispatcherQueue?.TryEnqueue(() =>
             {
-                card.DcActionMessage = $"❌ Install failed: {ex.Message}";
+                card.DcActionMessage = L("❌ Install failed: {0}", ex.Message);
                 card.DcIsInstalling = false;
                 card.NotifyAll();
             });
@@ -887,21 +1049,28 @@ public partial class MainViewModel
             var dcRecord = _auxInstaller.FindRecord(card.GameName, card.InstallPath, "DisplayCommander");
             if (dcRecord != null)
                 _auxInstaller.RemoveRecord(dcRecord);
+            // Records of this game + store at an old folder (game moved) would let BuildCards'
+            // path reconciliation copy DC back from there on the next launch
+            _auxInstaller.RemoveOtherPathRecords(card.GameName, card.Source ?? "", "DisplayCommander", card.InstallPath);
 
-            // Restore driver FPS limiter inheritance (delete per-game override set on install)
-            try { _dlssPresetService.DeletePresetPublic(card.GameName, card.InstallPath, 0x10835002); }
-            catch { }
+            // Restore driver FPS limiter inheritance (delete per-game override set on install), unless Settings says leave it alone
+            if (Settings.LimiterTurnsOffDriverFps)
+            {
+                try { _dlssPresetService.ClearPerGameFpsLimit(card.GameName, card.InstallPath); }
+                catch (Exception ex) { CrashReporter.Log($"[MainViewModel.UninstallDc] Failed to restore driver FPS limiter — {ex.Message}"); }
+            }
+            DriverProfileChanged?.Invoke(card); // Driver Settings re-reads the FPS limit
 
             card.DcInstalledFile = null;
             card.DcInstalledVersion = null;
             card.DcStatus = GameStatus.NotInstalled;
-            card.DcActionMessage = "✖ Display Commander removed.";
+            card.DcActionMessage = L("✖ Display Commander removed.");
             card.NotifyAll();
             card.FadeMessage(m => card.DcActionMessage = m, card.DcActionMessage);
         }
         catch (Exception ex)
         {
-            card.DcActionMessage = $"❌ Uninstall failed: {ex.Message}";
+            card.DcActionMessage = L("❌ Uninstall failed: {0}", ex.Message);
             _crashReporter.WriteCrashReport("UninstallDc", ex, note: $"Game: {card.GameName}");
         }
     }
@@ -924,7 +1093,7 @@ public partial class MainViewModel
         if (_latestUlReleaseBody != null) return;
         try
         {
-            var response = await _http.GetAsync(UlChangelogUrl).ConfigureAwait(false);
+            using var response = await _http.GetAsync(UlChangelogUrl).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _crashReporter.Log($"[EnsureUlReleaseBodyAsync] HTTP {(int)response.StatusCode} fetching CHANGELOG.md");
@@ -952,7 +1121,7 @@ public partial class MainViewModel
     {
         try
         {
-            var response = await _http.GetAsync(DcChangelogUrl).ConfigureAwait(false);
+            using var response = await _http.GetAsync(DcChangelogUrl).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _crashReporter.Log($"[EnsureDcReleaseBodyAsync] HTTP {(int)response.StatusCode} fetching CHANGELOG.md");
@@ -1000,7 +1169,7 @@ public partial class MainViewModel
             sections.Add((currentHeader, currentBody.ToString().TrimEnd()));
 
         if (sections.Count == 0)
-            return "(No changelog entries found)";
+            return L("(No changelog entries found)");
 
         // Find the section matching the installed version
         int startIndex = 0;

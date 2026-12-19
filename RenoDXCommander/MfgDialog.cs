@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using RenoDXCommander.Services;
+using static RenoDXCommander.Services.Localization;
 using RenoDXCommander.ViewModels;
 
 namespace RenoDXCommander;
@@ -38,34 +39,37 @@ public static class MfgDialog
             var warningPanel = new StackPanel { Spacing = 12 };
             warningPanel.Children.Add(new TextBlock
             {
-                Text = "Multi Frame Generation (MFG) and Dynamic MFG are only supported on NVIDIA 50 Series GPUs (Blackwell architecture).\n\n" +
+                Text = L("Multi Frame Generation (MFG) and Dynamic MFG are only supported on NVIDIA 50 Series GPUs (Blackwell architecture).\n\n" +
                        "Minimum driver requirements:\n" +
                        "• MFG (Fixed): Driver 572.16+\n" +
                        "• DMFG (Dynamic): Driver 595.97+\n\n" +
-                       "These settings will have no effect on 40 Series or older hardware.",
+                       "These settings will have no effect on 40 Series or older hardware."),
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 13,
-                Foreground = UIFactory.Brush(ResourceKeys.AccentAmberBrush),
+                Foreground = TabsTheme.B(TabsTheme.AmberPill.Fg),
             });
 
             var dontShowCheck = new CheckBox
             {
-                Content = "Don't show this warning again",
+                Content = L("Don't show this warning again"),
                 FontSize = 12,
                 Foreground = UIFactory.Brush(ResourceKeys.TextSecondaryBrush),
             };
             warningPanel.Children.Add(dontShowCheck);
 
+            warningPanel.Width = 420;
+            TabsTheme.Restyle(warningPanel);
             var warningDialog = new ContentDialog
             {
-                Title = "⚠ Hardware Requirement",
-                Content = warningPanel,
-                PrimaryButtonText = "OK",
-                CloseButtonText = "Cancel",
+                Title = CogDialog.MakeDialogTitle(L("Hardware Requirement")),
+                Content = TabsTheme.MakeCard(warningPanel),
+                PrimaryButtonText = L("OK"),
+                CloseButtonText = L("Cancel"),
                 XamlRoot = xamlRoot,
                 RequestedTheme = ElementTheme.Dark,
             };
 
+            CogDialog.ApplyDialogLook(warningDialog, 560);
             var warningResult = await DialogService.ShowSafeAsync(warningDialog);
             if (warningResult != ContentDialogResult.Primary)
                 return;
@@ -87,24 +91,27 @@ public static class MfgDialog
         string installPath,
         XamlRoot xamlRoot)
     {
-        // Read current values
-        var currentMode = presetService.GetMfgMode(gameName, installPath);
-        var currentFactor = presetService.GetMfgGenerationFactor(gameName, installPath);
-        var currentDynamicMax = presetService.GetMfgDynamicMaxCount(gameName, installPath);
-        var currentTargetFps = presetService.GetMfgDynamicTargetFps(gameName, installPath);
+        // Read current values off the UI thread — these call _sessionLock.Wait(5000) and
+        // will block the UI thread if NVAPI is hung (e.g. after GPU sleep/wake).
+        var (currentMode, currentFactor, currentDynamicMax, currentTargetFps) =
+            await Task.Run(() => (
+                presetService.GetMfgMode(gameName, installPath),
+                presetService.GetMfgGenerationFactor(gameName, installPath),
+                presetService.GetMfgDynamicMaxCount(gameName, installPath),
+                presetService.GetMfgDynamicTargetFps(gameName, installPath)
+            ));
 
         var panel = new StackPanel { Spacing = 8, MinWidth = 300 };
 
         // ── FG Mode ──
         panel.Children.Add(new TextBlock
         {
-            Text = "FG Mode",
-            FontSize = 11,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            Text = L("FG Mode"),
+            FontSize = 12,
+            Foreground = TabsTheme.B(TabsTheme.TextSecondary),
         });
 
-        var modeItems = new[] { "Default", "Fixed", "Dynamic" };
+        var modeItems = new[] { L("Default"), L("Fixed"), L("Dynamic") };
         int modeIndex = currentMode switch
         {
             MODE_FIXED => 1,
@@ -120,16 +127,15 @@ public static class MfgDialog
             CornerRadius = new CornerRadius(6),
         };
         ToolTipService.SetToolTip(modeCombo,
-            "Default = application controls frame generation. Fixed = always generate a fixed multiplier of frames. Dynamic = generate up to a target frame rate.");
+            L("Default = application controls frame generation. Fixed = always generate a fixed multiplier of frames. Dynamic = generate up to a target frame rate."));
         panel.Children.Add(modeCombo);
 
         // ── Frame Count ──
         panel.Children.Add(new TextBlock
         {
-            Text = "Frame Count",
-            FontSize = 11,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            Text = L("Frame Count"),
+            FontSize = 12,
+            Foreground = TabsTheme.B(TabsTheme.TextSecondary),
             Margin = new Thickness(0, 8, 0, 0),
         });
 
@@ -140,16 +146,15 @@ public static class MfgDialog
             CornerRadius = new CornerRadius(6),
         };
         ToolTipService.SetToolTip(countCombo,
-            "Fixed: exact frame multiplier (2x-6x). Dynamic: maximum frames the driver may generate (Up to 3x-6x). 50 Series GPUs only for 3x+.");
+            L("Fixed: exact frame multiplier (2x-6x). Dynamic: maximum frames the driver may generate (Up to 3x-6x). 50 Series GPUs only for 3x+."));
         panel.Children.Add(countCombo);
 
         // ── Target Frame Rate ──
         panel.Children.Add(new TextBlock
         {
-            Text = "Target Frame Rate",
-            FontSize = 11,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = UIFactory.Brush(ResourceKeys.TextPrimaryBrush),
+            Text = L("Target Frame Rate"),
+            FontSize = 12,
+            Foreground = TabsTheme.B(TabsTheme.TextSecondary),
             Margin = new Thickness(0, 8, 0, 0),
         });
 
@@ -160,13 +165,13 @@ public static class MfgDialog
             CornerRadius = new CornerRadius(6),
         };
         ToolTipService.SetToolTip(fpsCombo,
-            "The target output frame rate for dynamic frame generation. Only active in Dynamic mode.");
+            L("The target output frame rate for dynamic frame generation. Only active in Dynamic mode."));
         panel.Children.Add(fpsCombo);
 
         // Inline custom FPS input (shown when "Custom..." is selected)
         var customFpsPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
         var customFpsBox = new TextBox { PlaceholderText = "20-1000", FontSize = 13, MinWidth = 100 };
-        var customFpsBtn = new Button { Content = "Set", FontSize = 12 };
+        var customFpsBtn = new Button { Content = L("Set"), FontSize = 12 };
         customFpsPanel.Children.Add(customFpsBox);
         customFpsPanel.Children.Add(customFpsBtn);
         panel.Children.Add(customFpsPanel);
@@ -201,11 +206,11 @@ public static class MfgDialog
             }
             else if (selectedModeIndex == 2) // Dynamic
             {
-                countCombo.Items.Add("Up to 2x");
-                countCombo.Items.Add("Up to 3x");
-                countCombo.Items.Add("Up to 4x");
-                countCombo.Items.Add("Up to 5x");
-                countCombo.Items.Add("Up to 6x");
+                countCombo.Items.Add(L("Up to {0}x", 2));
+                countCombo.Items.Add(L("Up to {0}x", 3));
+                countCombo.Items.Add(L("Up to {0}x", 4));
+                countCombo.Items.Add(L("Up to {0}x", 5));
+                countCombo.Items.Add(L("Up to {0}x", 6));
                 countCombo.IsEnabled = true;
 
                 // Select based on current dynamic max count
@@ -234,25 +239,26 @@ public static class MfgDialog
         // VRR cap values with corresponding monitor refresh rates (shown first in the list)
         var vrrCapOptions = new (uint Fps, string Label)[]
         {
-            (59,  "59 FPS (60Hz VRR Cap)"),
-            (73,  "73 FPS (75Hz VRR Cap)"),
-            (97,  "97 FPS (100Hz VRR Cap)"),
-            (116, "116 FPS (120Hz VRR Cap)"),
-            (138, "138 FPS (144Hz VRR Cap)"),
-            (157, "157 FPS (165Hz VRR Cap)"),
-            (171, "171 FPS (180Hz VRR Cap)"),
-            (189, "189 FPS (200Hz VRR Cap)"),
-            (224, "224 FPS (240Hz VRR Cap)"),
-            (258, "258 FPS (280Hz VRR Cap)"),
-            (275, "275 FPS (300Hz VRR Cap)"),
-            (324, "324 FPS (360Hz VRR Cap)"),
-            (416, "416 FPS (480Hz VRR Cap)"),
-            (431, "431 FPS (500Hz VRR Cap)"),
+            (59,  N("59 FPS (60Hz VRR Cap)")),
+            (73,  N("73 FPS (75Hz VRR Cap)")),
+            (97,  N("97 FPS (100Hz VRR Cap)")),
+            (116, N("116 FPS (120Hz VRR Cap)")),
+            (138, N("138 FPS (144Hz VRR Cap)")),
+            (157, N("157 FPS (165Hz VRR Cap)")),
+            (171, N("171 FPS (180Hz VRR Cap)")),
+            (189, N("189 FPS (200Hz VRR Cap)")),
+            (224, N("224 FPS (240Hz VRR Cap)")),
+            (258, N("258 FPS (280Hz VRR Cap)")),
+            (275, N("275 FPS (300Hz VRR Cap)")),
+            (324, N("324 FPS (360Hz VRR Cap)")),
+            (416, N("416 FPS (480Hz VRR Cap)")),
+            (431, N("431 FPS (500Hz VRR Cap)")),
         };
         var vrrFpsSet = new HashSet<uint>(vrrCapOptions.Select(o => o.Fps));
 
         // Build the FPS items list: VRR caps only + Custom option (matches Settings page pattern)
         var fpsItemsList = new List<(uint Fps, string Label)>();
+        int customItemIdx = -1; // index of "Custom..." in fpsCombo (Dynamic mode only)
         foreach (var opt in vrrCapOptions)
             fpsItemsList.Add(opt);
 
@@ -260,20 +266,22 @@ public static class MfgDialog
         {
             suppressEvents = true;
             fpsCombo.Items.Clear();
+            customItemIdx = -1;
 
             if (selectedModeIndex == 2) // Dynamic
             {
-                fpsCombo.Items.Add("Off");
-                fpsCombo.Items.Add("Max Refresh Rate");
+                fpsCombo.Items.Add(L("Off"));
+                fpsCombo.Items.Add(L("Max Refresh Rate"));
                 foreach (var item in fpsItemsList)
-                    fpsCombo.Items.Add(item.Label);
+                    fpsCombo.Items.Add(L(item.Label));
 
                 // If current value is a custom FPS (not in VRR presets), insert it before Custom
                 if (currentTargetFps > 0 && currentTargetFps != TARGET_FPS_MAX_REFRESH
                     && !vrrFpsSet.Contains(currentTargetFps))
-                    fpsCombo.Items.Add($"{currentTargetFps} FPS (Custom)");
+                    fpsCombo.Items.Add(L("{0} FPS (Custom)", currentTargetFps));
 
-                fpsCombo.Items.Add("Custom...");
+                fpsCombo.Items.Add(L("Custom..."));
+                customItemIdx = fpsCombo.Items.Count - 1;
                 fpsCombo.IsEnabled = true;
 
                 // Select based on current value
@@ -319,40 +327,66 @@ public static class MfgDialog
                 2 => MODE_DYNAMIC,
                 _ => MODE_OFF,
             };
-            presetService.SetMfgMode(gameName, installPath, modeValue);
 
-            // Reset dependent settings when mode changes
+            // Reset dependent UI state on the UI thread before any NVAPI calls
             if (modeValue == MODE_OFF)
             {
-                presetService.SetMfgGenerationFactor(gameName, installPath, 0);
-                presetService.DeleteMfgDynamicMaxCount(gameName, installPath);
-                presetService.DeleteMfgDynamicTargetFps(gameName, installPath);
                 currentFactor = 0;
                 currentDynamicMax = 0;
                 currentTargetFps = 0;
             }
             else if (modeValue == MODE_FIXED)
             {
-                // Switching to Fixed: delete dynamic settings (inherit from global)
-                presetService.DeleteMfgDynamicMaxCount(gameName, installPath);
-                presetService.DeleteMfgDynamicTargetFps(gameName, installPath);
                 currentDynamicMax = 0;
                 currentTargetFps = 0;
             }
             else if (modeValue == MODE_DYNAMIC)
             {
-                // Switching to Dynamic: clear fixed settings, delete dynamic to inherit global
-                presetService.SetMfgGenerationFactor(gameName, installPath, 0);
-                presetService.DeleteMfgDynamicMaxCount(gameName, installPath);
-                presetService.DeleteMfgDynamicTargetFps(gameName, installPath);
                 currentFactor = 0;
-                // Re-read effective values (now inheriting from global base profile)
-                currentDynamicMax = presetService.GetMfgDynamicMaxCount(gameName, installPath);
-                currentTargetFps = presetService.GetMfgDynamicTargetFps(gameName, installPath);
+                // Re-read effective values after the NVAPI calls complete and update UI via TryEnqueue
             }
 
             PopulateCountCombo(idx);
             PopulateFpsCombo(idx);
+
+            // Capture values for the lambda
+            string capturedGame = gameName;
+            string capturedPath = installPath;
+            uint capturedMode = modeValue;
+            int capturedIdx = idx;
+
+            _ = Task.Run(() =>
+            {
+                presetService.SetMfgMode(capturedGame, capturedPath, capturedMode);
+
+                if (capturedMode == MODE_OFF)
+                {
+                    presetService.SetMfgGenerationFactor(capturedGame, capturedPath, 0);
+                    presetService.DeleteMfgDynamicMaxCount(capturedGame, capturedPath);
+                    presetService.DeleteMfgDynamicTargetFps(capturedGame, capturedPath);
+                }
+                else if (capturedMode == MODE_FIXED)
+                {
+                    presetService.DeleteMfgDynamicMaxCount(capturedGame, capturedPath);
+                    presetService.DeleteMfgDynamicTargetFps(capturedGame, capturedPath);
+                }
+                else if (capturedMode == MODE_DYNAMIC)
+                {
+                    presetService.SetMfgGenerationFactor(capturedGame, capturedPath, 0);
+                    presetService.DeleteMfgDynamicMaxCount(capturedGame, capturedPath);
+                    presetService.DeleteMfgDynamicTargetFps(capturedGame, capturedPath);
+                    // Read effective inherited values and update UI combos
+                    var newDynamicMax = presetService.GetMfgDynamicMaxCount(capturedGame, capturedPath);
+                    var newTargetFps = presetService.GetMfgDynamicTargetFps(capturedGame, capturedPath);
+                    modeCombo.DispatcherQueue?.TryEnqueue(() =>
+                    {
+                        currentDynamicMax = newDynamicMax;
+                        currentTargetFps = newTargetFps;
+                        PopulateCountCombo(capturedIdx);
+                        PopulateFpsCombo(capturedIdx);
+                    });
+                }
+            });
         };
 
         countCombo.SelectionChanged += (s, ev) =>
@@ -366,15 +400,21 @@ public static class MfgDialog
             {
                 // 2x=1, 3x=2, 4x=3, 5x=4, 6x=5
                 uint value = (uint)(idx + 1);
-                presetService.SetMfgGenerationFactor(gameName, installPath, value);
                 currentFactor = value;
+                string capturedGame = gameName;
+                string capturedPath = installPath;
+                uint capturedValue = value;
+                _ = Task.Run(() => presetService.SetMfgGenerationFactor(capturedGame, capturedPath, capturedValue));
             }
             else if (currentModeIdx == 2) // Dynamic → Dynamic Max Count
             {
                 // Up to 2x=1, Up to 3x=2, Up to 4x=3, Up to 5x=4, Up to 6x=5
                 uint value = (uint)(idx + 1);
-                presetService.SetMfgDynamicMaxCount(gameName, installPath, value);
                 currentDynamicMax = value;
+                string capturedGame = gameName;
+                string capturedPath = installPath;
+                uint capturedValue = value;
+                _ = Task.Run(() => presetService.SetMfgDynamicMaxCount(capturedGame, capturedPath, capturedValue));
             }
         };
 
@@ -384,10 +424,8 @@ public static class MfgDialog
             var idx = fpsCombo.SelectedIndex;
             if (idx < 0) return;
 
-            var selectedText = fpsCombo.SelectedItem as string ?? "";
-
-            // "Custom..." shows inline TextBox for manual entry
-            if (selectedText == "Custom...")
+            // "Custom..." (last item in Dynamic mode) shows inline TextBox for manual entry
+            if (idx == customItemIdx)
             {
                 customFpsPanel.Visibility = Visibility.Visible;
                 customFpsBox.Text = "";
@@ -405,8 +443,11 @@ public static class MfgDialog
             else
                 return; // Custom label item — don't set
 
-            presetService.SetMfgDynamicTargetFps(gameName, installPath, value);
             currentTargetFps = value;
+            string capturedGame = gameName;
+            string capturedPath = installPath;
+            uint capturedValue = value;
+            _ = Task.Run(() => presetService.SetMfgDynamicTargetFps(capturedGame, capturedPath, capturedValue));
         };
 
         // Custom FPS "Set" button handler
@@ -414,10 +455,13 @@ public static class MfgDialog
         {
             if (uint.TryParse(customFpsBox.Text, out var customFps) && customFps >= 20 && customFps <= 1000)
             {
-                presetService.SetMfgDynamicTargetFps(gameName, installPath, customFps);
                 currentTargetFps = customFps;
                 customFpsPanel.Visibility = Visibility.Collapsed;
                 PopulateFpsCombo(modeCombo.SelectedIndex);
+                string capturedGame = gameName;
+                string capturedPath = installPath;
+                uint capturedFps = customFps;
+                _ = Task.Run(() => presetService.SetMfgDynamicTargetFps(capturedGame, capturedPath, capturedFps));
             }
         };
         customFpsBox.KeyDown += (s, ev) =>
@@ -426,23 +470,32 @@ public static class MfgDialog
             {
                 if (uint.TryParse(customFpsBox.Text, out var customFps) && customFps >= 20 && customFps <= 1000)
                 {
-                    presetService.SetMfgDynamicTargetFps(gameName, installPath, customFps);
                     currentTargetFps = customFps;
                     customFpsPanel.Visibility = Visibility.Collapsed;
                     PopulateFpsCombo(modeCombo.SelectedIndex);
+                    string capturedGame = gameName;
+                    string capturedPath = installPath;
+                    uint capturedFps = customFps;
+                    _ = Task.Run(() => presetService.SetMfgDynamicTargetFps(capturedGame, capturedPath, capturedFps));
                 }
             }
         };
 
         // ── Show dialog ──
+        panel.Width = 380;
+        TabsTheme.Restyle(panel);
+        customFpsBox.Width = 120; // Restyle stretches inputs; this one sits in a row beside its Set button
+        customFpsBtn.Width = double.NaN;
         var dialog = new ContentDialog
         {
-            Title = "Multi Frame Generation",
-            Content = panel,
-            CloseButtonText = "Close",
+            Title = CogDialog.MakeDialogTitle(L("Multi Frame Generation"),
+                L("NVIDIA driver profile settings for this game. RTX 50 Series.")),
+            Content = TabsTheme.MakeCard(panel),
+            CloseButtonText = L("Close"),
             XamlRoot = xamlRoot,
             RequestedTheme = ElementTheme.Dark,
         };
+        CogDialog.ApplyDialogLook(dialog, 520);
 
         await DialogService.ShowSafeAsync(dialog);
     }

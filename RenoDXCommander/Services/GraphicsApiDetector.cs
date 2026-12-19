@@ -16,9 +16,11 @@ public static class GraphicsApiDetector
 
     // ── API detection cache ───────────────────────────────────────────────────────
     private static readonly ConcurrentDictionary<string, HashSet<GraphicsApiType>> _apiCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly JsonSerializerOptions s_compactJson = new() { WriteIndented = false };
+    private static int _cacheLoaded;
+    private static readonly object _cacheLoadLock = new();
 
-    private static string CacheFilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RHI", "api_cache.json");
+    private static string CacheFilePath => RhiPaths.Combine("api_cache.json");
 
     /// <summary>
     /// Builds a cache key that includes the file's last write time so stale entries
@@ -28,10 +30,32 @@ public static class GraphicsApiDetector
         => $"{filePath}|{lastWriteUtc.Ticks}";
 
     /// <summary>
+    /// Loads the API detection cache from disk once if not already loaded (thread-safe).
+    /// </summary>
+    public static void EnsureCacheLoaded()
+    {
+        if (Volatile.Read(ref _cacheLoaded) != 0) return;
+        lock (_cacheLoadLock)
+        {
+            if (_cacheLoaded != 0) return;
+            LoadCacheCore();
+            Volatile.Write(ref _cacheLoaded, 1);
+        }
+    }
+
+    /// <summary>
     /// Loads the API detection cache from disk into memory.
-    /// Call once during app startup.
     /// </summary>
     public static void LoadCache()
+    {
+        lock (_cacheLoadLock)
+        {
+            LoadCacheCore();
+            Volatile.Write(ref _cacheLoaded, 1);
+        }
+    }
+
+    private static void LoadCacheCore()
     {
         try
         {
@@ -74,7 +98,7 @@ public static class GraphicsApiDetector
             foreach (var (key, apis) in _apiCache)
                 dict[key] = apis.Select(a => a.ToString()).ToList();
 
-            var json = JsonSerializer.Serialize(dict, new JsonSerializerOptions { WriteIndented = false });
+            var json = JsonSerializer.Serialize(dict, s_compactJson);
             File.WriteAllText(CacheFilePath, json);
         }
         catch (Exception ex)
@@ -86,7 +110,19 @@ public static class GraphicsApiDetector
     /// <summary>
     /// Clears the in-memory API detection cache. Called on full refresh.
     /// </summary>
-    public static void ClearCache() => _apiCache.Clear();
+    public static void ClearCache()
+    {
+        _apiCache.Clear();
+        Volatile.Write(ref _cacheLoaded, 1);
+    }
+
+    /// <summary>Full refresh of one game: forgets what was read from the .exe files in its folder.</summary>
+    public static void ForgetFolder(string folder)
+    {
+        var prefix = folder.Replace('/', '\\').TrimEnd('\\') + "\\";
+        foreach (var key in _apiCache.Keys)
+            if (key.Replace('/', '\\').StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) _apiCache.TryRemove(key, out _);
+    }
 
     private static readonly Dictionary<string, GraphicsApiType> DllMap = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -331,6 +367,8 @@ public static class GraphicsApiDetector
         if (string.IsNullOrEmpty(exePath))
             return result;
 
+        EnsureCacheLoaded();
+
         // Check cache first (keyed by path + last write time)
         try
         {
@@ -534,9 +572,17 @@ public static class GraphicsApiDetector
         var hasDx = apis.Contains(GraphicsApiType.DirectX11) || apis.Contains(GraphicsApiType.DirectX12);
         var hasVlk = apis.Contains(GraphicsApiType.Vulkan);
 
-        // Only DX11/12 + VLK is a valid multi-label combo
+        // DX11/12 + Vulkan (native dual-API games)
         if (hasDx && hasVlk)
             return "DX11/12 / VLK";
+
+        // Legacy DX (8/9/10) + Vulkan via DXVK — show original API alongside VLK
+        if (hasVlk)
+        {
+            if (apis.Contains(GraphicsApiType.DirectX9))  return "DX9 / VLK";
+            if (apis.Contains(GraphicsApiType.DirectX10)) return "DX10 / VLK";
+            if (apis.Contains(GraphicsApiType.DirectX8))  return "DX8 / VLK";
+        }
 
         // Otherwise just show the primary
         return GetLabel(primary);
